@@ -1,20 +1,22 @@
 <div align="center">
   <img src="icons/icon128.png" alt="MediaSniff Logo" width="128">
   <h1>MediaSniff</h1>
-  <p><strong>Advanced Media Sniffer & High-Resolution Stream Downloader for Chrome & Chromium Browsers</strong></p>
-  <p>Seamlessly intercept, parse, mux, and download HLS, DASH, fMP4, and 4K streaming media with in-browser WebAssembly and cross-platform native companion app acceleration on Windows, macOS, and Linux.</p>
+  <p><strong>Advanced Media Sniffer &amp; High-Resolution Stream Downloader for Chrome &amp; Chromium Browsers</strong></p>
+  <p>Intercept, parse, mux, and download YouTube, Instagram, Vimeo, Twitter/X, HLS, DASH, and progressive streams with an in-browser ISO BMFF/TS muxer and an optional cross-platform native companion app on Windows, macOS, and Linux.</p>
 </div>
 
 <br />
 
 ## 📖 What is MediaSniff?
 
-Most modern streaming platforms (YouTube, Twitter/X, Instagram, Vimeo, and video portals) no longer serve videos as plain `.mp4` links. Instead, video and audio are split into separate tracks, sliced into hundreds of fragmented or encrypted chunks (HLS `.m3u8`, DASH `.mpd`, or `.m4s`), and protected by anti-bot checks or CORS restrictions.
+Modern streaming platforms (YouTube, Instagram, Twitter/X, Vimeo, and video portals) rarely serve high-resolution video as plain progressive `.mp4` files. Instead, video and audio are split into separate adaptive tracks, sliced into fragmented MP4 (`fMP4`/`CMAF`), MPEG-TS (`.ts`), or ADTS AAC chunks across `.m3u8` / `.mpd` manifests, or guarded by client signatures, header checks, and ranged byte-streaming limits.
 
-**MediaSniff** provides a dual-engine solution across **Windows**, **macOS**, and **Linux (Ubuntu, Debian, Fedora, Arch, Mint, Pop!_OS)**:
+**MediaSniff** solves this with a **dual-engine architecture** across **Windows**, **macOS**, and **Linux (Ubuntu, Debian, Fedora, Arch, Mint, Pop!_OS)**:
 
-1. **In-Browser WebAssembly Engine (Works Everywhere, Zero Extra Setup):** Intercepts media traffic, downloads video and audio segments concurrently, and muxes them directly inside browser memory into standard ISO BMFF `.mp4` files. Works out of the box on every OS supporting Chromium browsers.
-2. **Cross-Platform Native Companion App (`coapp`):** Routes high-resolution (1080p / 4K / 2160p) YouTube and authenticated streams to a local native messaging host (`coapp/coapp.py` wrapping `yt-dlp` + `ffmpeg`) via Chrome's Native Messaging API, eliminating HTTP 403 Forbidden errors and CORS restrictions and saving directly to your system `Downloads` folder.
+1. **In-Browser Muxing & Stream Engine (Zero Extra Setup — Works Everywhere):**
+   Runs inside a Chrome Manifest V3 extension using `content/inject.js`, `background/service-worker.js`, and a sandboxed `background/offscreen.js` document. Downloads separate video/audio streams and HLS/DASH segments concurrently and remuxes them in-browser into validated standard `.mp4` files (`WASMMuxer`, `FMP4ToMP4Converter`, `TSToMP4Converter`).
+2. **Cross-Platform Native Companion App (`coapp` — Optional 4K / `yt-dlp` Acceleration):**
+   Connects over Chrome's Native Messaging API (`chrome.runtime.connectNative`) to `coapp/coapp.py`, wrapping `yt-dlp` and `ffmpeg` on **Windows**, **macOS**, and **Ubuntu/Linux** for 4K/2160p, WebM/VP9/AV1, and authenticated manifest streams, saving directly into your system `Downloads` folder with automatic fallback back to the in-browser engine if `coapp` is unavailable or fails.
 
 ---
 
@@ -30,265 +32,349 @@ Most modern streaming platforms (YouTube, Twitter/X, Instagram, Vimeo, and video
 
 ## 🌟 Key Features
 
-* **Universal Protocol Support:** Automatically sniffs, reconstructs, and downloads:
-  * **HLS (HTTP Live Streaming):** Master playlists, variant renditions, MPEG-TS, and fragmented MP4 (fMP4) chunks.
-  * **DASH (Dynamic Adaptive Streaming over HTTP):** Video + audio adaptation sets.
-  * **Direct MP4 / WebM / Progressive streams.**
-* **Dual-Engine Architecture:**
-  * **In-Browser WASM Muxer:** ISO BMFF box manipulation and MPEG-TS demuxing for Twitter/X, Instagram, Vimeo, and general web streams.
-  * **Native Companion App (`yt-dlp` + `ffmpeg`):** Reliable 1080p and 4K (2160p) YouTube downloads with automatic fallback to the in-browser engine if the companion app is not installed.
-* **Automatic Platform Binary Management:** Automatically detects or downloads the right `yt-dlp` and static `ffmpeg` builds for your OS and CPU architecture (`win32-x64`, `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`).
-* **Live Progress & Speed Metrics:** Real-time percentage updates, download speeds, and step-by-step pipeline status directly in the extension popup.
-* **Auto-Subtitles & Metadata:** Automatically discovers multi-language subtitle tracks (`.vtt`), strips duplicate headers, and grabs video thumbnails.
-* **Stream to Disk (File System API):** Write chunks directly to local storage to minimize memory usage on long videos.
-* **Security & Privacy First:** Zero cloud dependency. Delegated cookies are written only to ephemeral temporary files (`0600` permissions on POSIX) for active `yt-dlp` jobs, deleted immediately in `finally` / exit cleanup blocks, and redacted in `coapp/coapp.log`.
+* **Site-Specific & Universal Protocol Support:**
+  * **YouTube (`/watch`, `/shorts/`, `/live/`, `youtu.be`):** Innertube multi-client pipeline (`VISIONOS` primary with `visitorData` + `credentials: 'omit'`, `innertube_hls` fallback, `IOS` / `ANDROID_VR` / `ANDROID` / `TVHTML5` / `WEB` fallback, direct signature deciphering, Cobalt/Invidious/Piped), 4 MB ranged chunking with per-chunk retries and in-tab fetch delegation, plus `yt-dlp` native mode.
+  * **Instagram (Reels & Video Posts):** Deep JSON/GraphQL scanning for progressive `video_versions` alongside `<MPD>` `video_dash_manifest` parsing, merging both to pick the highest true resolution (up to 1080p DASH muxed cleanly in-browser).
+  * **Vimeo:** Direct extraction of `playerConfig` / `window.vimeo.config` progressive `.mp4` streams and `vimeocdn.com` `master.json` HLS manifests.
+  * **Twitter/X & Generic HLS / DASH:** Full `.m3u8` (MPEG-TS, fMP4/CMAF, `#EXT-X-MAP`, AES-128, `#EXT-X-BYTERANGE`, ID3v2-prefixed ADTS AAC audio) and `.mpd` (`SegmentTemplate`, `SegmentList`, `ContentProtection` DRM detection).
+* **In-Browser Container Converters & Muxers (`lib/`):**
+  * **ISO BMFF fMP4 → Standard MP4 (`FMP4ToMP4Converter`):** Rebuilds flat `moov`/`mdat` sample tables (`stts`, `stsz`, `stco`/`co64`, `ctts`, `stss`) from fragmented `moof`/`traf`/`trun` streams.
+  * **MPEG-TS & ADTS AAC → MP4 (`TSToMP4Converter`):** Demuxes PAT/PMT/PES packets (`H.264` Annex-B → AVCC + `SPS`/`PPS` + AAC ADTS frames, including raw `ID3v2`+ADTS HLS audio segments) into ISO BMFF `.mp4`.
+  * **Unified Mux Coordinator & Validator (`WASMMuxer`):** Routes `mp4+mp4`, `mp4+ts`, `ts+mp4`, `ts+ts`, and `fmp4` combinations and runs structural validation (`validateMP4`) before saving.
+* **Stream to Disk (`downloader.html`):** Writes large streams via the File System Access API without holding the entire file twice in extension memory.
+* **Subtitles, Smart Filenames & Metadata:** Inline renaming, multi-track `.vtt` subtitle extraction (including segmented VTT HLS playlists with duplicate header stripping), and thumbnail previews.
+* **Privacy & Credential Hygiene:** Zero cloud backend. Delegated browser cookies (`chrome.cookies.getAll`) are never persisted to `chrome.storage` or content scripts; for native `yt-dlp` jobs they are written strictly to ephemeral temporary files (`0600` on POSIX), removed inside `finally` / cleanup hooks, and masked in `coapp/coapp.log`.
 
 ---
 
-## 🚀 Installation & Setup
+## 🚀 Step-by-Step Downloading & Usage Guide
 
-### Step 1: Load the Browser Extension (All Systems)
+### Step 1: Download & Install the Browser Extension (Required on All Systems)
 
-1. **Download or clone the repository:**
-   ```bash
-   git clone https://github.com/Bssr-cmd/mediasniff.git
-   cd mediasniff
-   ```
-   *(Or click **Code → Download ZIP** on GitHub and extract it—for Ubuntu Snap Chromium, extract into a non-hidden folder in your home directory such as `~/mediasniff` or `~/Downloads/mediasniff`.)*
-
-2. Open your Chromium-based browser and go to:
+1. **Get MediaSniff:**
+   * **Using Git (recommended):**
+     ```bash
+     git clone https://github.com/Bssr-cmd/mediasniff.git
+     cd mediasniff
+     ```
+   * **Or download ZIP from GitHub:** Click **Code → Download ZIP** and extract it.
+     * *Ubuntu Snap Chromium users:* Extract into a non-hidden folder inside your home directory (such as `~/mediasniff` or `~/Downloads/mediasniff`). Snap confinement blocks Chrome from loading unpacked extensions inside dotfiles or outside `$HOME`.
+   * **Or use pre-built release archives in `dist/`:** Extract `dist/mediasniff-chrome-extension.zip` to a folder of your choice.
+2. **Open your Chromium extensions page:**
    * Chrome / Chromium: `chrome://extensions/`
    * Microsoft Edge: `edge://extensions/`
    * Brave: `brave://extensions/`
    * Vivaldi: `vivaldi://extensions/`
-3. Enable **Developer mode** (top-right toggle).
-4. Click **Load unpacked** and select the `mediasniff` root folder (the folder containing `manifest.json`).
-5. Pin **MediaSniff** to your browser toolbar.
-
-> **Alternative:** If using pre-built release archives from `dist/`, load the extracted `mediasniff-chrome-extension.zip` folder in `chrome://extensions/`, then extract the companion archive for your OS (`mediasniff-companion-macos-linux.zip` or `mediasniff-companion-windows-x64.zip`).
+3. Enable **Developer mode** using the toggle in the top-right corner.
+4. Click **Load unpacked** and select the extracted folder containing `manifest.json` (do **not** run bare Python without `-B` inside the extension root, so Chrome never sees a `__pycache__` directory).
+5. Click the browser puzzle-piece icon and **Pin** **MediaSniff** to your toolbar.
 
 ---
 
-### Step 2: Install the Native Companion App (For 1080p / 4K YouTube)
+### Step 2: Install the Native Companion App `coapp` (Optional — For 4K / `yt-dlp`)
 
-Run the one-time setup script for your operating system from inside the `mediasniff` folder.
+The extension downloads YouTube (up to 1080p MP4), Instagram, Vimeo, Twitter/X, and HLS/DASH streams **out of the box** without `coapp`. Install `coapp` if you also want native `yt-dlp` + `ffmpeg` acceleration, 4K (2160p) WebM/VP9/AV1 tracks, or authenticated manifest downloads saved straight to your OS `Downloads` directory.
 
 #### 🍎 macOS (Apple Silicon M1–M4 & Intel)
 
-1. **Prerequisite — Python 3.7+:**
-   macOS systems with Homebrew or Xcode Command Line Tools already have Python 3. If not installed yet, install it via Homebrew:
+1. Ensure Python 3.7+ is installed (Homebrew recommended so macOS does not trigger an Xcode Command Line Tools prompt):
    ```bash
    brew install python3
    ```
-   *(Or `xcode-select --install`, or download from [python.org](https://www.python.org/downloads/macos/).)*
-
-2. **Run the installer:**
+2. Run the macOS installer from the repository root:
    ```bash
    bash coapp/install.sh
    ```
-   **What this does on macOS:**
-   * Detects your Python 3 interpreter (checking Homebrew `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, python.org frameworks, and Xcode CLT).
-   * Generates an executable POSIX wrapper at `coapp/coapp.sh` with `PATH` configured for Homebrew and local tools (since macOS GUI apps do not inherit shell `PATH`).
-   * Scans your browser profiles and computes unpacked Extension IDs to populate `allowed_origins`.
-   * Installs `net.mediasniff.coapp.json` into:
-     * `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`
-     * `~/Library/Application Support/Chromium/NativeMessagingHosts/`
-     * `~/Library/Application Support/Microsoft Edge/NativeMessagingHosts/`
-     * `~/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts/`
-     * `~/Library/Application Support/Vivaldi/NativeMessagingHosts/`
-     * *(Plus Chrome Beta, Chrome Canary, and Arc if installed)*
-   * Locates existing `yt-dlp` and `ffmpeg` (or automatically downloads `yt-dlp_macos` and static `ffmpeg` for `darwin-arm64` / `darwin-x64` into `coapp/`).
-
-3. **Reload the extension** in `chrome://extensions/` (click the refresh icon on MediaSniff).
-
-4. **To uninstall on macOS:**
+   This detects Python 3, writes an executable `coapp/coapp.sh` launcher with Homebrew/system `PATH`, discovers your unpacked Extension ID, installs `net.mediasniff.coapp.json` into Chrome/Chromium/Edge/Brave/Vivaldi/Arc `NativeMessagingHosts`, and locates or downloads `yt-dlp_macos` and static `ffmpeg` (`darwin-arm64` / `darwin-x64`).
+3. Click the **Refresh / Reload** button on MediaSniff in `chrome://extensions/`.
+4. **Uninstall later:**
    ```bash
    bash coapp/uninstall.sh
    ```
-
----
 
 #### 🐧 Ubuntu & Linux Distros (Debian, Pop!_OS, Mint, Fedora, Arch)
 
-1. **Prerequisite — Python 3.7+:**
-   Ubuntu and most Linux desktops include `python3` out of the box. If missing on minimal setups:
+1. Ensure Python 3.7+ is installed:
    ```bash
    sudo apt update && sudo apt install -y python3
    ```
-
-2. **Run the installer:**
+2. Run the Linux installer from the repository root:
    ```bash
    bash coapp/install.sh
    ```
-   **What this does on Linux:**
-   * Generates an executable launcher `coapp/coapp.sh` with `chmod +x` and LF line endings.
-   * Scans browser profiles for your loaded MediaSniff Extension ID and computes deterministic unpacked IDs.
-   * Installs `net.mediasniff.coapp.json` into standard XDG browser directories:
-     * `~/.config/google-chrome/NativeMessagingHosts/`
-     * `~/.config/chromium/NativeMessagingHosts/`
-     * `~/.config/microsoft-edge/NativeMessagingHosts/`
-     * `~/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/`
-     * `~/.config/vivaldi/NativeMessagingHosts/`
-   * **Ubuntu Snap & Flatpak support:** Automatically registers manifests inside `~/snap/chromium/common/chromium/NativeMessagingHosts/`, `~/snap/chromium/current/.config/chromium/NativeMessagingHosts/`, `~/snap/brave/current/...`, and `~/.var/app/...` (Flatpak Chrome, Chromium, Brave, Edge) when those directories exist.
-   * Locates `yt-dlp` and `ffmpeg` on your system or automatically downloads `yt-dlp_linux` / `yt-dlp_linux_aarch64` and static `ffmpeg` (`linux-x64` / `linux-arm64`) into `coapp/`.
-   * Resolves your localized Downloads directory via `xdg-user-dir DOWNLOAD` / `~/.config/user-dirs.dirs` (defaulting to `~/Downloads`).
-
-3. **Reload the extension** in `chrome://extensions/`.
-
-4. **Ubuntu Snap Chromium Confinement Note:**
-   If you use the default Ubuntu **Snap** version of Chromium (`snap install chromium`), Snap's strict confinement blocks access to hidden dotfiles/directories and paths outside `$HOME`. Keep the `mediasniff` folder in a normal non-hidden location inside your home directory (e.g., `~/mediasniff` or `~/Downloads/mediasniff`).
-
-5. **To uninstall on Linux:**
+   This generates executable `coapp/coapp.sh`, registers `net.mediasniff.coapp.json` across standard `~/.config/.../NativeMessagingHosts/` paths as well as Ubuntu **Snap** (`~/snap/chromium/...`, `~/snap/brave/...`) and **Flatpak** (`~/.var/app/...`) directories when present, resolves your XDG `Downloads` folder (`xdg-user-dir DOWNLOAD`), and locates or downloads `yt-dlp_linux` / `yt-dlp_linux_aarch64` plus static `ffmpeg`.
+3. Click **Refresh / Reload** on MediaSniff in `chrome://extensions/`.
+4. **Uninstall later:**
    ```bash
    bash coapp/uninstall.sh
    ```
 
----
-
 #### 🪟 Windows (10 / 11)
 
-1. **Option A — 1-Click Batch Installer:**
-   Double-click `coapp\install.bat` (or run it from Command Prompt).
-2. **Option B — PowerShell:**
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File coapp\install_coapp.ps1
-   ```
-3. **Option C — Cross-Platform Python Installer:**
-   ```powershell
-   python coapp\install_coapp.py
-   ```
-   **What this does on Windows:**
-   * Uses bundled portable Python (`coapp\python\python.exe`), system Python, or auto-downloads portable Python 3.12 if needed.
-   * Generates `coapp\coapp.bat`.
-   * Registers `HKCU:\Software\...\NativeMessagingHosts\net.mediasniff.coapp` for Chrome, Edge, Brave, Chromium, and Vivaldi.
-   * Verifies/downloads `yt-dlp.exe` and `ffmpeg.exe`.
-4. **Reload the extension** in `chrome://extensions/`.
-5. **To uninstall on Windows:** Double-click `coapp\uninstall.bat` or run `powershell -ExecutionPolicy Bypass -File coapp\uninstall_coapp.ps1`.
+1. Run **any one** of these from inside the `mediasniff` folder:
+   * Double-click `coapp\install.bat`
+   * PowerShell:
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File coapp\install_coapp.ps1
+     ```
+   * Python:
+     ```powershell
+     .\coapp\python\python.exe -B coapp\install_coapp.py
+     ```
+2. This creates `coapp\coapp.bat`, registers `HKCU:\Software\...\NativeMessagingHosts\net.mediasniff.coapp` for Chrome, Edge, Brave, Chromium, and Vivaldi, and verifies/downloads `yt-dlp.exe` and `ffmpeg.exe`.
+3. Click **Refresh / Reload** on MediaSniff in `chrome://extensions/`.
+4. **Uninstall later:** Double-click `coapp\uninstall.bat` or run `powershell -ExecutionPolicy Bypass -File coapp\uninstall_coapp.ps1`.
+
+> **Custom / Standalone Companion Install Flags:**  
+> Pass `--extension-id <32_CHAR_ID>` if your unpacked folder moved or your ID differs from auto-detection, `--skip-deps` to skip pre-downloading `yt-dlp`/`ffmpeg`, or `--uninstall` to remove all host registrations. Both `install.sh` and `install_coapp.py` accept these flags.
 
 ---
 
-### Installer CLI Options (`coapp/install_coapp.py`)
+### Step 3: How to Use MediaSniff (Step-by-Step Workflow)
 
-If you extracted the companion app separately from the extension folder, or want custom control:
+1. **Open the page and start playback:** Visit YouTube, Instagram, Vimeo, Twitter/X, or any site with embedded video and play the video for 1–2 seconds so player configs and initial `.m3u8`/`.mpd` playlists are emitted.
+2. **Open the MediaSniff Popup:** Click the pinned MediaSniff icon in the browser toolbar.
+   * On YouTube watch, Shorts, or live tabs, even if the page player was paused or mid-ad during an SPA navigation, MediaSniff immediately recognizes the active video ID.
+   * If a site loads streams lazily, click the **Rescan** button inside the popup header.
+3. **Configure your download card:**
+   * **Rename (optional):** Click the pencil icon beside the title to edit the output filename inline.
+   * **Select Quality:** Pick a target resolution (e.g., `2160p (4K)`, `1080p`, `720p`, `480p`) from the dropdown.
+   * **Select Audio / Subtitles (when present):** Choose an audio rendition or check subtitle tracks (`.vtt`) to save alongside the video.
+4. **Choose a download action:**
+   * **Download:** Default smart action — routes YouTube/authenticated streams through `coapp` when installed (automatically falling back to the in-browser engine if `coapp` is absent or fails), muxes 1080p DASH Instagram Reels in-browser, muxes split HLS/DASH playlists cleanly, or saves direct progressive MP4s.
+   * **Mux:** Forces in-browser dual-track download and remuxing (`video + audio -> .mp4`) via `offscreen.js` and `WASMMuxer`, without using the native `coapp` host (except as a last resort for WebM-only tracks).
+   * **Stream to Disk:** Opens `downloader.html` and writes incoming chunks directly to a local file via the File System Access API (`showSaveFilePicker`) to reduce RAM footprint on long streams.
+   * **yt-dlp:** Forces acquisition directly through the native companion app (`coapp/coapp.py` running `yt-dlp` + `ffmpeg`).
+   * **Copy URL:** Copies the currently selected stream/variant URL to your clipboard.
+5. **Monitor or Cancel:** Live percentage, downloaded size, speed, and active stage labels appear on the card. Click `✕` on the progress bar at any time to abort in-flight browser fetches or terminate the native `yt-dlp` process group.
 
-```bash
-# Register an explicit Extension ID (shown on chrome://extensions/)
-python3 coapp/install_coapp.py --extension-id <YOUR_32_CHAR_EXTENSION_ID>
+---
 
-# Skip pre-downloading yt-dlp and ffmpeg during installation
-python3 coapp/install_coapp.py --skip-deps
+## ⚙️ How This Extension & System Works
 
-# Uninstall native messaging host registrations
-python3 coapp/install_coapp.py --uninstall
+At runtime, MediaSniff coordinates four isolated execution contexts connected through Chrome message passing:
+
+```mermaid
+flowchart TB
+    subgraph Page["Tab Context"]
+        INJ["content/inject.js (MAIN World)<br/>Hooks fetch, XHR, Hls.js, HTMLMediaElement,<br/>PerformanceObserver, YT/Vimeo/IG Globals"]
+        CNT["content/content.js (ISOLATED World)<br/>SPA listeners, DOM bridge,<br/>In-Tab Fetch Proxy (YT_FETCH_CHUNK)"]
+        INJ -->|window.postMessage| CNT
+    end
+
+    subgraph SW["Background Service Worker (background/service-worker.js)"]
+        WR["chrome.webRequest Listener<br/>HLS / DASH / Direct Media / googlevideo Sniffer"]
+        REG["mediaRegistry (Tab Map + session storage)"]
+        DNR["declarativeNetRequest Session Rules<br/>Referer, Origin & User-Agent Overrides"]
+        RTR["Routing Orchestrator & fallbackTracker<br/>START_DOWNLOAD -> Native vs Offscreen"]
+        WR --> REG
+        CNT -->|YOUTUBE_DATA / VIMEO_DATA /<br/>INSTAGRAM_DATA / MANIFEST_DETECTED| REG
+    end
+
+    subgraph Off["Sandboxed Offscreen Engine (background/offscreen.js)"]
+        TASK["DownloadTask Controller<br/>YouTube / Stream / Mux"]
+        YTDL["YouTubeDownloader<br/>Innertube, Decipher, Ranged Chunks"]
+        SEGD["SegmentDownloader<br/>8-way Concurrent Fetch + Retries"]
+        MUX["WASMMuxer / FMP4ToMP4Converter / TSToMP4Converter"]
+        TASK --> YTDL
+        TASK --> SEGD
+        YTDL --> MUX
+        SEGD --> MUX
+        MUX -->|URL.createObjectURL + TRIGGER_DOWNLOAD_SAVE| SAVE1["chrome.downloads -> Browser Downloads"]
+    end
+
+    subgraph Nat["Optional Native Companion Host (coapp/coapp.py)"]
+        SH["coapp.sh (macOS/Linux) / coapp.bat (Windows)"]
+        PY["Stdio 4-byte Length-Prefixed JSON Loop<br/>+ Ephemeral 0600 Netscape Cookies"]
+        YTDLP["yt-dlp + ffmpeg Remuxing"]
+        SH --> PY --> YTDLP --> SAVE2["OS Downloads Directory"]
+    end
+
+    POP["popup/popup.js & downloader.html"] <-->|GET_MEDIA / START_DOWNLOAD / Progress| RTR
+    RTR -->|In-Browser Pipeline| TASK
+    RTR <-->|chrome.runtime.connectNative| SH
+    RTR -.->|Mid-stream Native Error Fallback| TASK
+    TASK <-->|SET_YT_CLIENT_HEADERS / YT_FETCH_CHUNK_SW| DNR
 ```
 
-*(Note: Using `bash coapp/install.sh --extension-id <ID>` passes flags straight through to `install_coapp.py`.)*
+### Step-by-Step System Lifecycle
+
+1. **Interception & Page Sniffing (`content/inject.js` + `service-worker.js`):**
+   * `inject.js` executes at `document_start` in Chrome's `MAIN` world so page CSP does not block hooking `window.fetch`, `XMLHttpRequest`, `Hls.js`, `HTMLMediaElement`, and `PerformanceObserver`.
+   * Simultaneously, `service-worker.js` observes network responses via `chrome.webRequest` (`m3u8`, `mpd`, direct media MIME types, `googlevideo.com/videoplayback`), filtering out noise, ads, and extension-initiated offscreen requests (`chrome-extension://`).
+   * All detected items normalize into per-tab `mediaRegistry` entries (persisted in `chrome.storage.session` across Manifest V3 service worker suspends).
+2. **Routing Decision (`background/service-worker.js`):**
+   * `START_DOWNLOAD` inspects `downloadType`, native availability (`nativeBridge.ping()`), `forceMux`, `needsAuth`, and `useNative` (see [`ROUTING.md`](ROUTING.md)).
+   * `fallbackTracker` locks each active `itemId` so if a native job fails mid-stream, `triggerBrowserFallback()` hands it to the offscreen engine once cleanly without spawning duplicates.
+3. **Header & Credential Management (`declarativeNetRequest`):**
+   * Chrome extensions cannot set forbidden headers (`Origin`, `Referer`, `User-Agent`) directly on `fetch()` inside extension pages.
+   * Before fetching protected manifests or `googlevideo.com` chunks, `service-worker.js` installs temporary session DNR rules scoped by `tabIds: [-1]` and `initiatorDomains` (e.g., rules `3001`–`3004` for YouTube Innertube/CDN requests), and tears them down when the download finishes.
+4. **Validation & Output (`WASMMuxer` + `chrome.downloads`):**
+   * Reconstructed MP4 containers undergo box-level validation (`validateMP4`: checking `ftyp`, `moov`, non-empty `mdat`, video `traks`, and required audio `traks`) before passing an object URL to `chrome.downloads.download()`.
 
 ---
 
-## 🎮 How to Use
+## 🧩 Detailed Pipeline & Muxer Architectures
 
-1. **Navigate & Play:** Visit any website with media (YouTube, Twitter/X, Instagram, Vimeo, etc.) and start playing the video.
-2. **Open MediaSniff:** Click the MediaSniff icon in your browser toolbar.
-3. **Choose Quality & Track:**
-   * Select your target video quality (e.g., `2160p (4K)`, `1080p`, `720p`).
-   * Select your desired audio track (AAC or Opus).
-4. **Download:**
-   * **Download:** Downloads the video. YouTube and authenticated streams automatically route through the native companion app (saving directly to your `Downloads` folder: `~/Downloads` on macOS/Linux, `C:\Users\<user>\Downloads` on Windows) and seamlessly fall back to the in-browser engine if the companion app is absent.
-   * **Mux:** Combines separate video and audio tracks in-browser using WebAssembly.
-   * **Stream to Disk:** Uses the File System Access API to write large streams directly to disk with minimal RAM usage.
-   * **yt-dlp:** Forces acquisition directly through the native companion app.
+### 1. YouTube Architecture
+
+YouTube presents three distinct hurdles for browser extensions: **SPA URL transitions** where globals lag or pre-roll ads overwrite `movie_player`, **PO token / session-cookie `HTTP 403` blocks** after ~8–20 MB on desktop/iOS streams, and **split high-res MP4/M4A/TS/ADTS adaptive tracks**.
+
+```mermaid
+flowchart LR
+    A["YouTube Page / SPA<br/>(watch / shorts / live)"] -->|MAIN world| B["inject.js<br/>movie_player + ytInitialPlayerResponse<br/>+ ytcfg visitorData"]
+    A -->|Tab URL Check| C["GET_MEDIA Fallback<br/>(if inject hasn't fired yet)"]
+    B --> D["service-worker.js<br/>mediaRegistry + SPA preservation"]
+    C --> D
+    D --> E{"Routing Decision"}
+    E -->|Native Download & coapp connected| F["coapp.py -> yt-dlp + ffmpeg"]
+    E -->|In-Browser Download / forceMux / Fallback| G["offscreen.js DownloadTask.downloadYouTube"]
+
+    subgraph YTPipe["In-Browser YouTube Resolution & Chunk Recovery"]
+        G --> H["1. YouTubeDownloader.getDownloadUrl<br/>VISIONOS (visitorData + omit cookies + Safari DNR)<br/>-> IOS / ANDROID_VR / ANDROID / TVHTML5 / WEB<br/>-> Watch Decipher -> Cobalt / Invidious / Piped"]
+        H -->|"Primary Adaptive MP4+M4A"| I["_downloadChunkedDirect<br/>4 MB Range chunks, credentials: omit<br/>3x Retry + per-chunk YT_FETCH_CHUNK_SW"]
+        H -->|"Fallback hlsManifestUrl"| J["_downloadYouTubeHlsCandidate<br/>HLSParser + SegmentDownloader<br/>TS Video + ID3v2/ADTS AAC Audio"]
+        H -->|"Direct / Raw Candidates"| K["direct_captured / raw_adaptive / raw_combined"]
+        I --> L["WASMMuxer.mux -> MP4"]
+        J --> L
+        K --> L
+    end
+```
+
+* **Detection & SPA Handling:**
+  * `content/inject.js` extracts `movie_player.getPlayerResponse()`, falling back to `window.ytInitialPlayerResponse` if `movie_player` has an empty `streamingData` object or is currently showing an ad (`videoDetails.videoId` mismatch). It also extracts `visitorData` from `ytcfg` and resets tracking state on `yt-navigate-start`, `yt-navigate-finish`, `yt-page-data-updated`, `popstate`, and scan requests.
+  * `chrome.tabs.onUpdated` preserves the active YouTube registry item when URL updates race against `YOUTUBE_DATA`, and `GET_MEDIA` synthesizes a valid fallback card directly from any active `/watch`, `/shorts/`, `/live/`, or `youtu.be` URL if no entry exists yet.
+* **Resolving Unthrottled Streams without HTTP 403 (`lib/youtube-downloader.js`):**
+  * `VISIONOS` Innertube (`clientName: 'VISIONOS'`, paired with anonymous `visitorData` fetched via `credentials: 'omit'` and Safari DNR header rules on `tabIds: [-1]` + `initiatorDomains`) returns unencrypted, direct HTTPS `avc1` MP4 video + `mp4a` audio streams alongside an `hlsManifestUrl`.
+  * `_downloadChunkedDirect` pulls `googlevideo.com` URLs in **4 MB `Range` slices** (`bytes=offset-end`) with `credentials: 'omit'` (so desktop Google cookies are never leaked onto `VISIONOS` requests), retrying failed chunks up to 3 times and recovering mid-stream (`offset > 0`) failures on the affected slice via `YT_FETCH_CHUNK_SW` instead of discarding tens of megabytes already fetched.
+  * If a CDN edge node rejects the direct HTTPS stream, `offscreen.js` immediately switches to the `innertube_hls` candidate parsed from `hlsManifestUrl`, downloading segmented MPEG-TS video + `ID3v2`-prefixed ADTS AAC audio (`parseRawAdtsAudio`) before falling through remaining Innertube clients or decipher pipelines.
 
 ---
 
-## 🏗️ Technical Architecture
+### 2. Instagram Architecture
+
+Instagram embeds video metadata inside SSR HTML `<script>` blocks and dynamic GraphQL/API JSON responses as both **progressive `.mp4` `video_versions`** (often capped at 720p) and **high-resolution DASH `.mpd` manifests (`video_dash_manifest`)** (up to 1080p split tracks).
+
+```mermaid
+flowchart LR
+    A["Instagram GraphQL / Fetch / XHR / Inline Script"] --> B["inject.js<br/>findInstagramMediaNodes + parseInstagramDash"]
+    B -->|INSTAGRAM_DATA| C["service-worker.js<br/>mergeInstagramFormats"]
+    C --> D{"Highest-Res Track Selection"}
+    D -->|"Progressive == Max Height"| E["DOWNLOAD_DIRECT (.mp4)"]
+    D -->|"DASH > Progressive Height"| F["offscreen.js downloadMux<br/>Fetch Video + Audio Tracks<br/>(#EXTM3U sniff guard)"]
+    F --> G["WASMMuxer.mux -> FMP4ToMP4Converter"]
+    G --> H["validateMP4 -> .mp4"]
+```
+
+* **Deep Node Discovery (`content/inject.js`):** Every XHR, Fetch JSON payload, and hydration `<script>` is scanned recursively by `findInstagramMediaNodes()` to match `shortcode`/`pk`, captions, usernames, thumbnails, `video_versions[]`, and raw XML `video_dash_manifest`.
+* **Quality Merging (`background/service-worker.js`):** `mergeInstagramFormats()` ranks progressive candidates and DASH representations side-by-side by vertical resolution (`height`). When a DASH representation exceeds every progressive MP4 on that Reel, the top variant is tagged `isDash: true` (`HD Mux`).
+* **Smart Download Path (`popup/popup.js` & `offscreen.js`):** Clicking **Download** automatically routes progressive variants through `DOWNLOAD_DIRECT` and HD DASH variants through `downloadMux()` (`WASMMuxer` + `FMP4ToMP4Converter`), sniffing leading `#EXTM3U` bytes in case Instagram serves an HLS playlist behind a track URL.
+
+---
+
+### 3. Vimeo, Twitter/X, HLS & DASH Architectures
+
+* **Vimeo Pipeline (`content/inject.js` → `VIMEO_DATA` → `service-worker.js`):**
+  * Captures player config objects (`window.playerConfig`, `window.vimeo.config`, inline config scripts) and `vimeocdn.com` `master.json` URLs.
+  * `service-worker.js` registers both direct progressive MP4 fallback URLs and master HLS playlist variants/audio renditions via `fetchManifest` + `parseHLSManifest`, routing split-audio variants automatically through `downloadMux()`.
+* **Generic HLS & Twitter/X Pipeline (`lib/hls-parser.js` → `SegmentDownloader` → `Transmuxer` / `WASMMuxer`):**
+  * Supports master multivariant playlists, `#EXT-X-MEDIA` `TYPE=AUDIO` and `TYPE=SUBTITLES` rendition groups, `#EXT-X-MAP` initialization segments, `#EXT-X-BYTERANGE`, `#EXT-X-KEY` (`AES-128`), and VOD/DVR media playlists.
+  * `SegmentDownloader` runs 8 parallel workers (`concurrency: 8`) with exponential backoff retries (`maxRetries: 3`), preserving initialization data (`data:` URIs or fetched init segments) separately from ordered media chunks.
+  * After download, `downloadStream()` inspects segment magic bytes (`Transmuxer.detectFormat`) and chooses either `TSToMP4Converter.convert()` (single muxed TS) or `WASMMuxer.mux()` (fMP4 init+segments or split video+audio `downloadMux()`).
+* **Generic DASH Pipeline (`lib/dash-parser.js`):**
+  * Parses `<MPD>` XML inside the offscreen DOM (`DOMParser`), extracting `<Period>`, video & audio `<AdaptationSet>` / `<Representation>` pairs, `<SegmentTemplate>`, `<SegmentList>`, and `<ContentProtection>` / `cenc:` encryption flags (disabling download on DRM-protected streams and surfacing `DRM_PROTECTED`).
+
+---
+
+### 4. In-Browser Muxer Architecture (`lib/muxer.js`, `fmp4-converter.js`, `ts-converter.js`, `transmuxer.js`)
+
+Depending on what container each track uses, `WASMMuxer.mux(videoBuffer, audioBuffer)` selects the appropriate ISO BMFF or Transport Stream pipeline cleanly in browser memory:
 
 ```mermaid
 flowchart TD
-    subgraph Browser["Chromium Browser (Windows / macOS / Linux)"]
-        A["Webpage / Network Traffic"] -->|"Intercept Requests"| B["content/inject.js & content.js"]
-        B -->|"Sniffed URLs & Manifests"| C["background/service-worker.js"]
-        C -->|"Open UI"| D["popup/popup.js (User Interface)"]
-        C -->|"In-Browser WASM Muxing"| E["background/offscreen.js"]
-        E --> F["lib/muxer.js & lib/fmp4-converter.js & lib/ts-converter.js"]
-    end
-
-    subgraph Native["Local System (Native Companion Host)"]
-        C -->|"chrome.runtime.connectNative"| G["coapp/coapp.sh (macOS/Linux) or coapp/coapp.bat (Windows)"]
-        G --> H["coapp/coapp.py + platform_bins.py"]
-        H --> I["yt-dlp (Stream Acquisition)"]
-        I --> J["ffmpeg (Lossless Remuxing)"]
-        J --> K["Saved to System Downloads Folder"]
-        H -.->|"Progress Updates via Stdio"| C
-    end
+    IN["videoBuffer + audioBuffer (optional)"] --> DET["WASMMuxer.detectFormat<br/>(ftyp/styp/moov/moof -> mp4 | 0x47/ID3 -> ts | 1A45DFA3 -> webm)"]
+    DET -->|WebM detected on YouTube| NAT["Escalate to TRIGGER_NATIVE_MUX<br/>(coapp ffmpeg if installed)"]
+    DET -->|MP4 + MP4, unfragmented| STD["WASMMuxer.muxStandardMP4<br/>Merge traks & rebase stco/co64 offsets"]
+    DET -->|fMP4 Video/Audio fragments| FMP4["FMP4ToMP4Converter.convert<br/>Parse moof/traf/trun -> flatten stsz/stts/stco/ctts<br/>Fallback: WASMMuxer.muxFMP4"]
+    DET -->|MPEG-TS + MPEG-TS or ID3/ADTS AAC| TS["TSToMP4Converter.convertMux<br/>demuxTS PAT/PMT/PES (0x47 aligned)<br/>+ parseRawAdtsAudio (ID3v2 skip + ADTS frames)<br/>-> buildMP4Blob (AVCC + esds AAC)"]
+    DET -->|Cross-format MP4 + TS or TS + MP4| CROSS["Convert TS track -> MP4 via TSToMP4Converter<br/>then combine with MP4/fMP4 muxer"]
+    STD --> VAL["WASMMuxer.validateMP4<br/>Verify ftyp, moov, mdat, video & audio traks"]
+    FMP4 --> VAL
+    TS --> VAL
+    CROSS --> VAL
+    VAL --> BLOB["Final Playable video/mp4 Blob"]
 ```
 
-### Module Overview
+* **`FMP4ToMP4Converter` (`lib/fmp4-converter.js`):** Identifies `vide` and `soun` tracks via `mdia/hdlr`, reads `mvex/trex` default sample durations/sizes/flags, iterates every `moof`/`traf`/`trun` run across fragments, extracts raw frame payloads, and constructs a non-fragmented progressive MP4 (`ftyp` + two-pass `moov` + contiguous `mdat`).
+* **`TSToMP4Converter` (`lib/ts-converter.js`):** Aligns onto `0x47` 188-byte transport packets across leading ID3 metadata, parses PAT/PMT tables to discover H.264/AAC PIDs, converts Annex-B NAL units (`SPS`/`PPS`) into MP4 AVCC boxes with 64-bit arithmetic PTS/DTS handling (preventing 32-bit JS bitshift overflow on long videos), and via `parseRawAdtsAudio()` handles standalone ID3v2-tagged ADTS AAC streams such as YouTube HLS audio.
+* **`WASMMuxer.validateMP4` (`lib/muxer.js`):** Verifies box structure and confirms that required video and audio tracks are intact before saving to disk.
 
-| Component | File Path | Functionality |
+---
+
+## 🗂️ Module Overview
+
+| Component | File Path | Responsibility |
 | :--- | :--- | :--- |
-| **Service Worker** | `background/service-worker.js` | Media registry, network request interception, route orchestration (Native vs. WASM) with duplicate fallback protection. |
-| **Offscreen Engine** | `background/offscreen.js` | Sandboxed context executing segment assembly and WebAssembly muxing. |
-| **FMP4 Converter** | `lib/fmp4-converter.js` | Parses ISO BMFF atoms (`moov`, `moof`, `traf`, `trun`, `mdat`) and reconstructs clean non-fragmented MP4 files. |
-| **MPEG-TS Converter** | `lib/ts-converter.js` | Demuxes MPEG-TS transport packets, synchronizes PES video/audio streams, and generates standard MP4 containers. |
-| **WASM Muxer** | `lib/muxer.js` | WebAssembly remuxer supporting multi-track interleaving and container validation. |
-| **Companion Host** | `coapp/coapp.py` | Cross-platform Native Messaging host wrapping `yt-dlp` and `ffmpeg` with ephemeral cookie delegation, process-group cancellation, and progress streaming. |
-| **Platform Binary Helper** | `coapp/platform_bins.py` | OS/architecture detection, `Downloads` resolution (including Linux XDG), tool discovery, and automatic `yt-dlp`/`ffmpeg` downloads. |
-| **Cross-Platform Installer** | `coapp/install_coapp.py` | Detects Extension IDs, writes `coapp.sh`/`coapp.bat`, registers Native Messaging manifests across Windows, macOS, and Linux browsers. |
-| **POSIX Wrappers** | `coapp/install.sh`, `coapp/uninstall.sh` | One-command terminal installer/uninstaller for macOS and Linux. |
-| **In-Tab Fetch Proxy** | `content/content.js` | Tab-delegated `googlevideo.com` fetch bridge routing CDN stream requests with official `Origin: https://www.youtube.com` headers. |
+| **Manifest** | `manifest.json` | MV3 extension manifest declaring permissions (`webRequest`, `declarativeNetRequest`, `offscreen`, `cookies`, `nativeMessaging`, etc.) and `MAIN` + `ISOLATED` content scripts. |
+| **Main-World Sniffer** | `content/inject.js` | Hooks `fetch`, `XHR`, `Hls.js`, `PerformanceObserver`, and YouTube/Vimeo/Instagram page objects. |
+| **Content Bridge & Tab Proxy** | `content/content.js` | Relays detected streams, handles SPA reset events, and executes `YT_FETCH_CHUNK` / `MS_TRIGGER_INJECT_SCAN`. |
+| **Service Worker Orchestrator** | `background/service-worker.js` | Per-tab `mediaRegistry`, `webRequest` interception, DNR session header rules, Native vs. Offscreen routing, `fallbackTracker`, and error classification (`ERROR_TYPE`). |
+| **Offscreen Worker** | `background/offscreen.js` | Executes `DownloadTask` (`youtube`, `stream`, `mux`), manages `SegmentDownloader` + `WASMMuxer` + HLS fallback, and triggers `chrome.downloads` saves. |
+| **YouTube Engine** | `lib/youtube-downloader.js` | `VISIONOS`/`IOS`/`ANDROID_VR`/etc. Innertube clients, `visitorData` lookup, JS cipher extraction, Cobalt/Invidious/Piped fallbacks, 4 MB ranged downloads, and chunk recovery. |
+| **Muxers & Parsers** | `lib/muxer.js`, `lib/fmp4-converter.js`, `lib/ts-converter.js`, `lib/transmuxer.js`, `lib/hls-parser.js`, `lib/dash-parser.js`, `lib/segment-downloader.js`, `lib/smartname.js` | Protocol manifest parsers, 8-way segment downloader, ISO BMFF / MPEG-TS / ID3-ADTS muxers, and smart filename sanitization. |
+| **Popup & Streaming UI** | `popup/popup.js`, `popup/popup.html`, `downloader.js`, `downloader.html`, `shared/protocol.js` | Quality/track controls, inline renaming, progress updates, cancellation, File System Access API streaming, and shared Native Messaging error/protocol schemas. |
+| **Companion Host** | `coapp/coapp.py`, `coapp/platform_bins.py` | Cross-platform Native Messaging host wrapping `yt-dlp` and `ffmpeg` with XDG/OS Downloads detection, ephemeral `0600` cookies, and process-group cancellation. |
+| **Installers & Packager** | `coapp/install_coapp.py`, `coapp/install.sh`, `coapp/uninstall.sh`, `coapp/install.bat`, `coapp/install_coapp.ps1`, `package_release.py` | Automated browser registration and release ZIP builder for Windows, macOS, and Linux. |
 
 ---
 
 ## 📦 Packaging & Running Tests
 
 ### Build Release ZIP Archives
+*(Always invoke Python with `-B` so `__pycache__` directories are never created inside the extension folder.)*
 ```bash
-python3 package_release.py
+python3 -B package_release.py
 ```
-This outputs three archives in `dist/`:
-1. `dist/mediasniff-companion-windows-x64.zip` — Windows companion bundle (with portable Python, `yt-dlp.exe`, `ffmpeg.exe`, `install.bat`, `install_coapp.ps1`).
-2. `dist/mediasniff-companion-macos-linux.zip` — macOS & Linux companion bundle (`install.sh`, `uninstall.sh`, `install_coapp.py`, `coapp.py`, `platform_bins.py`, with LF line endings and `0755` executable bits preserved).
+Outputs three archives in `dist/`:
+1. `dist/mediasniff-companion-windows-x64.zip` — Windows companion bundle (`coapp.py`, `platform_bins.py`, portable Python, `yt-dlp.exe`, `ffmpeg.exe`, `install.bat`, `install_coapp.ps1`).
+2. `dist/mediasniff-companion-macos-linux.zip` — macOS & Linux companion bundle (`install.sh`, `uninstall.sh`, `install_coapp.py`, `coapp.py`, `platform_bins.py` with LF line endings and `0755` permissions).
 3. `dist/mediasniff-chrome-extension.zip` — Cross-platform Chrome/Chromium extension bundle.
 
 ### Run Automated Tests
 ```bash
+# V8/Chrome JS syntax checks & YouTube downloader / ADTS unit tests
+python3 -B tests/test_youtube_mux_js.py
+
 # Cross-platform binary URLs, POSIX paths, shell LF endings, and zip permissions
-python3 tests/test_crossplatform.py
+python3 -B tests/test_crossplatform.py
 
 # Routing classification, synthetic HLS muxing, native host stdio correlation, and cookie cleanup
-python3 tests/test_phase_c.py
+python3 -B tests/test_phase_c.py
 
-# Full E2E verification suite (manifest/registration, ping/pong, downloads, cancellation, uninstall)
-python3 tests/test_installer_and_downloads_e2e.py
+# Full E2E installer & native download verification (manifest/registration, ping/pong, downloads, cancellation, uninstall)
+python3 -B tests/test_installer_and_downloads_e2e.py
 ```
 
 ---
 
 ## 🛠️ Troubleshooting
 
+* **Chrome refuses to load unpacked extension (`Cannot load extension with file or directory name __pycache__`):**
+  * Delete any `__pycache__` folder in the extension root (outside `coapp/yt-dlp-repo` if ignored) and always run local scripts using `python3 -B` (e.g., `python3 -B package_release.py`).
+* **YouTube fails mid-download or does not detect after navigating between videos:**
+  * Wait 1–2 seconds for playback initialization or click **Rescan** in the popup header. If running an older unpacked copy, click **Reload** on MediaSniff in `chrome://extensions/`.
 * **Companion App Not Found / `NATIVE_UNAVAILABLE`:**
-  * **macOS:**
-    * Check that `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/net.mediasniff.coapp.json` (or the folder for Brave/Edge/Chromium) exists and its `"path"` points to `coapp/coapp.sh`.
-    * Ensure `coapp/coapp.sh` and `coapp/coapp.py` are executable (`chmod +x coapp/coapp.sh coapp/coapp.py`).
-    * Check `coapp/coapp.log` for startup or binary errors.
-  * **Ubuntu / Linux:**
-    * Check `~/.config/google-chrome/NativeMessagingHosts/net.mediasniff.coapp.json` (or `~/.config/chromium/NativeMessagingHosts/...`).
-    * If using **Ubuntu Snap Chromium**, verify `~/snap/chromium/common/chromium/NativeMessagingHosts/net.mediasniff.coapp.json` exists and that your `mediasniff` directory is NOT inside a hidden folder (e.g., do not put it in `~/.local/...` or `/tmp`).
-    * Re-run `bash coapp/install.sh` after loading the extension so your exact Extension ID is included in `allowed_origins`.
-  * **Windows:**
-    * Verify `HKCU:\Software\Google\Chrome\NativeMessagingHosts\net.mediasniff.coapp` exists in the Windows Registry and points to `coapp\net.mediasniff.coapp.json`.
-  * **All OSes:** Reload the extension in `chrome://extensions/` after running the installer, or pass your Extension ID manually:
+  * **macOS:** Verify `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/net.mediasniff.coapp.json` (or your browser's folder) points to `coapp/coapp.sh`, ensure executable bits (`chmod +x coapp/coapp.sh coapp/coapp.py`), and inspect `coapp/coapp.log`.
+  * **Ubuntu / Linux:** Verify `~/.config/google-chrome/NativeMessagingHosts/net.mediasniff.coapp.json` (or `~/.config/chromium/...`). For **Ubuntu Snap Chromium**, verify `~/snap/chromium/common/chromium/NativeMessagingHosts/net.mediasniff.coapp.json` exists and keep `mediasniff` out of hidden folders.
+  * **Windows:** Verify `HKCU:\Software\Google\Chrome\NativeMessagingHosts\net.mediasniff.coapp` exists and points to `coapp\net.mediasniff.coapp.json`.
+  * **All OSes:** Reload the extension in `chrome://extensions/` after installing, or pass your Extension ID explicitly:
     ```bash
     bash coapp/install.sh --extension-id <YOUR_EXTENSION_ID>
     ```
-* **YouTube shows HTTP 403 or Video Stream Error:**
-  * MediaSniff includes an **In-Tab Fetch Delegation** engine that bypasses 403 blocks directly from the browser tab.
-  * For 1080p/4K via Native Companion mode, verify `yt-dlp` and `ffmpeg` are working (`coapp/yt-dlp --version` and `coapp/ffmpeg -version` on macOS/Linux, or `coapp\yt-dlp.exe --version` on Windows) and reload the extension.
-* **macOS "python3" Xcode Command Line Tools Popup:**
-  * Run `bash coapp/install.sh` (rather than calling `/usr/bin/python3` directly)—it checks Homebrew (`/opt/homebrew/bin/python3`, `/usr/local/bin/python3`) and python.org frameworks first, and checks `xcode-select -p` before touching `/usr/bin/python3`.
-* **Twitter/X Video Fails to Mux:**
-  * Let the video play for 1–2 seconds on the page before clicking Download so all initial HLS variant playlists are sniffed.
+* **macOS `python3` triggers Xcode Command Line Tools prompt:**
+  * Install Homebrew Python (`brew install python3`) and run `bash coapp/install.sh` (it searches Homebrew and python.org frameworks first).
+* **Twitter/X or Vimeo Video Fails to Mux:**
+  * Let the player run for 1–2 seconds before clicking Download/Mux so all master variant and audio playlists are captured.
 
 ---
 
