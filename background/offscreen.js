@@ -637,6 +637,23 @@ class DownloadTask {
     return null;
   }
 
+  _cleanGoogleVideoUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return rawUrl;
+    try {
+      const u = new URL(rawUrl);
+      if (!u.hostname.includes('googlevideo.com')) return rawUrl;
+      const sparams = new Set((u.searchParams.get('sparams') || '').split(',').map(s => s.trim()).filter(Boolean));
+      for (const key of ['range', 'sq', 'rn', 'rbuf']) {
+        u.searchParams.delete(key);
+      }
+      if (!sparams.has('ump')) u.searchParams.delete('ump');
+      if (!sparams.has('srfvp')) u.searchParams.delete('srfvp');
+      return u.toString();
+    } catch (_) {
+      return rawUrl;
+    }
+  }
+
   async downloadYouTube() {
     console.log('[YT RESOLVE] INPUT', {
       itemId: this.itemId,
@@ -652,32 +669,68 @@ class DownloadTask {
     this.reportProgress(0, 'Preparing...', '');
     this.reportProgress(5, 'Resolving YouTube streams...', '');
 
-    let videoUrl = null;
-    let audioUrl = null;
-    let isCombined = false;
-    let resultFilename = this.options.filename;
-
     const requestedQuality = this.options.ytQuality || '1080';
     const targetHeight = (String(requestedQuality).match(/\d+/) ? parseInt(String(requestedQuality).match(/\d+/)[0], 10) : 1080);
     const targetHeightStr = String(targetHeight);
+    const targetWatchUrl = this.item.url || this.item.pageUrl || (this.item.youtubeId ? `https://www.youtube.com/watch?v=${this.item.youtubeId}` : null);
 
-    // ─── Source 1: Direct Captured googlevideo URLs First ───
-    videoUrl = this.getBestDirectVideoUrl(requestedQuality);
-    if (!videoUrl && this.item.videoUrl) {
-      videoUrl = this.item.videoUrl;
-    }
+    const candidates = [];
+    const seenPairs = new Set();
+    const pushCandidate = (cand) => {
+      if (!cand || !cand.videoUrl) return;
+      if (!cand.isCombined && !cand.audioUrl) return;
+      const key = `${cand.videoUrl}||${cand.audioUrl || ''}`;
+      if (seenPairs.has(key)) return;
+      seenPairs.add(key);
+      candidates.push(cand);
+    };
 
-    const isWebm = (videoUrl && (videoUrl.includes('mime=video%2Fwebm') || videoUrl.includes('mime=video/webm'))) || (this.item.mimeType && this.item.mimeType.includes('webm'));
+    try {
+      // ─── Candidate 1: Innertube (ANDROID_VR / TVHTML5 / fallbacks) ───
+      if (targetWatchUrl) {
+        try {
+          const result = await YouTubeDownloader.getDownloadUrl(targetWatchUrl, targetHeightStr, { preferMp4: true });
+          if (result && (result.url || result.videoUrl)) {
+            pushCandidate({
+              source: `innertube:${result.clientName || 'fallback'}`,
+              videoUrl: result.url || result.videoUrl,
+              audioUrl: result.isCombined ? null : (result.audioUrl || null),
+              isCombined: Boolean(result.isCombined),
+              filename: this.options.filename || result.filename || null,
+              fetchOptions: {
+                userAgent: result.clientUserAgent || null,
+                origin: result.clientOrigin || null,
+                referer: result.clientReferer || null,
+              }
+            });
+          }
+        } catch (fbErr) {
+          console.warn('[MediaSniff Offscreen] YouTubeDownloader.getDownloadUrl error:', fbErr.message);
+        }
+      }
 
-    audioUrl = this.getBestDirectAudioUrl(isWebm);
+      // ─── Candidate 2: Direct Captured googlevideo URLs ───
+      {
+        const rawDirectVid = this.getBestDirectVideoUrl(requestedQuality) || this.item.videoUrl || null;
+        const videoUrl = this._cleanGoogleVideoUrl(rawDirectVid);
+        const isWebm = (videoUrl && (videoUrl.includes('mime=video%2Fwebm') || videoUrl.includes('mime=video/webm'))) || (this.item.mimeType && this.item.mimeType.includes('webm'));
+        const audioUrl = this._cleanGoogleVideoUrl(this.getBestDirectAudioUrl(isWebm));
+        if (videoUrl && audioUrl) {
+          pushCandidate({
+            source: 'direct_captured',
+            videoUrl,
+            audioUrl,
+            isCombined: false,
+            filename: this.options.filename || null,
+            fetchOptions: {
+              origin: 'https://www.youtube.com',
+              referer: 'https://www.youtube.com/',
+            }
+          });
+        }
+      }
 
-    console.log('[YT RESOLVE] DIRECT', {
-      video: !!videoUrl,
-      audio: !!audioUrl
-    });
-
-    // ─── Source 2: Raw Adaptive Formats (with deciphering) ───
-    if (!videoUrl || (!isCombined && !audioUrl)) {
+      // ─── Candidate 3: Raw Adaptive Formats (with deciphering, preferring MP4/AVC1) ───
       if (this.item.rawAdaptiveFormats && this.item.rawAdaptiveFormats.length > 0) {
         try {
           const adaptiveFormats = this.item.rawAdaptiveFormats;
@@ -690,7 +743,7 @@ class DownloadTask {
           if (hasCipher && this.item.jsUrl) {
             try {
               decipher = await YouTubeDownloader.getDecipherFunction(this.item.jsUrl);
-            } catch(e) {}
+            } catch (e) {}
           }
 
           const parseCipher = (cipher) => {
@@ -727,25 +780,33 @@ class DownloadTask {
             return parsed.url;
           };
 
+          const scoreAdaptiveVideo = (f) => {
+            const m = f.mimeType || '';
+            return (m.includes('video/mp4') ? 2000 : 0) + (m.includes('avc1') ? 500 : 0);
+          };
+
           const videoStreams = adaptiveFormats
             .filter(f => f.mimeType?.startsWith('video/') && (f.mimeType?.includes('mp4') || f.mimeType?.includes('webm')))
             .map(f => {
-               try { return { ...f, resolvedUrl: resolveStreamUrl(f) }; }
-               catch(e) { return { ...f, resolvedUrl: null }; }
+              try { return { ...f, resolvedUrl: resolveStreamUrl(f) }; }
+              catch (e) { return { ...f, resolvedUrl: null }; }
             })
             .filter(f => f.resolvedUrl)
             .sort((a, b) => {
               const ha = a.height || 0;
               const hb = b.height || 0;
               if (ha !== hb) return hb - ha;
+              const sa = scoreAdaptiveVideo(a);
+              const sb = scoreAdaptiveVideo(b);
+              if (sa !== sb) return sb - sa;
               return (b.bitrate || 0) - (a.bitrate || 0);
             });
 
           const audioStreams = adaptiveFormats
             .filter(f => f.mimeType?.startsWith('audio/') && (f.mimeType?.includes('mp4') || f.mimeType?.includes('webm')))
             .map(f => {
-               try { return { ...f, resolvedUrl: resolveStreamUrl(f) }; }
-               catch(e) { return { ...f, resolvedUrl: null }; }
+              try { return { ...f, resolvedUrl: resolveStreamUrl(f) }; }
+              catch (e) { return { ...f, resolvedUrl: null }; }
             })
             .filter(f => f.resolvedUrl)
             .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
@@ -753,268 +814,190 @@ class DownloadTask {
           this._resolvedVideoStreams = videoStreams;
           this._resolvedAudioStreams = audioStreams;
 
-          if (!videoUrl && videoStreams.length > 0) {
-            let bestVideo = videoStreams.find(f => (f.height || 0) <= targetHeight) || videoStreams[0];
-            if (bestVideo) {
-              videoUrl = bestVideo.resolvedUrl;
-              const isWebmVid = bestVideo.mimeType?.includes('webm');
-              const title = this.item.filename || this.item.title || 'YouTube Video';
-              const defaultName = `${title}${isWebmVid ? '.webm' : '.mp4'}`;
-              resultFilename = this.options.filename || defaultName;
-              if (isWebmVid && !resultFilename.endsWith('.webm')) {
-                resultFilename = resultFilename.replace(/\.[^.]+$/, '') + '.webm';
-              }
-            }
-          }
-
-          if (!audioUrl && audioStreams.length > 0) {
-            const currentIsWebm = (videoUrl && (videoUrl.includes('mime=video%2Fwebm') || videoUrl.includes('mime=video/webm'))) || resultFilename?.endsWith('.webm');
-            let matchedAudio = currentIsWebm
+          const mp4Pool = videoStreams.filter(f => f.mimeType?.includes('video/mp4'));
+          const pool = mp4Pool.length > 0 ? mp4Pool : videoStreams;
+          const bestVideo = pool.find(f => (f.height || 0) <= targetHeight) || pool[0];
+          if (bestVideo && audioStreams.length > 0) {
+            const isWebmVid = bestVideo.mimeType?.includes('webm');
+            const matchedAudio = isWebmVid
               ? audioStreams.find(a => (a.mimeType?.includes('webm') || a.mimeType?.includes('opus')) && a.resolvedUrl)
               : (audioStreams.find(a => a.mimeType?.includes('mp4') && a.resolvedUrl) || audioStreams.find(a => a.mimeType?.includes('aac') && a.resolvedUrl));
-
-            if (matchedAudio?.resolvedUrl) {
-              audioUrl = matchedAudio.resolvedUrl;
+            const fallbackAudio = matchedAudio?.resolvedUrl || this._cleanGoogleVideoUrl(this.getBestDirectAudioUrl(isWebmVid));
+            if (fallbackAudio) {
+              pushCandidate({
+                source: 'raw_adaptive',
+                videoUrl: bestVideo.resolvedUrl,
+                audioUrl: fallbackAudio,
+                isCombined: false,
+                filename: this.options.filename || null,
+                fetchOptions: {
+                  origin: 'https://www.youtube.com',
+                  referer: 'https://www.youtube.com/',
+                }
+              });
             }
           }
         } catch (err) {
           console.warn('[MediaSniff Offscreen] Direct resolution from memory registry failed:', err.message);
         }
       }
-    }
 
-    console.log('[YT RESOLVE] RAW', {
-      video: !!videoUrl,
-      audio: !!audioUrl
-    });
+      // ─── Candidate 4: Direct combined format fallback from rawFormats ───
+      if (this.item.rawFormats?.length > 0) {
+        const directCombined = this.item.rawFormats.find(f => f.url && !f.signatureCipher && !f.cipher);
+        if (directCombined?.url) {
+          pushCandidate({
+            source: 'raw_combined',
+            videoUrl: directCombined.url,
+            audioUrl: null,
+            isCombined: true,
+            filename: this.options.filename || null,
+            fetchOptions: {
+              origin: 'https://www.youtube.com',
+              referer: 'https://www.youtube.com/',
+            }
+          });
+        }
+      }
 
-    // ─── Source 3: YouTubeDownloader.getDownloadUrl Fallback ───
-    if (!videoUrl || (!isCombined && !audioUrl)) {
-      console.log(`[MediaSniff Offscreen] Resolution incomplete (video: ${!!videoUrl}, audio: ${!!audioUrl}), fetching via YouTubeDownloader...`);
-      const targetWatchUrl = this.item.url || this.item.pageUrl || (this.item.youtubeId ? `https://www.youtube.com/watch?v=${this.item.youtubeId}` : null);
-      if (targetWatchUrl) {
+      console.log('[YT RESOLVED CANDIDATES]', candidates.map(c => ({ source: c.source, isCombined: c.isCombined })));
+
+      if (candidates.length === 0) {
+        throw new Error('Unable to resolve YouTube video/audio streams: no usable direct, adaptive, or fallback URL was found.');
+      }
+
+      this.reportProgress(10, 'Stream URLs resolved', '');
+
+      // ─── Download & Mux across candidates with automatic 403/format fallback ───
+      let lastErr = null;
+      for (let idx = 0; idx < candidates.length; idx++) {
+        if (this.abortController.signal.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        const cand = candidates[idx];
+        const title = this.item.filename || this.item.title || (this.item.youtubeId ? `YouTube Video ${this.item.youtubeId}` : 'YouTube Video');
+        const isWebmCand = cand.videoUrl.includes('mime=video%2Fwebm') || cand.videoUrl.includes('mime=video/webm');
+        let resultFilename = cand.filename || `${title}${isWebmCand ? '.webm' : '.mp4'}`;
+        if (isWebmCand && !resultFilename.endsWith('.webm') && !cand.isCombined) {
+          resultFilename = resultFilename.replace(/\.[^.]+$/, '') + '.webm';
+        }
+
         try {
-          const result = await YouTubeDownloader.getDownloadUrl(targetWatchUrl, targetHeightStr);
-          if (result) {
-            if (result.isCombined) {
-              videoUrl = result.url || result.videoUrl;
-              audioUrl = null;
-              isCombined = true;
-            } else {
-              if (result.url || result.videoUrl) {
-                videoUrl = result.url || result.videoUrl;
-              }
-              if (result.audioUrl) {
-                audioUrl = result.audioUrl;
+          console.log(`[MediaSniff YouTube] Trying candidate ${idx + 1}/${candidates.length} (${cand.source})`);
+          let finalBlob;
+
+          if (cand.isCombined) {
+            this.reportProgress(20, 'Downloading from YouTube...', '');
+            finalBlob = await YouTubeDownloader.downloadStream(
+              cand.videoUrl,
+              (p) => {
+                const overall = Math.round(20 + p.percent * 0.75);
+                this.reportProgress(overall, `Downloading: ${p.sizeLabel}`, p.speedLabel);
+              },
+              this.abortController.signal,
+              cand.fetchOptions
+            );
+          } else {
+            this.reportProgress(20, 'Downloading video stream...', '');
+            const videoBlob = await YouTubeDownloader.downloadStream(
+              cand.videoUrl,
+              (p) => {
+                const overall = Math.round(20 + p.percent * 0.30);
+                this.reportProgress(overall, `Video: ${p.sizeLabel}`, p.speedLabel);
+              },
+              this.abortController.signal,
+              cand.fetchOptions
+            );
+
+            this.reportProgress(50, 'Downloading audio stream...', '');
+            const audioBlob = await YouTubeDownloader.downloadStream(
+              cand.audioUrl,
+              (p) => {
+                const overall = Math.round(50 + p.percent * 0.30);
+                this.reportProgress(overall, `Audio: ${p.sizeLabel}`, p.speedLabel);
+              },
+              this.abortController.signal,
+              cand.fetchOptions
+            );
+
+            if (!audioBlob || audioBlob.size === 0) {
+              throw new Error('YouTube audio download failed (empty buffer).');
+            }
+
+            this.reportProgress(80, 'Muxing tracks...', '');
+            const videoBuffer = await videoBlob.arrayBuffer();
+            const audioBuffer = await audioBlob.arrayBuffer();
+
+            const videoFormat = WASMMuxer.detectFormat(videoBuffer);
+            const audioFormat = WASMMuxer.detectFormat(audioBuffer);
+
+            console.log('[MediaSniff YouTube] Final buffers:', {
+              source: cand.source,
+              videoBytes: videoBuffer.byteLength,
+              audioBytes: audioBuffer.byteLength,
+              videoFormat,
+              audioFormat
+            });
+
+            if (!audioBuffer || audioBuffer.byteLength === 0) {
+              throw new Error('Audio buffer is empty. Cannot produce a valid video with audio.');
+            }
+
+            // Only delegate to native companion if browser WASM muxer cannot handle the container (e.g. WebM)
+            if (videoFormat === 'webm' || audioFormat === 'webm') {
+              try {
+                const nativeResult = await this.triggerNativeDownload(
+                  cand.videoUrl,
+                  cand.audioUrl,
+                  resultFilename
+                );
+                if (nativeResult && (nativeResult.status === 'complete' || nativeResult.success)) {
+                  this.reportStatus('complete', nativeResult.statusLabel || 'Complete!');
+                  return;
+                }
+              } catch (_) {}
+              if (videoFormat === 'mp4' && audioFormat === 'webm') {
+                throw new Error('Incompatible audio container (received WebM audio for MP4 video container).');
               }
             }
-            if (result.filename && !resultFilename) {
-              resultFilename = result.filename;
+
+            // In-browser WASM Mux (82% to 95%)
+            this.reportProgress(82, 'Remuxing tracks (WASM)...', '');
+            finalBlob = await WASMMuxer.mux(videoBuffer, audioBuffer, (progress) => {
+              const overall = Math.round(82 + progress * 0.13);
+              this.reportProgress(overall, 'Remuxing tracks (WASM)...', '');
+            });
+          }
+
+          // ─── 95% Validating output MP4 ───
+          this.reportProgress(95, 'Validating output MP4...', '');
+          const finalBuffer = await finalBlob.arrayBuffer();
+          const finalFormat = WASMMuxer.detectFormat(finalBuffer);
+          if (finalFormat === 'mp4') {
+            const val = WASMMuxer.validateMP4(new Uint8Array(finalBuffer), !cand.isCombined);
+            if (!val.valid) {
+              throw new Error(`Generated MP4 validation failed: ${val.error}`);
             }
           }
-        } catch (fbErr) {
-          console.warn('[MediaSniff Offscreen] YouTubeDownloader.getDownloadUrl error:', fbErr.message);
-        }
-      }
 
-      // If the fallback returns a valid video URL but no audio URL for an adaptive stream,
-      // try directAudioUrls / raw adaptive audio again before failing
-      if (!isCombined && !audioUrl) {
-        const isCurrentWebm = (videoUrl && (videoUrl.includes('mime=video%2Fwebm') || videoUrl.includes('mime=video/webm'))) || resultFilename?.endsWith('.webm');
-        audioUrl = this.getBestDirectAudioUrl(isCurrentWebm);
-        if (!audioUrl && this._resolvedAudioStreams && this._resolvedAudioStreams.length > 0) {
-          const matched = isCurrentWebm
-            ? this._resolvedAudioStreams.find(a => (a.mimeType?.includes('webm') || a.mimeType?.includes('opus')) && a.resolvedUrl)
-            : (this._resolvedAudioStreams.find(a => a.mimeType?.includes('mp4') && a.resolvedUrl) || this._resolvedAudioStreams.find(a => a.mimeType?.includes('aac') && a.resolvedUrl));
-          if (matched?.resolvedUrl) {
-            audioUrl = matched.resolvedUrl;
-          }
-        }
-      }
-    }
-
-    console.log('[YT RESOLVE] FALLBACK', {
-      video: !!videoUrl,
-      audio: !!audioUrl,
-      isCombined
-    });
-
-    // Fallback card titles
-    if (!resultFilename) {
-      const title = this.item.filename || this.item.title || (this.item.youtubeId ? `YouTube Video ${this.item.youtubeId}` : 'YouTube Video');
-      const isWebmFinal = (videoUrl && (videoUrl.includes('mime=video%2Fwebm') || videoUrl.includes('mime=video/webm'))) || (this.item.mimeType && this.item.mimeType.includes('webm'));
-      resultFilename = `${title}${isWebmFinal ? '.webm' : '.mp4'}`;
-    }
-
-    // Re-check direct audio from item before failing
-    if (!isCombined && !audioUrl) {
-      const isCurrentWebm = (videoUrl && (videoUrl.includes('mime=video%2Fwebm') || videoUrl.includes('mime=video/webm'))) || resultFilename?.endsWith('.webm');
-      audioUrl = this.getBestDirectAudioUrl(isCurrentWebm);
-      if (!audioUrl) {
-        audioUrl = this.item.directAudioUrls?.mp4 || this.item.directAudioUrls?.default || this.item.directAudioUrls?.webm || this.item.audioUrl || null;
-      }
-    }
-
-    // Direct combined format fallback from rawFormats if audio is still missing
-    if (!isCombined && !audioUrl && this.item.rawFormats?.length > 0) {
-      const directCombined = this.item.rawFormats.find(f => f.url && !f.signatureCipher && !f.cipher);
-      if (directCombined?.url) {
-        videoUrl = directCombined.url;
-        audioUrl = null;
-        isCombined = true;
-        console.log('[MediaSniff Offscreen] Falling back to direct combined format from rawFormats:', directCombined.itag);
-      }
-    }
-
-    // Validate URLs before starting downloads
-    if (!videoUrl) {
-      throw new Error('Unable to resolve YouTube video stream: no usable direct, adaptive, or fallback video URL was found.');
-    }
-    if (!isCombined && !audioUrl) {
-      console.log('[YT AUDIO FINAL INPUT]', {
-        directAudioKeys: Object.keys(this.item.directAudioUrls || {}),
-        directMp4: !!this.item.directAudioUrls?.mp4,
-        directWebm: !!this.item.directAudioUrls?.webm,
-        directDefault: !!this.item.directAudioUrls?.default,
-        itemAudioUrl: !!this.item.audioUrl,
-        resolvedAudioCount: this._resolvedAudioStreams?.length || 0
-      });
-
-      throw new Error(
-        'Unable to resolve YouTube audio stream: no compatible captured or adaptive audio URL exists.'
-      );
-    }
-
-    console.log('[YT AUDIO FINAL INPUT]', {
-      directAudioKeys: Object.keys(this.item.directAudioUrls || {}),
-      directMp4: !!this.item.directAudioUrls?.mp4,
-      directWebm: !!this.item.directAudioUrls?.webm,
-      directDefault: !!this.item.directAudioUrls?.default,
-      itemAudioUrl: !!this.item.audioUrl,
-      resolvedAudioCount: this._resolvedAudioStreams?.length || 0
-    });
-
-    console.log('[YT RESOLVED STREAMS]', {
-      videoUrl: !!videoUrl,
-      audioUrl: !!audioUrl,
-      isCombined
-    });
-
-    this.reportProgress(10, 'Video URL resolved', '');
-    if (!isCombined && audioUrl) {
-      this.reportProgress(15, 'Audio URL resolved', '');
-    }
-
-    // ─── Download and Mux Pipeline ───
-    let finalBlob;
-
-    if (isCombined) {
-      // Combined stream: download directly (20% to 95%)
-      this.reportProgress(20, 'Downloading from YouTube...', '');
-      finalBlob = await YouTubeDownloader.downloadStream(
-        videoUrl,
-        (p) => {
-          const overall = Math.round(20 + p.percent * 0.75); // 20% to 95%
-          this.reportProgress(overall, `Downloading: ${p.sizeLabel}`, p.speedLabel);
-        },
-        this.abortController.signal
-      );
-    } else {
-      // Adaptive stream: download video (20% to 50%) and audio (50% to 80%)
-      this.reportProgress(20, 'Downloading video stream...', '');
-      const videoBlob = await YouTubeDownloader.downloadStream(
-        videoUrl,
-        (p) => {
-          const overall = Math.round(20 + p.percent * 0.30); // 20% to 50%
-          this.reportProgress(overall, `Video: ${p.sizeLabel}`, p.speedLabel);
-        },
-        this.abortController.signal
-      );
-
-      this.reportProgress(50, 'Downloading audio stream...', '');
-      let audioBlob = null;
-      try {
-        audioBlob = await YouTubeDownloader.downloadStream(
-          audioUrl,
-          (p) => {
-            const overall = Math.round(50 + p.percent * 0.30); // 50% to 80%
-            this.reportProgress(overall, `Audio: ${p.sizeLabel}`, p.speedLabel);
-          },
-          this.abortController.signal
-        );
-      } catch (audioErr) {
-        console.error('[MediaSniff YouTube] Audio stream download failed:', audioErr);
-        throw new Error('Audio download failed: ' + audioErr.message);
-      }
-
-      if (!audioBlob || audioBlob.size === 0) {
-        throw new Error('YouTube audio download failed.');
-      }
-
-      this.reportProgress(80, 'Muxing tracks...', '');
-      const videoBuffer = await videoBlob.arrayBuffer();
-      const audioBuffer = await audioBlob.arrayBuffer();
-
-      const videoFormat = WASMMuxer.detectFormat(videoBuffer);
-      const audioFormat = WASMMuxer.detectFormat(audioBuffer);
-
-      console.log('[MediaSniff YouTube] Final buffers:', {
-        videoBytes: videoBuffer.byteLength,
-        audioBytes: audioBuffer.byteLength,
-        videoFormat,
-        audioFormat
-      });
-
-      if (!audioBuffer || audioBuffer.byteLength === 0) {
-        throw new Error('Audio buffer is empty. Cannot produce a valid video with audio.');
-      }
-
-      // Try native companion muxing if available
-      try {
-        const nativeResult = await this.triggerNativeDownload(
-          videoUrl,
-          audioUrl,
-          resultFilename
-        );
-        if (nativeResult && (nativeResult.status === 'complete' || nativeResult.success)) {
-          this.reportStatus('complete', nativeResult.statusLabel || 'Complete!');
+          // ─── 100% Saving ───
+          this.reportProgress(98, 'Saving video...', '');
+          await this.triggerSave(finalBlob, resultFilename);
+          this.reportStatus('complete', 'Complete!');
           return;
+        } catch (candErr) {
+          if (candErr.name === 'AbortError' || this.abortController.signal.aborted) {
+            throw candErr;
+          }
+          lastErr = candErr;
+          console.warn(`[MediaSniff YouTube] Candidate ${cand.source} failed (${candErr.message}), trying next candidate...`);
         }
-      } catch (_) {}
-
-      if (videoFormat === 'mp4' && audioFormat === 'webm') {
-        throw new Error('Incompatible audio container (received WebM audio for MP4 video container). Please install/connect the Companion App to mux MP4 video with WebM audio.');
       }
 
-      // In-browser WASM Mux (82% to 95%)
-      this.reportProgress(82, 'Remuxing tracks (WASM)...', '');
-      try {
-        const muxedBlob = await WASMMuxer.mux(videoBuffer, audioBuffer, (progress) => {
-          const overall = Math.round(82 + progress * 0.13); // 82% to 95%
-          this.reportProgress(overall, 'Remuxing tracks (WASM)...', '');
-        });
-        finalBlob = muxedBlob;
-      } catch (muxErr) {
-        console.error('[MediaSniff YouTube] WASM muxing failed:', muxErr);
-        throw new Error('Muxing video and audio tracks failed: ' + muxErr.message);
-      }
+      throw lastErr || new Error('All YouTube download candidates failed.');
+    } finally {
+      await YouTubeDownloader._clearClientHeaders();
     }
-
-    // ─── 95% Validating output MP4 (Section I) ───
-    this.reportProgress(95, 'Validating output MP4...', '');
-    const finalBuffer = await finalBlob.arrayBuffer();
-    const finalFormat = WASMMuxer.detectFormat(finalBuffer);
-    if (finalFormat === 'mp4') {
-      const val = WASMMuxer.validateMP4(new Uint8Array(finalBuffer), !isCombined);
-      if (!val.valid) {
-        throw new Error(`Generated MP4 validation failed: ${val.error}`);
-      }
-    }
-
-    // ─── 100% Saving ───
-    this.reportProgress(98, 'Saving video...', '');
-    await this.triggerSave(finalBlob, resultFilename);
-    this.reportStatus('complete', 'Complete!');
   }
   triggerNativeDownload(videoUrl, audioUrl, filename) {
     return new Promise((resolve, reject) => {

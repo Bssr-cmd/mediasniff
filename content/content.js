@@ -742,28 +742,81 @@
       // Fetches googlevideo.com URLs from INSIDE the YouTube tab so the
       // browser sends Origin: https://www.youtube.com instead of
       // chrome-extension://<id>, bypassing the CDN 403 restriction.
+      // Encodes binary chunks as base64 because chrome.tabs.sendMessage uses JSON.
       if (message.type === 'YT_FETCH_CHUNK' && message.url) {
-        const url = message.url;
         const isYouTube = location.hostname.includes('youtube.com') || location.hostname.includes('youtu.be');
         if (!isYouTube) {
           sendResponse({ ok: false, error: 'Not on YouTube tab' });
           return true;
         }
         (async () => {
+          const toBase64 = (arrayBuffer) => {
+            const bytes = new Uint8Array(arrayBuffer);
+            const CHUNK = 0x8000;
+            const parts = [];
+            for (let i = 0; i < bytes.length; i += CHUNK) {
+              parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK)));
+            }
+            return btoa(parts.join(''));
+          };
+
+          const doTabFetch = async (targetUrl, rangeHeader) => {
+            const fetchOpts = { mode: 'cors', credentials: 'include' };
+            if (rangeHeader) {
+              fetchOpts.headers = { 'Range': rangeHeader };
+            }
+            try {
+              return await fetch(targetUrl, fetchOpts);
+            } catch (corsErr) {
+              fetchOpts.credentials = 'omit';
+              return await fetch(targetUrl, fetchOpts);
+            }
+          };
+
           try {
-            const resp = await fetch(url, {
-              credentials: 'include',
-              mode: 'cors',
-              headers: {
-                'Range': message.range || '',
+            let targetUrl = message.url;
+            let resp = await doTabFetch(targetUrl, message.range || '');
+
+            // Handle YouTube alr=yes redirect body if returned
+            if (resp.ok) {
+              const cLen = parseInt(resp.headers.get('content-length') || '0', 10);
+              const cType = (resp.headers.get('content-type') || '').toLowerCase();
+              if (cLen > 0 && cLen < 4096 && (cType.includes('text/') || targetUrl.includes('alr=yes'))) {
+                const cloneBuf = await resp.arrayBuffer();
+                const maybeText = new TextDecoder().decode(cloneBuf).trim();
+                if (/^https:\/\/[^\s]+googlevideo\.com\//.test(maybeText)) {
+                  targetUrl = maybeText;
+                  resp = await doTabFetch(targetUrl, message.range || '');
+                } else {
+                  sendResponse({
+                    ok: true,
+                    status: resp.status,
+                    b64: toBase64(cloneBuf),
+                    contentRange: resp.headers.get('content-range') || '',
+                    contentType: cType || 'video/mp4',
+                    contentLength: cLen || cloneBuf.byteLength,
+                    resolvedUrl: targetUrl
+                  });
+                  return;
+                }
               }
-            });
+            }
+
             if (!resp.ok) {
-              sendResponse({ ok: false, error: `HTTP ${resp.status}` });
+              sendResponse({ ok: false, status: resp.status, error: `HTTP ${resp.status}` });
               return;
             }
+
             const buffer = await resp.arrayBuffer();
-            sendResponse({ ok: true, buffer });
+            sendResponse({
+              ok: true,
+              status: resp.status,
+              b64: toBase64(buffer),
+              contentRange: resp.headers.get('content-range') || '',
+              contentType: resp.headers.get('content-type') || 'video/mp4',
+              contentLength: parseInt(resp.headers.get('content-length') || '0', 10) || buffer.byteLength,
+              resolvedUrl: targetUrl
+            });
           } catch (err) {
             sendResponse({ ok: false, error: err.message });
           }

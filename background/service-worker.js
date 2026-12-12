@@ -489,9 +489,14 @@ async function handleRequest(details) {
         return; // Non-media internal googlevideo request ignored
       }
 
-      // Clean URL: strip range, sq, rn, rbuf to preserve full-length signed URL
+      // Clean URL: strip range, sq, rn, rbuf, and (if not signed in sparams) ump/srfvp
+      const sparamsSet = new Set((urlParams.get('sparams') || '').split(',').map(s => s.trim()).filter(Boolean));
+      const stripKeys = ['range', 'sq', 'rn', 'rbuf'];
+      if (!sparamsSet.has('ump')) stripKeys.push('ump');
+      if (!sparamsSet.has('srfvp')) stripKeys.push('srfvp');
+      const stripRegex = new RegExp(`([?&])(?:${stripKeys.join('|')})=[^&#]*`, 'g');
       const cleanUrl = url
-        .replace(/([?&])(?:range|sq|rn|rbuf)=[^&#]*/g, (m, p) => p === '?' ? '?' : '')
+        .replace(stripRegex, (m, p) => p === '?' ? '?' : '')
         .replace(/\?&/, '?')
         .replace(/\?(?=#|$)/, '');
 
@@ -2265,14 +2270,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       try {
         const { url, range } = message;
         const result = await fetchViaYouTubeTab(url, range);
-        if (result.ok) {
-          sendResponse({ ok: true, buffer: result.buffer });
-        } else {
-          sendResponse({ ok: false, error: result.error });
-        }
+        sendResponse(result || { ok: false, error: 'Empty response from YouTube tab' });
       } catch (err) {
         sendResponse({ ok: false, error: err.message });
       }
+    })();
+    return true;
+  }
+
+  // Session DNR rules scoped strictly to extension contexts (tabIds: [-1]) for YouTube Innertube / CDN requests
+  if (message.type === 'SET_YT_CLIENT_HEADERS') {
+    (async () => {
+      await setYouTubeHeadersSessionRule(message);
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+  if (message.type === 'CLEAR_YT_CLIENT_HEADERS') {
+    (async () => {
+      await clearYouTubeHeadersSessionRule();
+      sendResponse({ ok: true });
     })();
     return true;
   }
@@ -2691,6 +2708,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'CANCEL_DOWNLOAD') {
     const { itemId } = message;
     clearDownloadHeadersRule();
+    clearYouTubeHeadersSessionRule();
     chrome.runtime.sendMessage({
       type: 'CANCEL_BACKGROUND_DOWNLOAD',
       itemId
@@ -2738,6 +2756,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (status === 'complete' || status === 'failed' || status === 'cancelled') {
       activeDownloads.delete(itemId);
       clearDownloadHeadersRule();
+      clearYouTubeHeadersSessionRule();
     } else {
       activeDownloads.set(itemId, {
         itemId, status, percent, statusLabel, speedLabel
@@ -2958,14 +2977,18 @@ function notifyPopup(tabId, debounceMs = 0) {
  */
 async function fetchViaYouTubeTab(url, range = '') {
   try {
-    // Find an active YouTube tab
+    // Find an active YouTube tab (prefer watch/shorts/live tabs)
     const tabs = await chrome.tabs.query({ url: ['*://*.youtube.com/*', '*://www.youtube.com/*'] });
-    const ytTab = tabs.find(t => t.status === 'complete' && t.id >= 0 && !t.url.includes('youtube.com/tv'));
+    const validTabs = tabs.filter(t => t.id >= 0 && t.url && !t.url.includes('youtube.com/tv'));
+    const ytTab = validTabs.find(t => t.active && t.status === 'complete')
+      || validTabs.find(t => t.status === 'complete' && (t.url.includes('/watch') || t.url.includes('/shorts') || t.url.includes('/live')))
+      || validTabs.find(t => t.status === 'complete')
+      || validTabs[0];
     if (!ytTab) {
       return { ok: false, error: 'No active YouTube tab found' };
     }
     return new Promise((resolve) => {
-      const timeout = setTimeout(() => resolve({ ok: false, error: 'Tab fetch timeout' }), 30000);
+      const timeout = setTimeout(() => resolve({ ok: false, error: 'Tab fetch timeout' }), 45000);
       chrome.tabs.sendMessage(ytTab.id, {
         type: 'YT_FETCH_CHUNK',
         url,
@@ -2982,6 +3005,72 @@ async function fetchViaYouTubeTab(url, range = '') {
   } catch (err) {
     return { ok: false, error: err.message };
   }
+}
+
+const YT_SESSION_RULE_IDS = [3001, 3002];
+
+async function setYouTubeHeadersSessionRule({ userAgent = null, origin = null, referer = null } = {}) {
+  if (!chrome.declarativeNetRequest?.updateSessionRules) return;
+  try {
+    const requestHeaders = [];
+    if (userAgent) {
+      requestHeaders.push({ header: 'User-Agent', operation: 'set', value: userAgent });
+    }
+    if (origin === '__REMOVE__') {
+      requestHeaders.push({ header: 'Origin', operation: 'remove' });
+    } else if (origin) {
+      requestHeaders.push({ header: 'Origin', operation: 'set', value: origin });
+    }
+    if (referer === '__REMOVE__') {
+      requestHeaders.push({ header: 'Referer', operation: 'remove' });
+    } else if (referer) {
+      requestHeaders.push({ header: 'Referer', operation: 'set', value: referer });
+    }
+
+    if (requestHeaders.length === 0) {
+      await clearYouTubeHeadersSessionRule();
+      return;
+    }
+
+    const rules = [
+      {
+        id: 3001,
+        priority: 2,
+        action: { type: 'modifyHeaders', requestHeaders },
+        condition: {
+          tabIds: [-1],
+          urlFilter: '||googlevideo.com^',
+          resourceTypes: ['xmlhttprequest', 'media', 'other']
+        }
+      },
+      {
+        id: 3002,
+        priority: 2,
+        action: { type: 'modifyHeaders', requestHeaders },
+        condition: {
+          tabIds: [-1],
+          urlFilter: '||youtube.com/youtubei/',
+          resourceTypes: ['xmlhttprequest', 'other']
+        }
+      }
+    ];
+
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: YT_SESSION_RULE_IDS,
+      addRules: rules
+    });
+  } catch (e) {
+    console.warn('[MediaSniff] Failed to set YouTube session DNR rule:', e.message);
+  }
+}
+
+async function clearYouTubeHeadersSessionRule() {
+  if (!chrome.declarativeNetRequest?.updateSessionRules) return;
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: YT_SESSION_RULE_IDS
+    });
+  } catch (_) {}
 }
 
 async function fetchManifest(url, referer = null) {
