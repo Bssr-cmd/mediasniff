@@ -686,13 +686,22 @@ class DownloadTask {
     };
 
     try {
-      // ─── Candidate 1: Innertube (ANDROID_VR / TVHTML5 / fallbacks) ───
-      if (targetWatchUrl) {
+      // ─── Candidate 1: Primary Innertube (IOS -> fallback clients) ───
+      const triedClients = [];
+      const addInnertubeCandidate = async ({ innertubeOnly = true } = {}) => {
+        if (!targetWatchUrl) return null;
         try {
-          const result = await YouTubeDownloader.getDownloadUrl(targetWatchUrl, targetHeightStr, { preferMp4: true });
+          const result = await YouTubeDownloader.getDownloadUrl(targetWatchUrl, targetHeightStr, {
+            preferMp4: true,
+            skipClients: triedClients,
+            innertubeOnly,
+          });
+          if (result?.clientName) {
+            triedClients.push(result.clientName);
+          }
           if (result && (result.url || result.videoUrl)) {
-            pushCandidate({
-              source: `innertube:${result.clientName || 'fallback'}`,
+            const cand = {
+              source: result.clientName ? `innertube:${result.clientName}` : 'fallback',
               videoUrl: result.url || result.videoUrl,
               audioUrl: result.isCombined ? null : (result.audioUrl || null),
               isCombined: Boolean(result.isCombined),
@@ -702,12 +711,17 @@ class DownloadTask {
                 origin: result.clientOrigin || null,
                 referer: result.clientReferer || null,
               }
-            });
+            };
+            pushCandidate(cand);
+            return result.clientName || 'fallback';
           }
         } catch (fbErr) {
           console.warn('[MediaSniff Offscreen] YouTubeDownloader.getDownloadUrl error:', fbErr.message);
         }
-      }
+        return null;
+      };
+
+      await addInnertubeCandidate({ innertubeOnly: false });
 
       // ─── Candidate 2: Direct Captured googlevideo URLs ───
       {
@@ -991,6 +1005,10 @@ class DownloadTask {
           }
           lastErr = candErr;
           console.warn(`[MediaSniff YouTube] Candidate ${cand.source} failed (${candErr.message}), trying next candidate...`);
+          // If an Innertube client failed during stream download, lazily query the next Innertube client
+          if (cand.source.startsWith('innertube:')) {
+            await addInnertubeCandidate({ innertubeOnly: true });
+          }
         }
       }
 

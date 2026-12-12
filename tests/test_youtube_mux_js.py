@@ -258,14 +258,14 @@ def run_js_tests():
           try {
             const dl = await YouTubeDownloader.getDownloadUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ', '1080', { preferMp4: true });
             if (!dl) throw new Error('getDownloadUrl returned null');
-            if (innertubeClientsSeen[0] !== 'ANDROID_VR') throw new Error('Expected ANDROID_VR first, got ' + innertubeClientsSeen[0]);
-            if (dl.clientName !== 'ANDROID_VR') throw new Error('Expected ANDROID_VR clientName, got ' + dl.clientName);
+            if (innertubeClientsSeen[0] !== 'IOS') throw new Error('Expected IOS first, got ' + innertubeClientsSeen[0]);
+            if (dl.clientName !== 'IOS') throw new Error('Expected IOS clientName, got ' + dl.clientName);
             if (!dl.url.includes('itag=137')) throw new Error('Expected MP4 itag=137 preferred over WebM 248, got ' + dl.url);
             if (!dl.audioUrl.includes('itag=140')) throw new Error('Expected MP4 audio itag=140, got ' + dl.audioUrl);
 
             const headerMsgs = sentMessages.filter(m => m.type === 'SET_YT_CLIENT_HEADERS');
-            if (headerMsgs.length === 0 || !String(headerMsgs[0].userAgent).includes('oculus')) {
-              throw new Error('Expected Oculus ANDROID_VR User-Agent DNR rule');
+            if (headerMsgs.length === 0 || !String(headerMsgs[0].userAgent).includes('com.google.ios.youtube')) {
+              throw new Error('Expected com.google.ios.youtube User-Agent DNR rule');
             }
 
             const progressEvents = [];

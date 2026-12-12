@@ -3032,13 +3032,17 @@ async function setYouTubeHeadersSessionRule({ userAgent = null, origin = null, r
       return;
     }
 
+    const scopeCondition = chrome.runtime?.id
+      ? { initiatorDomains: [chrome.runtime.id] }
+      : { tabIds: [-1] };
+
     const rules = [
       {
         id: 3001,
         priority: 2,
         action: { type: 'modifyHeaders', requestHeaders },
         condition: {
-          tabIds: [-1],
+          ...scopeCondition,
           urlFilter: '||googlevideo.com^',
           resourceTypes: ['xmlhttprequest', 'media', 'other']
         }
@@ -3048,7 +3052,7 @@ async function setYouTubeHeadersSessionRule({ userAgent = null, origin = null, r
         priority: 2,
         action: { type: 'modifyHeaders', requestHeaders },
         condition: {
-          tabIds: [-1],
+          ...scopeCondition,
           urlFilter: '||youtube.com/youtubei/',
           resourceTypes: ['xmlhttprequest', 'other']
         }
