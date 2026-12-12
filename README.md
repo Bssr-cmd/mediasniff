@@ -42,7 +42,7 @@ Most modern streaming platforms (YouTube, Twitter/X, Instagram, Vimeo, and video
    - Select your target video quality (e.g. `2160p (4K)`, `1080p`, `720p`).
    - Select your desired audio track (AAC or Opus).
 5. **Download:**
-   - Click **Download** to start downloading. YouTube items automatically utilize the companion app and save directly to your **Downloads** folder (`C:\Users\<user>\Downloads`).
+   - Click **Download** to start downloading. YouTube items automatically utilize the companion app and save directly to your **Downloads** folder (`~/Downloads` on macOS/Linux, `C:\Users\<user>\Downloads` on Windows).
    - Click **Mux** to combine separate video and audio tracks in-browser using WebAssembly.
    - Click **Stream to Disk** for memory-efficient streaming directly to your hard drive.
 
@@ -62,18 +62,27 @@ Most modern streaming platforms (YouTube, Twitter/X, Instagram, Vimeo, and video
 5. Note your extension ID (or let the installer auto-detect it).
 
 ### 2. Register the Native Companion App (One-Time Setup)
-For 1080p & 4K YouTube downloads, run the automated installer script:
+For 1080p & 4K YouTube downloads, run the automated installer script for your OS:
 
-**On Windows (PowerShell):**
+**On macOS & Ubuntu / Linux:**
+```bash
+bash coapp/install.sh
+```
+*(To uninstall later: `bash coapp/uninstall.sh`)*
+
+**On Windows (PowerShell or Double-Click `coapp\install.bat`):**
 ```powershell
 powershell -ExecutionPolicy Bypass -File coapp\install_coapp.ps1
 ```
+*(Or cross-platform directly via Python: `python3 coapp/install_coapp.py`)*
 
-The script will:
-- Detect your installed Chrome / Edge / Brave profiles and extension ID.
-- Configure `coapp/net.mediasniff.coapp.json` with the required `allowed_origins`.
-- Register the `net.mediasniff.coapp` native messaging host in the Windows Registry (`HKCU:\Software\Google\Chrome\NativeMessagingHosts`).
-- Verify the bundled `yt-dlp.exe` and `ffmpeg.exe` binaries.
+The installer automatically:
+- Detects your installed Chrome / Edge / Brave / Chromium / Vivaldi profiles and active MediaSniff extension ID.
+- Generates the native launcher wrapper (`coapp/coapp.sh` on macOS/Linux, `coapp/coapp.bat` on Windows).
+- Registers `net.mediasniff.coapp` in your browser's Native Messaging Hosts directory (macOS `~/Library/Application Support/.../NativeMessagingHosts/`, Linux `~/.config/.../NativeMessagingHosts/` + Snap/Flatpak Chromium, or Windows Registry `HKCU:\Software\...\NativeMessagingHosts`).
+- Downloads the matching `yt-dlp` and `ffmpeg` binaries for your OS & CPU architecture (x64 or Apple Silicon / ARM64) if not already installed.
+
+> **Ubuntu Snap Chromium Note:** If you installed Chromium via Ubuntu Snap, keep the `mediasniff` folder in a non-hidden directory under your home folder (such as `~/mediasniff` or `~/Downloads/mediasniff`) so Snap confinement permits Chromium to execute `coapp/coapp.sh`.
 
 ---
 
@@ -90,9 +99,9 @@ flowchart TD
     end
 
     subgraph Native["Local System (Native Companion Host)"]
-        C -->|"chrome.runtime.connectNative"| G["coapp/coapp.bat & coapp.py"]
-        G --> H["coapp/yt-dlp.exe (Stream Acquisition)"]
-        H --> I["coapp/ffmpeg.exe (Remuxing Engine)"]
+        C -->|"chrome.runtime.connectNative"| G["coapp/coapp.sh or coapp.bat & coapp.py"]
+        G --> H["yt-dlp (Stream Acquisition)"]
+        H --> I["ffmpeg (Remuxing Engine)"]
         I --> J["Saved to Downloads Folder"]
         G -.->|"Progress Updates via Stdio"| C
     end
@@ -116,13 +125,15 @@ flowchart TD
 
 * **YouTube shows HTTP 403 or Video Stream Error:**
   - MediaSniff includes an **In-Tab Fetch Delegation** engine that bypasses 403 blocks directly from the browser tab!
-  - If using the Native Companion mode, ensure the companion app is installed by running `coapp\install_coapp.ps1`.
+  - If using the Native Companion mode, ensure the companion app is installed by running `bash coapp/install.sh` (macOS/Linux) or `coapp\install_coapp.ps1` (Windows).
   - Reload the extension in `chrome://extensions/`.
 * **Twitter/X Video Fails to Mux:**
   - Twitter/X uses fragmented HLS streams. The in-browser WASM multiplexer includes sample verification fallbacks across chunk tables (`stsz`, `stts`, `stco`, `co64`).
   - Make sure the video has played for at least 1-2 seconds on the page before clicking Download so all initial variant playlists are sniffed.
 * **Companion App Not Found:**
-  - Verify that `HKCU:\Software\Google\Chrome\NativeMessagingHosts\net.mediasniff.coapp` exists in the Windows Registry pointing to `coapp\net.mediasniff.coapp.json`.
+  - **macOS:** Verify `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/net.mediasniff.coapp.json` exists and points to `coapp/coapp.sh` with executable permissions (`chmod +x coapp/coapp.sh`).
+  - **Linux / Ubuntu:** Verify `~/.config/google-chrome/NativeMessagingHosts/net.mediasniff.coapp.json` (or `~/.config/chromium/NativeMessagingHosts/...` / `~/snap/chromium/common/chromium/NativeMessagingHosts/...`) exists and points to `coapp/coapp.sh`.
+  - **Windows:** Verify that `HKCU:\Software\Google\Chrome\NativeMessagingHosts\net.mediasniff.coapp` exists in the Windows Registry pointing to `coapp\net.mediasniff.coapp.json`.
 
 ---
 

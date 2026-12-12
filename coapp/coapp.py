@@ -10,7 +10,14 @@ import shutil
 import ssl
 import uuid
 import re
+import signal
 import threading
+
+COAPP_DIR = os.path.dirname(os.path.abspath(__file__))
+if COAPP_DIR not in sys.path:
+    sys.path.insert(0, COAPP_DIR)
+
+import platform_bins
 
 # Windows binary stdio configuration to prevent newline translation corruption
 if sys.platform == "win32":
@@ -61,6 +68,8 @@ ACTIVE_PROCESSES = {}
 ACTIVE_PROCESSES_LOCK = threading.Lock()
 CANCELLED_JOBS = set()
 CANCELLED_JOBS_LOCK = threading.Lock()
+TEMP_COOKIE_FILES = set()
+TEMP_COOKIE_FILES_LOCK = threading.Lock()
 
 def register_process(job_id, proc):
     if not job_id:
@@ -102,7 +111,17 @@ def kill_process(proc):
                 creationflags=CREATE_NO_WINDOW
             )
         else:
-            proc.terminate()
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                proc.terminate()
     except Exception as e:
         log(f"Error terminating process tree: {e}")
         try:
@@ -110,16 +129,27 @@ def kill_process(proc):
         except Exception:
             pass
 
+def popen_platform_kwargs():
+    kwargs = {"env": platform_bins.build_subprocess_env(COAPP_DIR)}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = CREATE_NO_WINDOW
+    else:
+        kwargs["start_new_session"] = True
+    return kwargs
+
 def sanitize_filename(filename, default="download.mp4"):
-    """Sanitize filename to prevent directory traversal and Windows-illegal characters."""
+    """Sanitize filename to prevent directory traversal and cross-platform illegal characters."""
     if not filename or not isinstance(filename, str):
         return default
     # Strip directory components
     filename = os.path.basename(filename)
-    # Replace forbidden Windows characters: < > : " / \ | ? *
-    filename = re.sub(r'[<>:"/\\|?*]', '_', filename)
+    # Replace forbidden characters across Windows/macOS/Linux and control chars
+    filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', filename)
     # Strip trailing periods and spaces (forbidden by Windows filesystem)
     filename = filename.strip('. ')
+    if len(filename) > 200:
+        stem, ext = os.path.splitext(filename)
+        filename = stem[: max(1, 200 - len(ext))].strip('. ') + ext
     return filename or default
 
 def get_message():
@@ -191,102 +221,38 @@ def download_file(url, filepath, label, start_pct, end_pct, custom_headers=None,
                 send_message(msg_out)
 
 def find_ffmpeg():
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    local_ffmpeg = os.path.join(base_dir, "ffmpeg.exe" if os.name == 'nt' else "ffmpeg")
-    if os.path.exists(local_ffmpeg) and os.path.getsize(local_ffmpeg) > 1000:
-        log(f"Found local FFmpeg: {local_ffmpeg}")
-        return local_ffmpeg
-    
-    found = shutil.which("ffmpeg")
+    found = platform_bins.find_tool("ffmpeg", COAPP_DIR)
     if found:
-        log(f"Found system PATH FFmpeg: {found}")
-        return found
-        
-    return None
+        log(f"Found FFmpeg: {found}")
+    return found
 
 def auto_download_ffmpeg(job_id=None):
     log("Auto-downloading FFmpeg static binary dependency...")
-    coapp_dir = os.path.dirname(os.path.abspath(__file__))
-    output_exe = os.path.join(coapp_dir, "ffmpeg.exe")
-    gz_path = os.path.join(coapp_dir, "ffmpeg.gz")
-    gz_url = "https://github.com/eugeneware/ffmpeg-static/releases/download/b5.0.1/win32-x64.gz"
-    
-    try:
-        import gzip
-        msg_dl = {"status": "progress", "percent": 81, "statusLabel": "Downloading FFmpeg dependency..."}
+
+    def _progress(pct, lbl):
+        msg_dl = {"status": "progress", "percent": pct, "statusLabel": lbl}
         if job_id:
             msg_dl["jobId"] = job_id
         send_message(msg_dl)
-        
-        req = urllib.request.Request(gz_url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, context=ctx) as response, open(gz_path, 'wb') as out_file:
-            shutil.copyfileobj(response, out_file)
-            
-        msg_ex = {"status": "progress", "percent": 83, "statusLabel": "Extracting FFmpeg binary..."}
-        if job_id:
-            msg_ex["jobId"] = job_id
-        send_message(msg_ex)
-        
-        with gzip.open(gz_path, 'rb') as f_in, open(output_exe, 'wb') as f_out:
-            shutil.copyfileobj(f_in, f_out)
-            
-        log("FFmpeg dependency successfully auto-downloaded!")
-        return output_exe
-    except Exception as e:
-        log(f"Failed to auto-download FFmpeg: {e}")
-        if os.path.exists(output_exe):
-            try:
-                os.remove(output_exe)
-            except Exception:
-                pass
-        return None
-    finally:
-        if os.path.exists(gz_path):
-            try:
-                os.remove(gz_path)
-            except Exception:
-                pass
+
+    return platform_bins.download_ffmpeg_binary(COAPP_DIR, progress_cb=_progress, log_fn=log)
 
 def find_ytdlp():
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    local_ytdlp = os.path.join(base_dir, "yt-dlp.exe" if os.name == 'nt' else "yt-dlp")
-    if os.path.exists(local_ytdlp) and os.path.getsize(local_ytdlp) > 1000:
-        return local_ytdlp
-    if shutil.which("yt-dlp"):
-        return shutil.which("yt-dlp")
-    return None
+    found = platform_bins.find_tool("yt-dlp", COAPP_DIR)
+    if found:
+        log(f"Found yt-dlp: {found}")
+    return found
 
 def auto_download_ytdlp(job_id=None):
     log("Auto-downloading yt-dlp dependency...")
-    msg_dl = {"status": "progress", "percent": 5, "statusLabel": "Downloading yt-dlp dependency..."}
-    if job_id:
-        msg_dl["jobId"] = job_id
-    send_message(msg_dl)
-    
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    if os.name == 'nt':
-        url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-        output_exe = os.path.join(base_dir, "yt-dlp.exe")
-    else:
-        url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
-        output_exe = os.path.join(base_dir, "yt-dlp")
-        
-    try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, context=ctx) as response, open(output_exe, 'wb') as out_file:
-            shutil.copyfileobj(response, out_file)
-        if os.name != 'nt':
-            os.chmod(output_exe, os.stat(output_exe).st_mode | 0o111)
-        log("yt-dlp dependency successfully auto-downloaded!")
-        return output_exe
-    except Exception as e:
-        log(f"Failed to auto-download yt-dlp: {e}")
-        if os.path.exists(output_exe):
-            try:
-                os.remove(output_exe)
-            except Exception:
-                pass
-        return None
+
+    def _progress(pct, lbl):
+        msg_dl = {"status": "progress", "percent": pct, "statusLabel": lbl}
+        if job_id:
+            msg_dl["jobId"] = job_id
+        send_message(msg_dl)
+
+    return platform_bins.download_ytdlp_binary(COAPP_DIR, progress_cb=_progress, log_fn=log)
 
 def handle_ytdlp_download(msg):
     job_id = msg.get("jobId") or msg.get("itemId")
@@ -296,7 +262,7 @@ def handle_ytdlp_download(msg):
     cookies = msg.get("cookies")
     headers = msg.get("headers") or {}
 
-    def report(status, percent=None, status_label=None, error=None):
+    def report(status, percent=None, status_label=None, error=None, output_file=None):
         out = {"status": status}
         if job_id:
             out["jobId"] = job_id
@@ -306,6 +272,8 @@ def handle_ytdlp_download(msg):
             out["statusLabel"] = status_label
         if error is not None:
             out["error"] = error
+        if output_file is not None:
+            out["outputFile"] = output_file
         send_message(out)
     
     if not url:
@@ -315,10 +283,7 @@ def handle_ytdlp_download(msg):
     with CANCELLED_JOBS_LOCK:
         CANCELLED_JOBS.discard(job_id)
 
-    downloads_dir = os.path.join(os.path.expanduser("~"), "Downloads")
-    if not os.path.exists(downloads_dir):
-        downloads_dir = os.getcwd()
-        
+    downloads_dir = platform_bins.get_downloads_dir()
     output_path = os.path.join(downloads_dir, filename)
     log(f"yt-dlp Output path: {output_path} (jobId: {job_id})")
     
@@ -382,6 +347,10 @@ def handle_ytdlp_download(msg):
             cookie_file = os.path.join(tempfile.gettempdir(), f"ms_cookies_{uuid.uuid4().hex}.txt")
             with open(cookie_file, "w", encoding="utf-8") as f:
                 f.write(cookies)
+            if os.name != "nt":
+                os.chmod(cookie_file, 0o600)
+            with TEMP_COOKIE_FILES_LOCK:
+                TEMP_COOKIE_FILES.add(cookie_file)
             cmd.extend(["--cookies", cookie_file])
             log(f"Injected temporary cookie jar ({len(cookies)} bytes) for jobId: {job_id}")
         except Exception as ce:
@@ -400,7 +369,7 @@ def handle_ytdlp_download(msg):
             universal_newlines=True,
             encoding='utf-8',
             errors='replace',
-            creationflags=CREATE_NO_WINDOW
+            **popen_platform_kwargs()
         )
         register_process(job_id, process)
         
@@ -431,7 +400,7 @@ def handle_ytdlp_download(msg):
             
         if process.returncode == 0:
             log(f"yt-dlp download completed successfully! (jobId: {job_id})")
-            report("complete", status_label=f"Saved to Downloads: {filename}")
+            report("complete", status_label=f"Saved to Downloads: {filename}", output_file=output_path)
         else:
             error_detail = next((l for l in reversed(last_output_lines) if "ERROR" in l.upper()), None)
             if not error_detail and last_output_lines:
@@ -449,12 +418,15 @@ def handle_ytdlp_download(msg):
     finally:
         unregister_process(job_id)
         # Secure cleanup: delete temporary cookie file immediately upon completion/failure
-        if cookie_file and os.path.exists(cookie_file):
-            try:
-                os.remove(cookie_file)
-                log(f"Cleaned up temporary cookie jar for jobId: {job_id}")
-            except Exception as d_err:
-                log(f"Warning: Failed to remove temp cookie file: {d_err}")
+        if cookie_file:
+            with TEMP_COOKIE_FILES_LOCK:
+                TEMP_COOKIE_FILES.discard(cookie_file)
+            if os.path.exists(cookie_file):
+                try:
+                    os.remove(cookie_file)
+                    log(f"Cleaned up temporary cookie jar for jobId: {job_id}")
+                except Exception as d_err:
+                    log(f"Warning: Failed to remove temp cookie file: {d_err}")
 
 def handle_download_and_mux(msg):
     job_id = msg.get("jobId") or msg.get("itemId")
@@ -464,7 +436,7 @@ def handle_download_and_mux(msg):
     filename = sanitize_filename(raw_filename)
     headers = msg.get("headers") or {}
 
-    def report(status, percent=None, status_label=None, error=None):
+    def report(status, percent=None, status_label=None, error=None, output_file=None):
         out = {"status": status}
         if job_id:
             out["jobId"] = job_id
@@ -474,6 +446,8 @@ def handle_download_and_mux(msg):
             out["statusLabel"] = status_label
         if error is not None:
             out["error"] = error
+        if output_file is not None:
+            out["outputFile"] = output_file
         send_message(out)
     
     if not video_url:
@@ -483,11 +457,8 @@ def handle_download_and_mux(msg):
     with CANCELLED_JOBS_LOCK:
         CANCELLED_JOBS.discard(job_id)
 
-    # Resolve standard Windows Downloads folder
-    downloads_dir = os.path.join(os.path.expanduser("~"), "Downloads")
-    if not os.path.exists(downloads_dir):
-        downloads_dir = os.getcwd()
-        
+    # Resolve user Downloads folder across Windows, macOS, and Linux
+    downloads_dir = platform_bins.get_downloads_dir()
     output_path = os.path.join(downloads_dir, filename)
     log(f"Output path resolved: {output_path} (jobId: {job_id})")
     
@@ -543,7 +514,7 @@ def handle_download_and_mux(msg):
             text=True,
             encoding='utf-8',
             errors='replace',
-            creationflags=CREATE_NO_WINDOW
+            **popen_platform_kwargs()
         )
         register_process(job_id, proc)
         stdout, stderr = proc.communicate()
@@ -570,7 +541,7 @@ def handle_download_and_mux(msg):
                 text=True,
                 encoding='utf-8',
                 errors='replace',
-                creationflags=CREATE_NO_WINDOW
+                **popen_platform_kwargs()
             )
             register_process(job_id, proc_fallback)
             stdout, stderr = proc_fallback.communicate()
@@ -585,7 +556,7 @@ def handle_download_and_mux(msg):
                 raise Exception(f"FFmpeg muxing failed: {err_snippet}")
             
         log(f"Lossless muxing completed successfully! (jobId: {job_id})")
-        report("complete", status_label=f"Saved to Downloads: {filename}")
+        report("complete", status_label=f"Saved to Downloads: {filename}", output_file=output_path)
         
     except Exception as e:
         if is_job_cancelled(job_id):
@@ -646,13 +617,22 @@ def main():
             log(f"Main loop error: {e}")
             break
 
-    # Clean up all active child processes on exit
+    # Clean up all active child processes and ephemeral cookie files on exit
     with ACTIVE_PROCESSES_LOCK:
         for jid, p in list(ACTIVE_PROCESSES.items()):
             try:
                 kill_process(p)
             except Exception:
                 pass
+    with TEMP_COOKIE_FILES_LOCK:
+        for cf in list(TEMP_COOKIE_FILES):
+            try:
+                if os.path.exists(cf):
+                    os.remove(cf)
+                    log(f"Cleaned up temporary cookie jar on exit: {cf}")
+            except Exception:
+                pass
+        TEMP_COOKIE_FILES.clear()
 
 if __name__ == '__main__':
     main()

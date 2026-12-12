@@ -16,10 +16,14 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COAPP_DIR = os.path.join(REPO_ROOT, "coapp")
+if COAPP_DIR not in sys.path:
+    sys.path.insert(0, COAPP_DIR)
+import platform_bins
+
 COAPP_PATH = os.path.join(COAPP_DIR, "coapp.py")
-YTDLP_BIN = os.path.join(COAPP_DIR, "yt-dlp.exe")
-FFMPEG_BIN = os.path.join(COAPP_DIR, "ffmpeg.exe")
-DOWNLOADS_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
+YTDLP_BIN = platform_bins.find_tool("yt-dlp", COAPP_DIR) or os.path.join(COAPP_DIR, platform_bins.get_binary_name("yt-dlp"))
+FFMPEG_BIN = platform_bins.find_tool("ffmpeg", COAPP_DIR) or os.path.join(COAPP_DIR, platform_bins.get_binary_name("ffmpeg"))
+DOWNLOADS_DIR = platform_bins.get_downloads_dir()
 
 def encode_message(msg):
     encoded = json.dumps(msg, separators=(',', ':')).encode('utf-8')

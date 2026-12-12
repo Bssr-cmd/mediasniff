@@ -7,5 +7,6 @@ __pycache__/
 coapp/*.exe
 coapp/*.gz
 coapp/coapp.log
+coapp/coapp.sh
 coapp/python/
 dist/
