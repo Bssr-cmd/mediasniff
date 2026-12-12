@@ -402,6 +402,7 @@ async function handleRequest(details) {
   await storageInitPromise;
   // Skip extension/internal requests
   if (details.tabId < 0) {
+    if (details.initiator && details.initiator.startsWith('chrome-extension://')) return;
     if (!GOOGLEVIDEO_PATTERN.test(details.url)) return;
     for (const [tId, map] of mediaRegistry.entries()) {
       if (Array.from(map.values()).some(m => m.source === 'youtube')) {
@@ -1562,7 +1563,44 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (!tabMedia || tabMedia.size === 0) {
             tabMedia = await restoreTabMedia(tabId);
           }
-          sendResponse({ media: tabMedia ? Array.from(tabMedia.values()) : [] });
+          let items = tabMedia ? Array.from(tabMedia.values()) : [];
+          try {
+            const tab = await chrome.tabs.get(tabId);
+            const activeYtId = tab?.url ? getActiveYouTubeVideoId(tab.url) : null;
+            if (activeYtId && !items.some(i => i && (i.youtubeId === activeYtId || (i.source === 'youtube' && i.id === `yt-${activeYtId}`)))) {
+              const cleanTitle = (tab.title || `YouTube Video (${activeYtId})`).replace(/\s*-\s*YouTube$/i, '').trim() || `YouTube Video (${activeYtId})`;
+              const pendingAudio = pendingYouTubeAudio.get(`${tabId}_${activeYtId}`);
+              const pendingVideo = pendingYouTubeVideo.get(`${tabId}_${activeYtId}`);
+              const fallbackItem = {
+                id: `yt-${activeYtId}`,
+                type: 'youtube',
+                source: 'youtube',
+                youtubeId: activeYtId,
+                url: tab.url,
+                pageUrl: tab.url,
+                title: cleanTitle,
+                thumbnail: `https://i.ytimg.com/vi/${activeYtId}/hqdefault.jpg`,
+                variants: [
+                  { label: '1080p (1920x1080)', quality: '1080p', width: 1920, height: 1080, isMux: true, ext: 'mp4' },
+                  { label: '720p (1280x720)', quality: '720p', width: 1280, height: 720, ext: 'mp4' },
+                  { label: '480p', quality: '480p', width: 854, height: 480, isMux: true, ext: 'mp4' },
+                  { label: '360p', quality: '360p', width: 640, height: 360, ext: 'mp4' }
+                ],
+                directAudioUrls: pendingAudio ? { ...pendingAudio } : {},
+                directVideoUrls: pendingVideo ? { ...pendingVideo } : {},
+                audioUrl: pendingAudio?.mp4 || pendingAudio?.webm || pendingAudio?.default || null,
+                videoUrl: pendingVideo?.['1080'] || pendingVideo?.['720'] || pendingVideo?.default || null,
+                timestamp: Date.now()
+              };
+              const targetMap = mediaRegistry.get(tabId) || new Map();
+              targetMap.set(fallbackItem.id, fallbackItem);
+              mediaRegistry.set(tabId, targetMap);
+              saveTabMedia(tabId, targetMap);
+              updateBadge(tabId);
+              items = Array.from(targetMap.values());
+            }
+          } catch (_) {}
+          sendResponse({ media: items });
         } else {
           // If no tabId specified, return all items from all active tab registries
           const allItems = [];
@@ -1819,6 +1857,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         existing.totalDuration = info.lengthSeconds || existing.totalDuration;
         existing.isLive = info.isLive !== undefined ? info.isLive : existing.isLive;
         if (message.jsUrl) existing.jsUrl = message.jsUrl;
+        if (message.visitorData) existing.visitorData = message.visitorData;
         if (message.adaptiveFormats && message.adaptiveFormats.length > 0) {
           existing.rawAdaptiveFormats = message.adaptiveFormats;
         }
@@ -1901,6 +1940,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         youtubeId: info.videoId,
         thumbnail: reliableThumbnail,
         jsUrl: message.jsUrl,
+        visitorData: message.visitorData || null,
         rawAdaptiveFormats: message.adaptiveFormats || [],
         rawFormats: message.formats || [],
         directAudioUrls: initialAudioUrls,
@@ -2822,8 +2862,24 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       // If user navigates to a different page, clear previous media
       if (oldUrlPath && oldUrlPath !== newUrlPath) {
         console.log(`[MediaSniff] Tab ${tabId} navigated from ${oldUrlPath} to ${newUrlPath}, clearing media.`);
+        const newYtId = getActiveYouTubeVideoId(newUrlPath);
+        const existingMap = mediaRegistry.get(tabId);
+        let preservedYt = null;
+        if (newYtId && existingMap) {
+          for (const item of existingMap.values()) {
+            if (item && (item.source === 'youtube' || item.type === 'youtube') && item.youtubeId === newYtId) {
+              preservedYt = item;
+              break;
+            }
+          }
+        }
         mediaRegistry.delete(tabId);
         clearTabMediaStorage(tabId);
+        if (preservedYt) {
+          const restoredMap = new Map([[preservedYt.id, preservedYt]]);
+          mediaRegistry.set(tabId, restoredMap);
+          saveTabMedia(tabId, restoredMap);
+        }
         for (const key of pendingYouTubeAudio.keys()) {
           if (key.startsWith(`${tabId}_`)) pendingYouTubeAudio.delete(key);
         }
@@ -3007,7 +3063,7 @@ async function fetchViaYouTubeTab(url, range = '') {
   }
 }
 
-const YT_SESSION_RULE_IDS = [3001, 3002];
+const YT_SESSION_RULE_IDS = [3001, 3002, 3003, 3004];
 
 async function setYouTubeHeadersSessionRule({ userAgent = null, origin = null, referer = null } = {}) {
   if (!chrome.declarativeNetRequest?.updateSessionRules) return;
@@ -3032,17 +3088,13 @@ async function setYouTubeHeadersSessionRule({ userAgent = null, origin = null, r
       return;
     }
 
-    const scopeCondition = chrome.runtime?.id
-      ? { initiatorDomains: [chrome.runtime.id] }
-      : { tabIds: [-1] };
-
-    const rules = [
+    const baseRules = [
       {
         id: 3001,
         priority: 2,
         action: { type: 'modifyHeaders', requestHeaders },
         condition: {
-          ...scopeCondition,
+          tabIds: [-1],
           urlFilter: '||googlevideo.com^',
           resourceTypes: ['xmlhttprequest', 'media', 'other']
         }
@@ -3052,7 +3104,7 @@ async function setYouTubeHeadersSessionRule({ userAgent = null, origin = null, r
         priority: 2,
         action: { type: 'modifyHeaders', requestHeaders },
         condition: {
-          ...scopeCondition,
+          tabIds: [-1],
           urlFilter: '||youtube.com/youtubei/',
           resourceTypes: ['xmlhttprequest', 'other']
         }
@@ -3061,8 +3113,40 @@ async function setYouTubeHeadersSessionRule({ userAgent = null, origin = null, r
 
     await chrome.declarativeNetRequest.updateSessionRules({
       removeRuleIds: YT_SESSION_RULE_IDS,
-      addRules: rules
+      addRules: baseRules
     });
+
+    if (chrome.runtime?.id) {
+      try {
+        await chrome.declarativeNetRequest.updateSessionRules({
+          removeRuleIds: [3003, 3004],
+          addRules: [
+            {
+              id: 3003,
+              priority: 2,
+              action: { type: 'modifyHeaders', requestHeaders },
+              condition: {
+                initiatorDomains: [chrome.runtime.id],
+                urlFilter: '||googlevideo.com^',
+                resourceTypes: ['xmlhttprequest', 'media', 'other']
+              }
+            },
+            {
+              id: 3004,
+              priority: 2,
+              action: { type: 'modifyHeaders', requestHeaders },
+              condition: {
+                initiatorDomains: [chrome.runtime.id],
+                urlFilter: '||youtube.com/youtubei/',
+                resourceTypes: ['xmlhttprequest', 'other']
+              }
+            }
+          ]
+        });
+      } catch (_) {
+        // tabIds: [-1] rules are already active
+      }
+    }
   } catch (e) {
     console.warn('[MediaSniff] Failed to set YouTube session DNR rule:', e.message);
   }

@@ -688,6 +688,7 @@ class DownloadTask {
     try {
       // ─── Candidate 1: Primary Innertube (IOS -> fallback clients) ───
       const triedClients = [];
+      let hlsFallbackCandidate = null;
       const addInnertubeCandidate = async ({ innertubeOnly = true } = {}) => {
         if (!targetWatchUrl) return null;
         try {
@@ -695,9 +696,26 @@ class DownloadTask {
             preferMp4: true,
             skipClients: triedClients,
             innertubeOnly,
+            hintVisitorData: this.item.visitorData || null,
           });
           if (result?.clientName) {
             triedClients.push(result.clientName);
+          }
+          if (result?.hlsManifestUrl && !hlsFallbackCandidate) {
+            hlsFallbackCandidate = {
+              source: `innertube_hls:${result.clientName || 'yt'}`,
+              videoUrl: result.hlsManifestUrl,
+              audioUrl: null,
+              isCombined: true,
+              isHlsManifest: true,
+              filename: this.options.filename || result.filename || null,
+              fetchOptions: {
+                clientName: result.clientName || null,
+                userAgent: result.clientUserAgent || null,
+                origin: result.clientOrigin || null,
+                referer: result.clientReferer || null,
+              }
+            };
           }
           if (result && (result.url || result.videoUrl)) {
             const cand = {
@@ -707,6 +725,7 @@ class DownloadTask {
               isCombined: Boolean(result.isCombined),
               filename: this.options.filename || result.filename || null,
               fetchOptions: {
+                clientName: result.clientName || null,
                 userAgent: result.clientUserAgent || null,
                 origin: result.clientOrigin || null,
                 referer: result.clientReferer || null,
@@ -722,6 +741,9 @@ class DownloadTask {
       };
 
       await addInnertubeCandidate({ innertubeOnly: false });
+      if (hlsFallbackCandidate) {
+        pushCandidate(hlsFallbackCandidate);
+      }
 
       // ─── Candidate 2: Direct Captured googlevideo URLs ───
       {
@@ -900,8 +922,10 @@ class DownloadTask {
           console.log(`[MediaSniff YouTube] Trying candidate ${idx + 1}/${candidates.length} (${cand.source})`);
           let finalBlob;
 
-          if (cand.isCombined) {
-            this.reportProgress(20, 'Downloading from YouTube...', '');
+          if (cand.isHlsManifest) {
+            finalBlob = await this._downloadYouTubeHlsCandidate(cand, targetHeight);
+          } else if (cand.isCombined) {
+            this.reportProgress(20, idx > 0 ? `Fallback (${cand.source}): downloading...` : 'Downloading from YouTube...', '');
             finalBlob = await YouTubeDownloader.downloadStream(
               cand.videoUrl,
               (p) => {
@@ -912,7 +936,7 @@ class DownloadTask {
               cand.fetchOptions
             );
           } else {
-            this.reportProgress(20, 'Downloading video stream...', '');
+            this.reportProgress(20, idx > 0 ? `Fallback (${cand.source}): downloading video...` : 'Downloading video stream...', '');
             const videoBlob = await YouTubeDownloader.downloadStream(
               cand.videoUrl,
               (p) => {
@@ -1016,6 +1040,98 @@ class DownloadTask {
     } finally {
       await YouTubeDownloader._clearClientHeaders();
     }
+  }
+
+  async _downloadYouTubeHlsCandidate(cand, targetHeight = 1080) {
+    const fetchOpts = cand.fetchOptions || {};
+    await YouTubeDownloader._setClientHeaders({
+      userAgent: fetchOpts.userAgent || null,
+      origin: fetchOpts.origin || '__REMOVE__',
+      referer: fetchOpts.referer || '__REMOVE__',
+    });
+
+    this.reportProgress(15, 'Fetching YouTube HLS playlist...', '');
+    const masterResp = await fetch(cand.videoUrl, {
+      signal: this.abortController.signal,
+      credentials: 'omit',
+    });
+    if (!masterResp.ok) {
+      throw new Error(`YouTube HLS master failed: HTTP ${masterResp.status}`);
+    }
+    const masterText = await masterResp.text();
+    const { HLSParser } = await import(chrome.runtime.getURL('lib/hls-parser.js'));
+    const parsedMaster = HLSParser.parse(masterText, cand.videoUrl);
+
+    let videoPlaylistUrl = cand.videoUrl;
+    let audioPlaylistUrl = null;
+    if (parsedMaster.variants && parsedMaster.variants.length > 0) {
+      const sorted = [...parsedMaster.variants].sort((a, b) => (b.height || 0) - (a.height || 0));
+      const chosen = sorted.find(v => (v.height || 0) <= targetHeight) || sorted[0];
+      videoPlaylistUrl = chosen.url || chosen.uri || cand.videoUrl;
+      if (parsedMaster.audioTracks && parsedMaster.audioTracks.length > 0) {
+        const audioMatch = (chosen.audioGroup
+          ? parsedMaster.audioTracks.find(a => a.groupId === chosen.audioGroup)
+          : null) || parsedMaster.audioTracks.find(a => a.isDefault) || parsedMaster.audioTracks[0];
+        audioPlaylistUrl = audioMatch?.uri || audioMatch?.url || null;
+      }
+    }
+
+    const vResp = await fetch(videoPlaylistUrl, {
+      signal: this.abortController.signal,
+      credentials: 'omit',
+    });
+    if (!vResp.ok) throw new Error(`YouTube HLS video playlist failed: HTTP ${vResp.status}`);
+    const parsedVideo = HLSParser.parse(await vResp.text(), videoPlaylistUrl);
+    if (!parsedVideo.segments || parsedVideo.segments.length === 0) {
+      throw new Error('YouTube HLS video playlist contained no segments.');
+    }
+
+    const vDownloader = new SegmentDownloader({
+      concurrency: 6,
+      onProgress: (p) => {
+        const overall = Math.round(20 + p.percent * (audioPlaylistUrl ? 0.35 : 0.70));
+        this.reportProgress(overall, `HLS Video: ${p.completed}/${p.total}`, p.speedLabel);
+      }
+    });
+    vDownloader.abortController = this.abortController;
+    const vResult = await vDownloader.downloadAll(parsedVideo.segments, parsedVideo.initSegment || null);
+    const vFmt = Transmuxer.detectFormat(vResult.init, vResult.segments[0]);
+    const videoBlob = Transmuxer.merge(vResult.init, vResult.segments);
+    const videoBuffer = await videoBlob.arrayBuffer();
+
+    let audioBuffer = null;
+    if (audioPlaylistUrl) {
+      const aResp = await fetch(audioPlaylistUrl, {
+        signal: this.abortController.signal,
+        credentials: 'omit',
+      });
+      if (!aResp.ok) throw new Error(`YouTube HLS audio playlist failed: HTTP ${aResp.status}`);
+      const parsedAudio = HLSParser.parse(await aResp.text(), audioPlaylistUrl);
+      if (parsedAudio.segments && parsedAudio.segments.length > 0) {
+        const aDownloader = new SegmentDownloader({
+          concurrency: 6,
+          onProgress: (p) => {
+            const overall = Math.round(55 + p.percent * 0.25);
+            this.reportProgress(overall, `HLS Audio: ${p.completed}/${p.total}`, p.speedLabel);
+          }
+        });
+        aDownloader.abortController = this.abortController;
+        const aResult = await aDownloader.downloadAll(parsedAudio.segments, parsedAudio.initSegment || null);
+        audioBuffer = await Transmuxer.merge(aResult.init, aResult.segments).arrayBuffer();
+      }
+    }
+
+    if (!audioBuffer && vFmt === 'ts') {
+      this.reportProgress(90, 'Converting MPEG-TS to MP4...', '');
+      return TSToMP4Converter.convert(vResult.segments, (progress) => {
+        this.reportProgress(Math.round(90 + progress * 0.06), 'Converting MPEG-TS to MP4...', '');
+      });
+    }
+
+    this.reportProgress(82, 'Remuxing HLS tracks (WASM)...', '');
+    return await WASMMuxer.mux(videoBuffer, audioBuffer, (progress) => {
+      this.reportProgress(Math.round(82 + progress * 0.13), 'Remuxing HLS tracks (WASM)...', '');
+    });
   }
   triggerNativeDownload(videoUrl, audioUrl, filename) {
     return new Promise((resolve, reject) => {

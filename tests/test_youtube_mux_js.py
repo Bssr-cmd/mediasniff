@@ -143,9 +143,11 @@ def run_js_tests():
         # 1. Syntax check all modified JS files directly in V8 via Blob / Function
         js_files = [
             "lib/youtube-downloader.js",
+            "lib/ts-converter.js",
             "background/offscreen.js",
             "background/service-worker.js",
             "content/content.js",
+            "content/inject.js",
         ]
         for idx, rel in enumerate(js_files, start=1):
             with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as f:
@@ -181,6 +183,9 @@ def run_js_tests():
         # 2. Functional V8 unit tests on YouTubeDownloader via Blob ESM import
         with open(os.path.join(REPO_ROOT, "lib", "youtube-downloader.js"), "r", encoding="utf-8") as f:
             yt_src = f.read()
+
+        with open(os.path.join(REPO_ROOT, "lib", "ts-converter.js"), "r", encoding="utf-8") as f:
+            ts_src = f.read()
 
         unit_expr = """
         (async () => {
@@ -229,7 +234,10 @@ def run_js_tests():
 
           const origFetch = globalThis.fetch;
           const innertubeClientsSeen = [];
+          const fetchCredentialsSeen = [];
+          let rangedPartialCallCount = 0;
           globalThis.fetch = async (url, opts) => {
+            fetchCredentialsSeen.push({ url: String(url), credentials: opts?.credentials || null });
             if (String(url).includes('youtube.com/watch?v=')) {
               return new Response('<html><script>var x={"visitorData":"CgtTestVisitorData123"};</script></html>', { status: 200 });
             }
@@ -240,6 +248,7 @@ def run_js_tests():
                 playabilityStatus: { status: 'OK' },
                 videoDetails: { title: 'TestVideo', author: 'TestAuthor' },
                 streamingData: {
+                  hlsManifestUrl: 'https://manifest.googlevideo.com/api/manifest/hls_variant/test.m3u8',
                   adaptiveFormats: [
                     { itag: 248, height: 1080, bitrate: 3000000, mimeType: 'video/webm; codecs="vp9"', url: 'https://rr1.googlevideo.com/videoplayback?itag=248' },
                     { itag: 137, height: 1080, bitrate: 2500000, mimeType: 'video/mp4; codecs="avc1.640028"', url: 'https://rr1.googlevideo.com/videoplayback?itag=137' },
@@ -252,6 +261,33 @@ def run_js_tests():
             if (String(url).includes('googlevideo.com/videoplayback?itag=137')) {
               return new Response('Forbidden', { status: 403 });
             }
+            if (String(url).includes('googlevideo.com/videoplayback?middrop=1')) {
+              const rangeHdr = opts?.headers?.Range || '';
+              if (rangeHdr.startsWith('bytes=0-')) {
+                const firstChunk = new Uint8Array(4 * 1024 * 1024);
+                firstChunk.fill(0xAA);
+                return new Response(firstChunk, {
+                  status: 206,
+                  headers: {
+                    'Content-Type': 'video/mp4',
+                    'Content-Range': `bytes 0-${4 * 1024 * 1024 - 1}/${5 * 1024 * 1024}`,
+                  }
+                });
+              }
+              rangedPartialCallCount++;
+              if (rangedPartialCallCount === 1) {
+                return new Response('Temp 503', { status: 503 });
+              }
+              const secondChunk = new Uint8Array(1 * 1024 * 1024);
+              secondChunk.fill(0xBB);
+              return new Response(secondChunk, {
+                status: 206,
+                headers: {
+                  'Content-Type': 'video/mp4',
+                  'Content-Range': `bytes ${4 * 1024 * 1024}-${5 * 1024 * 1024 - 1}/${5 * 1024 * 1024}`,
+                }
+              });
+            }
             if (String(url).includes('googlevideo.com/videoplayback?ump=1')) {
               return new Response('ump', { status: 200, headers: { 'Content-Type': 'application/vnd.yt-ump' } });
             }
@@ -263,8 +299,14 @@ def run_js_tests():
             if (!dl) throw new Error('getDownloadUrl returned null');
             if (innertubeClientsSeen[0] !== 'VISIONOS') throw new Error('Expected VISIONOS first, got ' + innertubeClientsSeen[0]);
             if (dl.clientName !== 'VISIONOS') throw new Error('Expected VISIONOS clientName, got ' + dl.clientName);
+            if (!dl.hlsManifestUrl || !dl.hlsManifestUrl.includes('manifest.googlevideo.com')) {
+              throw new Error('Expected hlsManifestUrl to be preserved, got ' + dl.hlsManifestUrl);
+            }
             if (!dl.url.includes('itag=137')) throw new Error('Expected MP4 itag=137 preferred over WebM 248, got ' + dl.url);
             if (!dl.audioUrl.includes('itag=140')) throw new Error('Expected MP4 audio itag=140, got ' + dl.audioUrl);
+            if (!fetchCredentialsSeen.some(f => f.url.includes('/youtubei/v1/player') && f.credentials === 'omit')) {
+              throw new Error('Expected credentials: omit on VISIONOS innertube fetch');
+            }
 
             const headerMsgs = sentMessages.filter(m => m.type === 'SET_YT_CLIENT_HEADERS');
             if (headerMsgs.length === 0 || !String(headerMsgs[headerMsgs.length - 1].userAgent).includes('Safari')) {
@@ -286,6 +328,37 @@ def run_js_tests():
               throw new Error('Expected >=2 progress callbacks from chunked tab proxy');
             }
 
+            const midDropBlob = await YouTubeDownloader.downloadStream(
+              'https://rr1.googlevideo.com/videoplayback?middrop=1',
+              null,
+              null,
+              { userAgent: 'SafariTestUA', omitCredentials: true }
+            );
+            if (midDropBlob.size !== 5 * 1024 * 1024) {
+              throw new Error(`Mid-stream chunk retry byte count mismatch: ${midDropBlob.size}`);
+            }
+
+            // Test TSToMP4Converter.parseRawAdtsAudio on ID3v2 + ADTS AAC segment
+            const { TSToMP4Converter } = await import(URL.createObjectURL(new Blob([__TS_SRC__], { type: 'text/javascript' })));
+            const aacPayload = new Uint8Array([0x21, 0x00, 0x49, 0x90]);
+            const frameLen = 7 + aacPayload.length; // 11
+            const seg = new Uint8Array(16 + frameLen);
+            // ID3v2.3 header of size 6 (10 + 6 = 16 bytes)
+            seg.set([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x50, 0x52, 0x49, 0x56, 0x00, 0x00], 0);
+            // ADTS frame (profile=AAC-LC(1->2), freqIdx=4(44100), channels=2, frameLen=11)
+            seg[16] = 0xFF;
+            seg[17] = 0xF1;
+            seg[18] = (1 << 6) | (4 << 2) | 0;
+            seg[19] = (2 << 6) | ((frameLen >> 11) & 3);
+            seg[20] = (frameLen >> 3) & 0xFF;
+            seg[21] = ((frameLen & 7) << 5) | 0x1F;
+            seg[22] = 0xFC;
+            seg.set(aacPayload, 23);
+            const adtsParsed = TSToMP4Converter.parseRawAdtsAudio([seg]);
+            if (!adtsParsed || adtsParsed.samples.length !== 1 || adtsParsed.sampleRate !== 44100 || adtsParsed.channels !== 2) {
+              throw new Error('Failed to parse ID3+ADTS AAC audio segment: ' + JSON.stringify(adtsParsed));
+            }
+
             let umpRejected = false;
             try {
               await YouTubeDownloader.downloadStream('https://rr1.googlevideo.com/videoplayback?ump=1');
@@ -300,7 +373,7 @@ def run_js_tests():
             URL.revokeObjectURL(blobUrl);
           }
         })()
-        """.replace("__YT_SRC__", json.dumps(yt_src))
+        """.replace("__YT_SRC__", json.dumps(yt_src)).replace("__TS_SRC__", json.dumps(ts_src))
 
         ws_send(ws, {
             "id": 99,

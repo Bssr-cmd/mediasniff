@@ -347,7 +347,7 @@
       } catch (e) { /* Extension context invalidated */ }
     }
     if (event.data && event.data.type === 'MS_YT_RESPONSE') {
-      processYouTubePlayerResponse(event.data.data, event.data.jsUrl);
+      processYouTubePlayerResponse(event.data.data, event.data.jsUrl, event.data.visitorData || null);
     }
     if (event.data && event.data.type === 'MS_GOOGLEVIDEO_URL') {
       try {
@@ -373,13 +373,13 @@
     window.postMessage({ type: 'MS_REQUEST_YT_DATA' }, '*');
   }
 
-  function processYouTubePlayerResponse(data, mainWorldJsUrl) {
+  function processYouTubePlayerResponse(data, mainWorldJsUrl, visitorData = null) {
     if (!data) return;
     if (data.adPlacement || data.playerAds || data.adSlots) return;
     
-    const streamingData = data.streamingData;
+    const streamingData = data.streamingData || {};
     const videoDetails = data.videoDetails;
-    if (!streamingData || !videoDetails) return;
+    if (!videoDetails || (!data.streamingData && !videoDetails.videoId)) return;
     
     const videoId = videoDetails.videoId;
     if (!videoId) return;
@@ -483,17 +483,29 @@
         adaptiveFormats: adaptiveFormats,
         formats: formats,
         jsUrl: jsUrl,
+        visitorData: visitorData,
         hasAdaptiveFormats: adaptiveFormats.length > 0,
       }).catch(() => {});
     } catch (e) { /* message send failed */ }
   }
 
+  function getActiveYouTubePageVideoId() {
+    try {
+      return new URLSearchParams(location.search).get('v')
+        || location.pathname.match(/\/(?:shorts|live)\/([a-zA-Z0-9_-]+)/)?.[1]
+        || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   function extractYouTubeData() {
     if (!location.hostname.includes('youtube.com')) return;
-    if (ytDataReported) return;
+    const curPageVid = getActiveYouTubePageVideoId();
+    if (ytDataReported && curPageVid && lastReportedVideoId === curPageVid) return;
 
     // 1. Try dynamic main-world injection scraper (highest reliability)
-    injectPlayerResponseScraper();
+    window.postMessage({ type: 'MS_REQUEST_YT_DATA' }, '*');
 
     // 2. Fallback: Parse static script tags (if injection failed or not executed yet)
     try {
@@ -902,12 +914,16 @@
     }
   }, 1000);
 
-  document.addEventListener('yt-navigate-finish', () => {
-    lastUrl = location.href;
-    ytDataReported = false;
-    lastReportedVideoId = null;
-    lastReportedJsUrl = null;
-    lastReportedFormatCount = 0;
-    setTimeout(extractYouTubeData, 200);
-  });
+  for (const ytEvt of ['yt-navigate-start', 'yt-page-data-updated', 'yt-navigate-finish', 'popstate']) {
+    const target = ytEvt === 'popstate' ? window : document;
+    target.addEventListener(ytEvt, () => {
+      lastUrl = location.href;
+      ytDataReported = false;
+      lastReportedVideoId = null;
+      lastReportedJsUrl = null;
+      lastReportedFormatCount = 0;
+      setTimeout(extractYouTubeData, 200);
+      setTimeout(extractYouTubeData, 1000);
+    });
+  }
 })();

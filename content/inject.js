@@ -96,7 +96,7 @@
   } catch (_) {}
 
   // ─── YouTube Detection ──────────────────────────────────────────────
-  function getPlayerResponse() {
+  function getPlayerResponse(force = false) {
     try {
       const moviePlayer = document.getElementById('movie_player');
       let response = null;
@@ -107,9 +107,16 @@
         response = window.ytInitialPlayerResponse;
       }
 
-      if (response && response.streamingData) {
-        if (response.adPlacement || response.playerAds || response.adSlots) return;
+      // Skip ad player responses; if movie_player is currently playing an ad, fall back to ytInitialPlayerResponse
+      if (response && (response.adPlacement || response.playerAds || response.adSlots)) {
+        if (window.ytInitialPlayerResponse && !window.ytInitialPlayerResponse.adPlacement && !window.ytInitialPlayerResponse.playerAds) {
+          response = window.ytInitialPlayerResponse;
+        } else {
+          return;
+        }
+      }
 
+      if (response && (response.streamingData || response.videoDetails?.videoId)) {
         const videoId = response.videoDetails?.videoId;
         if (!videoId) return;
 
@@ -136,10 +143,14 @@
         if (jsUrl && jsUrl.startsWith('//')) jsUrl = 'https:' + jsUrl;
         else if (jsUrl && jsUrl.startsWith('/')) jsUrl = 'https://www.youtube.com' + jsUrl;
 
-        if (videoId && window._lastSentYtVideoId === videoId) return;
+        const visitorData = (window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('VISITOR_DATA'))
+          || window.ytcfg?.data_?.VISITOR_DATA
+          || null;
+
+        if (!force && videoId && window._lastSentYtVideoId === videoId) return;
         window._lastSentYtVideoId = videoId;
 
-        window.postMessage({ type: 'MS_YT_RESPONSE', data: response, jsUrl }, '*');
+        window.postMessage({ type: 'MS_YT_RESPONSE', data: response, jsUrl, visitorData }, '*');
       }
     } catch (e) { /* ignore */ }
   }
@@ -561,7 +572,10 @@
                   let jsUrl = window.ytcfg && typeof window.ytcfg.get === 'function' ? window.ytcfg.get('PLAYER_JS_URL') : null;
                   if (jsUrl && jsUrl.startsWith('//')) jsUrl = 'https:' + jsUrl;
                   else if (jsUrl && jsUrl.startsWith('/')) jsUrl = 'https://www.youtube.com' + jsUrl;
-                  window.postMessage({ type: 'MS_YT_RESPONSE', data, jsUrl }, '*');
+                  const visitorData = (window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('VISITOR_DATA'))
+                    || window.ytcfg?.data_?.VISITOR_DATA
+                    || null;
+                  window.postMessage({ type: 'MS_YT_RESPONSE', data, jsUrl, visitorData }, '*');
                 }
               }).catch(() => {});
             }
@@ -831,13 +845,14 @@
   window.addEventListener('message', (event) => {
     if (event && event.data) {
       if (event.data.type === 'MS_REQUEST_YT_DATA') {
-        getPlayerResponse();
+        getPlayerResponse(true);
       }
       if (event.data.type === 'MS_REQUEST_VIMEO_DATA') {
         getVimeoConfig();
       }
       if (event.data.type === 'MS_TRIGGER_INJECT_SCAN') {
-        runScrapers(event.data.shortcode);
+        window._lastSentYtVideoId = null;
+        runScrapers(event.data.shortcode, true);
       }
     }
   });
@@ -860,9 +875,15 @@
     } catch (_) {}
   }
 
-  function runScrapers(shortcodeHint) {
+  let _lastInjectHref = location.href;
+  function runScrapers(shortcodeHint, forceYt = false) {
+    if (location.href !== _lastInjectHref) {
+      _lastInjectHref = location.href;
+      window._lastSentYtVideoId = null;
+      forceYt = true;
+    }
     if (location.hostname.includes('youtube.com')) {
-      getPlayerResponse();
+      getPlayerResponse(forceYt);
     }
     getVimeoConfig();
     if (location.hostname.includes('instagram.com')) {
@@ -879,8 +900,11 @@
   setInterval(runScrapers, 5000);
 
   // Instant YouTube SPA navigation update
-  document.addEventListener('yt-navigate-finish', () => {
-    window._lastSentYtVideoId = null;
-    setTimeout(getPlayerResponse, 150);
-  });
+  for (const ytEvt of ['yt-navigate-start', 'yt-page-data-updated', 'yt-navigate-finish']) {
+    document.addEventListener(ytEvt, () => {
+      window._lastSentYtVideoId = null;
+      setTimeout(() => getPlayerResponse(true), 150);
+      setTimeout(() => getPlayerResponse(false), 800);
+    });
+  }
 })();
