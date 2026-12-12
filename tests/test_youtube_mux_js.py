@@ -230,6 +230,9 @@ def run_js_tests():
           const origFetch = globalThis.fetch;
           const innertubeClientsSeen = [];
           globalThis.fetch = async (url, opts) => {
+            if (String(url).includes('youtube.com/watch?v=')) {
+              return new Response('<html><script>var x={"visitorData":"CgtTestVisitorData123"};</script></html>', { status: 200 });
+            }
             if (String(url).includes('/youtubei/v1/player')) {
               const body = JSON.parse(opts.body);
               innertubeClientsSeen.push(body.context.client.clientName);
@@ -258,14 +261,14 @@ def run_js_tests():
           try {
             const dl = await YouTubeDownloader.getDownloadUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ', '1080', { preferMp4: true });
             if (!dl) throw new Error('getDownloadUrl returned null');
-            if (innertubeClientsSeen[0] !== 'IOS') throw new Error('Expected IOS first, got ' + innertubeClientsSeen[0]);
-            if (dl.clientName !== 'IOS') throw new Error('Expected IOS clientName, got ' + dl.clientName);
+            if (innertubeClientsSeen[0] !== 'VISIONOS') throw new Error('Expected VISIONOS first, got ' + innertubeClientsSeen[0]);
+            if (dl.clientName !== 'VISIONOS') throw new Error('Expected VISIONOS clientName, got ' + dl.clientName);
             if (!dl.url.includes('itag=137')) throw new Error('Expected MP4 itag=137 preferred over WebM 248, got ' + dl.url);
             if (!dl.audioUrl.includes('itag=140')) throw new Error('Expected MP4 audio itag=140, got ' + dl.audioUrl);
 
             const headerMsgs = sentMessages.filter(m => m.type === 'SET_YT_CLIENT_HEADERS');
-            if (headerMsgs.length === 0 || !String(headerMsgs[0].userAgent).includes('com.google.ios.youtube')) {
-              throw new Error('Expected com.google.ios.youtube User-Agent DNR rule');
+            if (headerMsgs.length === 0 || !String(headerMsgs[headerMsgs.length - 1].userAgent).includes('Safari')) {
+              throw new Error('Expected VISIONOS Safari User-Agent DNR rule');
             }
 
             const progressEvents = [];
