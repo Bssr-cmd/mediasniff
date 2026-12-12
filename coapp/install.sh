@@ -71,4 +71,4 @@ fi
 echo "Using Python: $PYTHON_BIN"
 chmod +x "$SCRIPT_DIR/install.sh" "$SCRIPT_DIR/uninstall.sh" "$SCRIPT_DIR/coapp.py" "$SCRIPT_DIR/install_coapp.py" 2>/dev/null || true
 
-exec "$PYTHON_BIN" "$SCRIPT_DIR/install_coapp.py" "$@"
+exec "$PYTHON_BIN" -B "$SCRIPT_DIR/install_coapp.py" "$@"

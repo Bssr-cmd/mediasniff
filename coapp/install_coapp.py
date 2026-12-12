@@ -8,7 +8,10 @@ import glob
 import hashlib
 import json
 import os
+import shutil
 import sys
+
+sys.dont_write_bytecode = True
 
 COAPP_DIR = os.path.dirname(os.path.abspath(__file__))
 if COAPP_DIR not in sys.path:
@@ -166,10 +169,10 @@ def write_launcher_wrapper():
         bat_path = os.path.join(COAPP_DIR, "coapp.bat")
         bundled_py = os.path.join(COAPP_DIR, "python", "python.exe")
         if os.path.isfile(bundled_py):
-            bat_content = '@echo off\r\n"%~dp0python\\python.exe" -u "%~dp0coapp.py" %*\r\n'
+            bat_content = '@echo off\r\n"%~dp0python\\python.exe" -B -u "%~dp0coapp.py" %*\r\n'
         else:
             py_exe = sys.executable or "python"
-            bat_content = f'@echo off\r\n"{py_exe}" -u "%~dp0coapp.py" %*\r\n'
+            bat_content = f'@echo off\r\n"{py_exe}" -B -u "%~dp0coapp.py" %*\r\n'
         with open(bat_path, "w", encoding="utf-8", newline="") as f:
             f.write(bat_content)
         print(f"  -> Wrote Windows launcher: {bat_path}")
@@ -191,7 +194,7 @@ def write_launcher_wrapper():
         '  echo "MediaSniff Companion: Python 3 not found" >&2\n'
         "  exit 1\n"
         "fi\n"
-        'exec "$PYTHON_BIN" -u "$DIR/coapp.py" "$@"\n'
+        'exec "$PYTHON_BIN" -B -u "$DIR/coapp.py" "$@"\n'
     )
     with open(sh_path, "w", encoding="utf-8", newline="") as f:
         f.write(sh_content)
@@ -364,6 +367,12 @@ def install(extra_ids=None, skip_deps=False):
 
     if not skip_deps:
         ensure_companion_dependencies()
+
+    # Remove any __pycache__ directories so Chrome's Load Unpacked never rejects _-prefixed dirs
+    for d in (COAPP_DIR, ext_path):
+        pc = os.path.join(d, "__pycache__")
+        if os.path.isdir(pc):
+            shutil.rmtree(pc, ignore_errors=True)
 
     has_ext_manifest = os.path.isfile(os.path.join(ext_path, "manifest.json"))
     if not has_ext_manifest and len(extension_ids) <= 1 and not extra_ids:

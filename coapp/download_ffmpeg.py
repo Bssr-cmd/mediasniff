@@ -5,6 +5,8 @@ Cross-platform FFmpeg static binary downloader for MediaSniff Companion App.
 import os
 import sys
 
+sys.dont_write_bytecode = True
+
 COAPP_DIR = os.path.dirname(os.path.abspath(__file__))
 if COAPP_DIR not in sys.path:
     sys.path.insert(0, COAPP_DIR)

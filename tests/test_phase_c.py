@@ -14,6 +14,8 @@ import time
 import shutil
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 
+sys.dont_write_bytecode = True
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COAPP_DIR = os.path.join(REPO_ROOT, "coapp")
 if COAPP_DIR not in sys.path:

@@ -62,9 +62,9 @@ if (!$pythonExe) {
 # Write coapp.bat
 Write-Host "Configuring coapp.bat..." -ForegroundColor Yellow
 if ($isBundled) {
-    $batContent = "@echo off`r`n`"%~dp0python\python.exe`" -u `"%~dp0coapp.py`" %*`r`n"
+    $batContent = "@echo off`r`n`"%~dp0python\python.exe`" -B -u `"%~dp0coapp.py`" %*`r`n"
 } else {
-    $batContent = "@echo off`r`n`"$pythonExe`" -u `"%~dp0coapp.py`" %*`r`n"
+    $batContent = "@echo off`r`n`"$pythonExe`" -B -u `"%~dp0coapp.py`" %*`r`n"
 }
 [System.IO.File]::WriteAllText($batPath, $batContent)
 Write-Host "  -> coapp.bat written successfully." -ForegroundColor Green

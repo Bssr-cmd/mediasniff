@@ -13,6 +13,8 @@ import unittest
 import zipfile
 from unittest import mock
 
+sys.dont_write_bytecode = True
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COAPP_DIR = os.path.join(REPO_ROOT, "coapp")
 if REPO_ROOT not in sys.path:
