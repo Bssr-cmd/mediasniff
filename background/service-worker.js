@@ -2540,11 +2540,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       const fallbackTracker = globalThis._fallbackTracker;
 
-      const broadcastProgress = (status, percent, statusLabel, rawError = null) => {
+      const broadcastProgress = (status, percent, statusLabel, rawError = null, speedLabel = '') => {
         let errorType = null;
         if (status === 'complete' || status === 'failed' || status === 'cancelled') {
           activeDownloads.delete(itemId);
           fallbackTracker.delete(itemId);
+        } else {
+          activeDownloads.set(itemId, {
+            itemId,
+            status,
+            percent,
+            statusLabel,
+            speedLabel
+          });
         }
         if (status === 'failed') {
           const classified = classifyError(statusLabel, rawError);
@@ -2557,7 +2565,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           status,
           percent,
           statusLabel,
-          speedLabel: '',
+          speedLabel,
           errorType
         }).catch(() => {});
       };
@@ -2641,7 +2649,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
           console.log(`[MediaSniff] Routing ${isInstagram ? 'Instagram' : isYouTube ? 'YouTube' : 'authenticated stream'} to native yt-dlp:`, itemId);
           nativeBridge.sendDownload(itemId, payload, {
-            onProgress: (msg) => broadcastProgress('downloading', msg.percent || 0, msg.statusLabel || 'Downloading...'),
+            onProgress: (msg) => broadcastProgress('downloading', msg.percent || 0, msg.statusLabel || 'Downloading...', null, msg.speedLabel || ''),
             onComplete: (msg) => broadcastProgress('complete', 100, msg.statusLabel || 'Completed by yt-dlp!'),
             onFailed: async (errorMsg) => {
               console.warn('[MediaSniff] Native yt-dlp failed, falling back to browser offscreen pipeline:', errorMsg);

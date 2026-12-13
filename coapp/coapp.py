@@ -12,6 +12,7 @@ import uuid
 import re
 import signal
 import threading
+import time
 
 sys.dont_write_bytecode = True
 
@@ -154,6 +155,17 @@ def sanitize_filename(filename, default="download.mp4"):
         filename = stem[: max(1, 200 - len(ext))].strip('. ') + ext
     return filename or default
 
+
+def uniquify_output_path(path):
+    """Append ' (N)' before extension if target file already exists on disk."""
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    idx = 1
+    while os.path.exists(f"{base} ({idx}){ext}"):
+        idx += 1
+    return f"{base} ({idx}){ext}"
+
 def get_message():
     raw_length = sys.stdin.buffer.read(4)
     if not raw_length or len(raw_length) < 4:
@@ -286,7 +298,8 @@ def handle_ytdlp_download(msg):
         CANCELLED_JOBS.discard(job_id)
 
     downloads_dir = platform_bins.get_downloads_dir()
-    output_path = os.path.join(downloads_dir, filename)
+    output_path = uniquify_output_path(os.path.join(downloads_dir, filename))
+    filename = os.path.basename(output_path)
     log(f"yt-dlp Output path: {output_path} (jobId: {job_id})")
     
     ytdlp_bin = find_ytdlp()
@@ -317,7 +330,7 @@ def handle_ytdlp_download(msg):
         format_spec = "bestvideo+bestaudio/best"
 
     merge_fmt = "webm" if output_path.lower().endswith(".webm") else "mp4"
-    report("progress", percent=10, status_label="Starting yt-dlp...")
+    report("progress", percent=3, status_label="Starting yt-dlp...")
     cmd = [
         ytdlp_bin,
         "--no-playlist",
@@ -384,23 +397,75 @@ def handle_ytdlp_download(msg):
             **popen_platform_kwargs()
         )
         register_process(job_id, process)
-        
+        report("progress", percent=5, status_label="Fetching YouTube formats...")
+
         progress_pattern = re.compile(r'\[download\]\s+([0-9.]+)%')
+        speed_pattern = re.compile(r'\bat\s+([^\s]+/s)')
         last_output_lines = []
-        
+        track_num = 0
+        last_reported_pct = 5
+        last_reported_ts = 0.0
+
         for line in process.stdout:
             clean_line = line.strip()
             if clean_line:
                 last_output_lines.append(clean_line)
                 if len(last_output_lines) > 10:
                     last_output_lines.pop(0)
-                    
+
+            if track_num == 0:
+                if "Solving JS challenges" in clean_line:
+                    if last_reported_pct < 8:
+                        last_reported_pct = 8
+                        report("progress", percent=8, status_label="Solving YouTube JS challenge...")
+                    continue
+                if "Downloading m3u8 information" in clean_line or "Downloading 1 format" in clean_line:
+                    if last_reported_pct < 10:
+                        last_reported_pct = 10
+                        report("progress", percent=10, status_label="Starting stream download...")
+                    continue
+
+            if clean_line.startswith("[download] Destination:"):
+                track_num += 1
+                pct_base = 12 if track_num == 1 else 82
+                if pct_base > last_reported_pct:
+                    last_reported_pct = pct_base
+                    lbl = "Downloading video..." if track_num == 1 else "Downloading audio..."
+                    report("progress", percent=pct_base, status_label=lbl)
+                continue
+
+            if "[Merger]" in clean_line or "Merging formats into" in clean_line:
+                if last_reported_pct < 96:
+                    last_reported_pct = 96
+                    report("progress", percent=96, status_label="Muxing audio & video (FFmpeg)...")
+                continue
+
             match = progress_pattern.search(line)
             if match:
                 try:
                     pct = float(match.group(1))
-                    overall = int(10 + pct * 0.85) # scale from 10% to 95%
-                    report("progress", percent=overall, status_label=f"yt-dlp downloading: {pct}%")
+                    if track_num <= 1:
+                        overall = int(12 + pct * 0.70)  # video: 12% -> 82%
+                        stage_lbl = f"Downloading video: {pct:.0f}%"
+                    else:
+                        overall = int(82 + pct * 0.13)  # audio: 82% -> 95%
+                        stage_lbl = f"Downloading audio: {pct:.0f}%"
+                    overall = max(last_reported_pct, min(95, overall))
+                    now = time.time()
+                    if overall > last_reported_pct or (now - last_reported_ts) >= 0.4:
+                        last_reported_pct = overall
+                        last_reported_ts = now
+                        sp_m = speed_pattern.search(clean_line)
+                        out_msg = {
+                            "status": "progress",
+                            "percent": overall,
+                            "statusLabel": stage_lbl,
+                        }
+                        if sp_m:
+                            out_msg["speedLabel"] = sp_m.group(1)
+                        if job_id:
+                            out_msg["jobId"] = job_id
+                        send_message(out_msg)
                 except Exception:
                     pass
         

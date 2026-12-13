@@ -174,7 +174,14 @@ class TestCrossPlatformCompanion(unittest.TestCase):
         captured_cmds = []
 
         class FakeProc:
-            stdout = []
+            stdout = [
+                "[youtube] [jsc:deno] Solving JS challenges using deno\n",
+                "[download] Destination: vid.f400.mp4\n",
+                "[download]  50.0% of 100.0MiB at 5.00MiB/s ETA 00:10\n",
+                "[download] Destination: aud.f140.m4a\n",
+                "[download]  50.0% of 10.0MiB at 2.00MiB/s ETA 00:02\n",
+                "[Merger] Merging formats into \"out.mp4\"\n",
+            ]
             returncode = 0
             def wait(self):
                 return 0
@@ -183,9 +190,10 @@ class TestCrossPlatformCompanion(unittest.TestCase):
             captured_cmds.append(list(cmd))
             return FakeProc()
 
+        sent_msgs = []
         with mock.patch.object(coapp, "find_ytdlp", return_value="/usr/bin/yt-dlp"), \
              mock.patch.object(coapp, "find_ffmpeg", return_value="/usr/bin/ffmpeg"), \
-             mock.patch.object(coapp, "send_message"), \
+             mock.patch.object(coapp, "send_message", side_effect=lambda m: sent_msgs.append(m)), \
              mock.patch.object(coapp.subprocess, "Popen", side_effect=fake_popen):
             coapp.handle_ytdlp_download({
                 "jobId": "job-4k",
@@ -206,6 +214,15 @@ class TestCrossPlatformCompanion(unittest.TestCase):
         self.assertEqual(cmd_4k[cmd_4k.index("-S") + 1], "res:2160,ext:mp4:m4a")
         self.assertEqual(cmd_1080[cmd_1080.index("-f") + 1], "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best")
         self.assertEqual(cmd_1080[cmd_1080.index("-S") + 1], "res:1080,ext:mp4:m4a")
+        pcts_4k = [m["percent"] for m in sent_msgs if m.get("jobId") == "job-4k" and m.get("status") == "progress"]
+        self.assertTrue(len(pcts_4k) >= 4 and pcts_4k == sorted(pcts_4k), f"Non-monotonic progress: {pcts_4k}")
+        self.assertIn(96, pcts_4k)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = os.path.join(tmp, "video.mp4")
+            with open(p1, "wb") as f:
+                f.write(b"x")
+            self.assertEqual(coapp.uniquify_output_path(p1), os.path.join(tmp, "video (1).mp4"))
 
     def test_unix_release_zip_permissions_and_contents(self):
         import package_release
