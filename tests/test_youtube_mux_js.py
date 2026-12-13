@@ -148,6 +148,7 @@ def run_js_tests():
             "background/service-worker.js",
             "content/content.js",
             "content/inject.js",
+            "popup/popup.js",
         ]
         for idx, rel in enumerate(js_files, start=1):
             with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as f:

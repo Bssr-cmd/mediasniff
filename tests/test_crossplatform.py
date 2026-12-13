@@ -168,6 +168,44 @@ class TestCrossPlatformCompanion(unittest.TestCase):
                     install_coapp.ensure_companion_dependencies()
                     dl_deno.assert_called_once()
 
+    def test_coapp_ytdlp_resolution_sort_and_format_spec(self):
+        import coapp
+        captured_cmds = []
+
+        class FakeProc:
+            stdout = []
+            returncode = 0
+            def wait(self):
+                return 0
+
+        def fake_popen(cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            return FakeProc()
+
+        with mock.patch.object(coapp, "find_ytdlp", return_value="/usr/bin/yt-dlp"), \
+             mock.patch.object(coapp, "find_ffmpeg", return_value="/usr/bin/ffmpeg"), \
+             mock.patch.object(coapp, "send_message"), \
+             mock.patch.object(coapp.subprocess, "Popen", side_effect=fake_popen):
+            coapp.handle_ytdlp_download({
+                "jobId": "job-4k",
+                "url": "https://www.youtube.com/watch?v=LXb3EKWsInQ",
+                "quality": "2160",
+                "filename": "test_4k.mp4",
+            })
+            coapp.handle_ytdlp_download({
+                "jobId": "job-1080",
+                "url": "https://www.youtube.com/watch?v=LXb3EKWsInQ",
+                "quality": "1080",
+                "filename": "test_1080.mp4",
+            })
+
+        self.assertEqual(len(captured_cmds), 2)
+        cmd_4k, cmd_1080 = captured_cmds
+        self.assertEqual(cmd_4k[cmd_4k.index("-f") + 1], "bestvideo[height<=2160]+bestaudio/best[height<=2160]/best")
+        self.assertEqual(cmd_4k[cmd_4k.index("-S") + 1], "res:2160,ext:mp4:m4a")
+        self.assertEqual(cmd_1080[cmd_1080.index("-f") + 1], "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best")
+        self.assertEqual(cmd_1080[cmd_1080.index("-S") + 1], "res:1080,ext:mp4:m4a")
+
     def test_unix_release_zip_permissions_and_contents(self):
         import package_release
         zip_path = package_release.package_companion_unix()

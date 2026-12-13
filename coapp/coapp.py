@@ -304,16 +304,19 @@ def handle_ytdlp_download(msg):
         ffmpeg_bin = auto_download_ffmpeg(job_id=job_id)
 
     quality = msg.get("quality") or msg.get("ytQuality")
+    sort_spec = "ext:mp4:m4a"
     if quality:
         q_match = re.search(r'\d+', str(quality))
         if q_match:
             qh = int(q_match.group(0))
-            format_spec = f"bestvideo[height<={qh}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={qh}]+bestaudio/best[height<={qh}]/best"
+            format_spec = f"bestvideo[height<={qh}]+bestaudio/best[height<={qh}]/best"
+            sort_spec = f"res:{qh},ext:mp4:m4a"
         else:
-            format_spec = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+            format_spec = "bestvideo+bestaudio/best"
     else:
-        format_spec = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+        format_spec = "bestvideo+bestaudio/best"
 
+    merge_fmt = "webm" if output_path.lower().endswith(".webm") else "mp4"
     report("progress", percent=10, status_label="Starting yt-dlp...")
     cmd = [
         ytdlp_bin,
@@ -322,7 +325,8 @@ def handle_ytdlp_download(msg):
         "--socket-timeout", "15",
         "--retries", "2",
         "-f", format_spec,
-        "--merge-output-format", "mp4",
+        "-S", sort_spec,
+        "--merge-output-format", merge_fmt,
         "-o", output_path
     ]
     if sys.platform == 'win32':
@@ -364,7 +368,6 @@ def handle_ytdlp_download(msg):
     elif sys.platform.startswith("linux"):
         log("WARNING: deno JS runtime not found in PATH or ~/.deno/bin; yt-dlp YouTube challenge solving may fail.")
 
-    sub_env = platform_bins.build_subprocess_env(COAPP_DIR)
     cmd.append(url)
     log(f"Executing: {' '.join(cmd)}")
     
@@ -378,7 +381,6 @@ def handle_ytdlp_download(msg):
             universal_newlines=True,
             encoding='utf-8',
             errors='replace',
-            env=sub_env,
             **popen_platform_kwargs()
         )
         register_process(job_id, process)

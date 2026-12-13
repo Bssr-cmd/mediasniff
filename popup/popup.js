@@ -632,13 +632,19 @@ function createMediaCard(item) {
   // Native yt-dlp download
   card.querySelector(`#ytdlp-${item.id}`).addEventListener('click', () => {
     const filename = getSmartName(item);
-    setCardDownloadStarting(item.id, 'Connecting to yt-dlp...');
+    const { ytQuality, qualityIndex } = getSelectedQualityOptions(item);
+    setCardDownloadStarting(item.id, `Connecting to yt-dlp${ytQuality ? ` (${ytQuality}p)` : ''}...`);
     chrome.runtime.sendMessage({
       type: 'START_DOWNLOAD',
       itemId: item.id,
       item,
       downloadType: 'ytdlp',
-      options: { filename }
+      options: {
+        filename,
+        ytQuality: ytQuality || undefined,
+        quality: ytQuality || undefined,
+        qualityIndex
+      }
     });
   });
 
@@ -725,13 +731,16 @@ function getSmartName(item) {
   }
 
   // Add quality info
+  const ytQualitySelect = document.getElementById(`ytquality-${item.id}`);
   const qualityIdx = document.getElementById(`quality-${item.id}`)?.value;
   let quality = '';
-  if (item.variants && item.variants.length > 0) {
+  if (ytQualitySelect && ytQualitySelect.value) {
+    quality = `${ytQualitySelect.value}p`;
+  } else if (item.variants && item.variants.length > 0) {
     const idx = qualityIdx ? parseInt(qualityIdx) : 0;
     const v = item.variants[idx];
-    if (v.height && v.height > 0) quality = `${v.height}p`;
-    else if (v.resolution && v.resolution !== '0x0') quality = v.resolution;
+    if (v?.height && v.height > 0) quality = `${v.height}p`;
+    else if (v?.resolution && v.resolution !== '0x0') quality = v.resolution;
   }
   if (quality === '0x0' || quality === '0p') {
     quality = '';
@@ -899,9 +908,31 @@ async function handleDownload(item) {
   });
 }
 
-async function handleYouTubeDownload(item) {
+function getSelectedQualityOptions(item) {
   const ytQualitySelect = document.getElementById(`ytquality-${item.id}`);
-  const ytQuality = ytQualitySelect ? ytQualitySelect.value : '1080';
+  const variantSelect = document.getElementById(`quality-${item.id}`);
+  let ytQuality = null;
+  let qualityIndex = 0;
+
+  if (ytQualitySelect && ytQualitySelect.value) {
+    ytQuality = String(ytQualitySelect.value);
+  }
+  if (variantSelect && variantSelect.value !== '') {
+    const idx = parseInt(variantSelect.value, 10);
+    if (!isNaN(idx)) {
+      qualityIndex = idx;
+      const variant = item.variants?.[idx];
+      if (!ytQuality && variant) {
+        const h = variant.height || (String(variant.label || '').match(/(\d+)p/i)?.[1]);
+        if (h) ytQuality = String(h);
+      }
+    }
+  }
+  return { ytQuality, qualityIndex };
+}
+
+async function handleYouTubeDownload(item) {
+  const ytQuality = getSelectedQualityOptions(item).ytQuality || '1080';
   const filename = getSmartName(item);
   downloadSubtitles(item, filename);
   setCardDownloadStarting(item.id, 'Starting YouTube download...');
@@ -916,8 +947,7 @@ async function handleYouTubeDownload(item) {
 }
 
 async function handleYouTubeMux(item) {
-  const ytQualitySelect = document.getElementById(`ytquality-${item.id}`);
-  const ytQuality = ytQualitySelect ? ytQualitySelect.value : '1080';
+  const ytQuality = getSelectedQualityOptions(item).ytQuality || '1080';
   const filename = getSmartName(item);
 
   setCardDownloadStarting(item.id, 'Starting YouTube mux...');

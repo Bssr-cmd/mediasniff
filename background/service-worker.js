@@ -1573,18 +1573,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               const pendingVideo = pendingYouTubeVideo.get(`${tabId}_${activeYtId}`);
               const fallbackItem = {
                 id: `yt-${activeYtId}`,
-                type: 'youtube',
+                type: 'video',
                 source: 'youtube',
                 youtubeId: activeYtId,
-                url: tab.url,
+                url: `https://www.youtube.com/watch?v=${activeYtId}`,
                 pageUrl: tab.url,
                 title: cleanTitle,
                 thumbnail: `https://i.ytimg.com/vi/${activeYtId}/hqdefault.jpg`,
-                variants: [
-                  { label: '1080p (1920x1080)', quality: '1080p', width: 1920, height: 1080, isMux: true, ext: 'mp4' },
-                  { label: '720p (1280x720)', quality: '720p', width: 1280, height: 720, ext: 'mp4' },
-                  { label: '480p', quality: '480p', width: 854, height: 480, isMux: true, ext: 'mp4' },
-                  { label: '360p', quality: '360p', width: 640, height: 360, ext: 'mp4' }
+                variants: [],
+                availableQualities: [
+                  { label: '2160p (4K)', height: 2160, width: 3840 },
+                  { label: '1440p (2K)', height: 1440, width: 2560 },
+                  { label: '1080p', height: 1080, width: 1920 },
+                  { label: '720p', height: 720, width: 1280 },
+                  { label: '480p', height: 480, width: 854 },
+                  { label: '360p', height: 360, width: 640 }
                 ],
                 directAudioUrls: pendingAudio ? { ...pendingAudio } : {},
                 directVideoUrls: pendingVideo ? { ...pendingVideo } : {},
@@ -1865,6 +1868,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           existing.rawFormats = message.formats;
         }
         if (videoFormats.length > 0) {
+          existing.variants = [];
           existing.availableQualities = videoFormats
             .sort((a, b) => (b.height || 0) - (a.height || 0))
             .map(f => ({
@@ -2618,11 +2622,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // Secure cookie delegation (never logged, never sent to UI)
           const cookies = await extractNetscapeCookies(isInstagram ? 'https://www.instagram.com' : targetUrl);
           
+          const selectedVariant = (options?.qualityIndex !== undefined && item.variants?.[options.qualityIndex]) || null;
+          const targetQuality = options?.ytQuality || options?.quality || (selectedVariant?.height ? String(selectedVariant.height) : null) || '1080';
           const payload = {
             action: 'ytdlp_download',
             jobId: itemId,
             url: targetUrl,
-            quality: options?.ytQuality || options?.quality || '1080',
+            quality: targetQuality,
             filename: options.filename || 'download.mp4',
             headers: {
               'User-Agent': navigator.userAgent,
