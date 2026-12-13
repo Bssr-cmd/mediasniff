@@ -3,6 +3,7 @@
 Cross-platform unit & packaging verification for MediaSniff Companion App
 Tests Windows, macOS (x64 & arm64), and Ubuntu/Linux (x64 & arm64, Snap/Flatpak).
 """
+import io
 import json
 import os
 import platform
@@ -174,15 +175,16 @@ class TestCrossPlatformCompanion(unittest.TestCase):
         captured_cmds = []
 
         class FakeProc:
-            stdout = [
-                "[youtube] [jsc:deno] Solving JS challenges using deno\n",
-                "[download] Destination: vid.f400.mp4\n",
-                "[download]  50.0% of 100.0MiB at 5.00MiB/s ETA 00:10\n",
-                "[download] Destination: aud.f140.m4a\n",
-                "[download]  50.0% of 10.0MiB at 2.00MiB/s ETA 00:02\n",
-                "[Merger] Merging formats into \"out.mp4\"\n",
-            ]
-            returncode = 0
+            def __init__(self):
+                self.stdout = io.StringIO(
+                    "[youtube] [jsc:deno] Solving JS challenges using deno\n"
+                    "[download] Destination: vid.f400.mp4\n"
+                    "[download]  50.0% of 100.0MiB at 5.00MiB/s ETA 00:10\n"
+                    "[download] Destination: aud.f140.m4a\n"
+                    "[download]  50.0% of 10.0MiB at 2.00MiB/s ETA 00:02\n"
+                    "[Merger] Merging formats into \"out.mp4\"\n"
+                )
+                self.returncode = 0
             def wait(self):
                 return 0
 

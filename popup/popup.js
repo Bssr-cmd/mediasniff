@@ -100,11 +100,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       const percentEl = document.getElementById(`progressPercent-${itemId}`);
       const dlBtn = document.getElementById(`dl-${itemId}`);
       const muxBtn = document.getElementById(`mux-${itemId}`);
+      const ytdlpBtn = document.getElementById(`ytdlp-${itemId}`);
 
       if (status === 'complete' || status === 'failed' || status === 'cancelled') {
         if (progressEl) progressEl.classList.remove('active');
         if (dlBtn) dlBtn.disabled = false;
         if (muxBtn) muxBtn.disabled = false;
+        if (ytdlpBtn) ytdlpBtn.disabled = false;
         if (status === 'complete') {
           showToast(statusLabel);
         } else if (status === 'failed') {
@@ -116,6 +118,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (progressEl) progressEl.classList.add('active');
         if (dlBtn) dlBtn.disabled = true;
         if (muxBtn) muxBtn.disabled = true;
+        if (ytdlpBtn) ytdlpBtn.disabled = true;
         if (fillEl) fillEl.style.width = `${percent}%`;
         if (percentEl) percentEl.textContent = `${percent}%`;
         if (statusEl) statusEl.textContent = (statusLabel || 'Downloading...') + (speedLabel ? ' · ' + speedLabel : '');
@@ -262,11 +265,13 @@ function restoreDownloadUI(dl) {
   const percentEl = document.getElementById(`progressPercent-${itemId}`);
   const dlBtn = document.getElementById(`dl-${itemId}`);
   const muxBtn = document.getElementById(`mux-${itemId}`);
+  const ytdlpBtn = document.getElementById(`ytdlp-${itemId}`);
 
   if (progressEl) {
     progressEl.classList.add('active');
     if (dlBtn) dlBtn.disabled = true;
     if (muxBtn) muxBtn.disabled = true;
+    if (ytdlpBtn) ytdlpBtn.disabled = true;
     if (fillEl) fillEl.style.width = `${dl.percent}%`;
     if (percentEl) percentEl.textContent = `${dl.percent}%`;
     if (statusEl) statusEl.textContent = (dl.statusLabel || 'Downloading...') + (dl.speedLabel ? ' · ' + dl.speedLabel : '');
@@ -656,9 +661,11 @@ function createMediaCard(item) {
     const progressEl = card.querySelector(`#progress-${item.id}`);
     const dlBtn = card.querySelector(`#dl-${item.id}`);
     const muxBtn = card.querySelector(`#mux-${item.id}`);
+    const ytdlpBtn = card.querySelector(`#ytdlp-${item.id}`);
     if (progressEl) progressEl.classList.remove('active');
     if (dlBtn) dlBtn.disabled = false;
     if (muxBtn) muxBtn.disabled = false;
+    if (ytdlpBtn) ytdlpBtn.disabled = false;
     showToast('Download cancelled');
   });
 
@@ -671,10 +678,12 @@ function createMediaCard(item) {
     const percentEl = card.querySelector(`#progressPercent-${item.id}`);
     const dlBtn = card.querySelector(`#dl-${item.id}`);
     const muxBtn = card.querySelector(`#mux-${item.id}`);
+    const ytdlpBtn = card.querySelector(`#ytdlp-${item.id}`);
 
     if (progressEl) progressEl.classList.add('active');
     if (dlBtn) dlBtn.disabled = true;
     if (muxBtn) muxBtn.disabled = true;
+    if (ytdlpBtn) ytdlpBtn.disabled = true;
     if (fillEl) fillEl.style.width = `${initialActiveDl.percent}%`;
     if (percentEl) percentEl.textContent = `${initialActiveDl.percent}%`;
     if (statusEl) statusEl.textContent = (initialActiveDl.statusLabel || 'Downloading...') + (initialActiveDl.speedLabel ? ' · ' + initialActiveDl.speedLabel : '');
@@ -735,7 +744,9 @@ function getSmartName(item) {
   const qualityIdx = document.getElementById(`quality-${item.id}`)?.value;
   let quality = '';
   if (ytQualitySelect && ytQualitySelect.value) {
-    quality = `${ytQualitySelect.value}p`;
+    const selOpt = ytQualitySelect.options[ytQualitySelect.selectedIndex];
+    const lblMatch = selOpt?.textContent?.match(/(\d+p)/i);
+    quality = lblMatch ? lblMatch[1] : `${ytQualitySelect.value}p`;
   } else if (item.variants && item.variants.length > 0) {
     const idx = qualityIdx ? parseInt(qualityIdx) : 0;
     const v = item.variants[idx];
@@ -819,10 +830,12 @@ function setCardDownloadStarting(itemId, label = 'Starting download...') {
   const percentEl = document.getElementById(`progressPercent-${itemId}`);
   const dlBtn = document.getElementById(`dl-${itemId}`);
   const muxBtn = document.getElementById(`mux-${itemId}`);
+  const ytdlpBtn = document.getElementById(`ytdlp-${itemId}`);
 
   if (progressEl) progressEl.classList.add('active');
   if (dlBtn) dlBtn.disabled = true;
   if (muxBtn) muxBtn.disabled = true;
+  if (ytdlpBtn) ytdlpBtn.disabled = true;
   if (fillEl) fillEl.style.width = '0%';
   if (percentEl) percentEl.textContent = '0%';
   if (statusEl) statusEl.textContent = label;

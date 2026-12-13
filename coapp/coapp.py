@@ -387,6 +387,7 @@ def handle_ytdlp_download(msg):
     try:
         process = subprocess.Popen(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -406,7 +407,7 @@ def handle_ytdlp_download(msg):
         last_reported_pct = 5
         last_reported_ts = 0.0
 
-        for line in process.stdout:
+        for line in iter(process.stdout.readline, ''):
             clean_line = line.strip()
             if clean_line:
                 last_output_lines.append(clean_line)
@@ -597,6 +598,7 @@ def handle_download_and_mux(msg):
         log(f"Executing: {' '.join(cmd)}")
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -624,6 +626,7 @@ def handle_download_and_mux(msg):
             log(f"Executing fallback: {' '.join(cmd_fallback)}")
             proc_fallback = subprocess.Popen(
                 cmd_fallback,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

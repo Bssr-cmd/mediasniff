@@ -95,6 +95,7 @@ def build_subprocess_env(coapp_dir=None):
         if os.path.isdir(d) and d not in parts:
             parts.insert(0, d)
     env["PATH"] = os.pathsep.join(parts)
+    env["PYTHONUNBUFFERED"] = "1"
     return env
 
 
