@@ -85,7 +85,8 @@ The extension downloads YouTube (up to 1080p MP4), Instagram, Vimeo, Twitter/X, 
    ```bash
    bash coapp/install.sh
    ```
-   This detects Python 3, writes an executable `coapp/coapp.sh` launcher with Homebrew/system `PATH`, discovers your unpacked Extension ID, installs `net.mediasniff.coapp.json` into Chrome/Chromium/Edge/Brave/Vivaldi/Arc `NativeMessagingHosts`, and locates or downloads `yt-dlp_macos` and static `ffmpeg` (`darwin-arm64` / `darwin-x64`).
+   This detects Python 3, writes an executable `coapp/coapp.sh` launcher with Homebrew, `$HOME/.deno/bin`, and `coapp/` in `PATH`, discovers your unpacked Extension ID, installs `net.mediasniff.coapp.json` into Chrome/Chromium/Edge/Brave/Vivaldi/Arc `NativeMessagingHosts`, and locates or downloads `yt-dlp_macos`, static `ffmpeg` (`darwin-arm64` / `darwin-x64`), and the `deno` JS runtime (for `yt-dlp` YouTube challenge solving).
+   * Manual Deno option on macOS if preferred: `brew install deno` (or `curl -fsSL https://deno.land/install.sh | sh`).
 3. Click the **Refresh / Reload** button on MediaSniff in `chrome://extensions/`.
 4. **Uninstall later:**
    ```bash
@@ -126,7 +127,8 @@ The extension downloads YouTube (up to 1080p MP4), Instagram, Vimeo, Twitter/X, 
      ```powershell
      .\coapp\python\python.exe -B coapp\install_coapp.py
      ```
-2. This creates `coapp\coapp.bat`, registers `HKCU:\Software\...\NativeMessagingHosts\net.mediasniff.coapp` for Chrome, Edge, Brave, Chromium, and Vivaldi, and verifies/downloads `yt-dlp.exe` and `ffmpeg.exe`.
+2. This creates `coapp\coapp.bat`, registers `HKCU:\Software\...\NativeMessagingHosts\net.mediasniff.coapp` for Chrome, Edge, Brave, Chromium, and Vivaldi, verifies/downloads `yt-dlp.exe`, `ffmpeg.exe`, and checks/offers installing the `deno.exe` JS runtime into `coapp\` (or uses `%USERPROFILE%\.deno\bin` if already installed).
+   * Manual Deno option on Windows PowerShell if needed: `irm https://deno.land/install.ps1 | iex`.
 3. Click **Refresh / Reload** on MediaSniff in `chrome://extensions/`.
 4. **Uninstall later:** Double-click `coapp\uninstall.bat` or run `powershell -ExecutionPolicy Bypass -File coapp\uninstall_coapp.ps1`.
 
@@ -366,13 +368,13 @@ python3 -B tests/test_installer_and_downloads_e2e.py
 
 * **Chrome refuses to load unpacked extension (`Cannot load extension with file or directory name __pycache__`):**
   * Delete any `__pycache__` folder in the extension root (outside `coapp/yt-dlp-repo` if ignored) and always run local scripts using `python3 -B` (e.g., `python3 -B package_release.py`).
-* **Ubuntu / Linux `yt-dlp` fails with `n challenge solving failed` or `Requested format is not available` (`JS runtimes: none`):**
-  * `yt-dlp` needs **Deno** as an external JavaScript runtime to solve YouTube's JS challenges (especially with extracted Chrome cookies).
-  * Re-run `bash coapp/install.sh` (which checks for `deno` and installs it into `coapp/` if missing), or install Deno directly and reload the extension:
-    ```bash
-    curl -fsSL https://deno.land/install.sh | sh
-    ```
-  * Verify `coapp/coapp.log` confirms `Found deno JS runtime` (both `~/.deno/bin` and `coapp/` are automatically added to the companion `PATH`).
+* **`yt-dlp` fails with `n challenge solving failed` or `Requested format is not available` (`JS runtimes: none`):**
+  * `yt-dlp` needs **Deno** as an external JavaScript runtime to solve YouTube's JS challenges (especially with extracted Chrome cookies) on Windows, macOS, and Linux.
+  * Re-run your OS installer (`coapp\install.bat` on Windows or `bash coapp/install.sh` on macOS/Linux) so it checks and installs `deno`, or install Deno manually and reload the extension:
+    * **Windows (PowerShell):** `irm https://deno.land/install.ps1 | iex`
+    * **macOS:** `brew install deno` (or `curl -fsSL https://deno.land/install.sh | sh`)
+    * **Ubuntu / Linux:** `curl -fsSL https://deno.land/install.sh | sh`
+  * Verify `coapp/coapp.log` confirms `Found deno JS runtime` (`coapp/` and `~/.deno/bin` / `%USERPROFILE%\.deno\bin` are automatically included in the companion `PATH`).
 * **YouTube fails mid-download or does not detect after navigating between videos:**
   * Wait 1–2 seconds for playback initialization or click **Rescan** in the popup header. If running an older unpacked copy, click **Reload** on MediaSniff in `chrome://extensions/`.
 * **Companion App Not Found / `NATIVE_UNAVAILABLE`:**

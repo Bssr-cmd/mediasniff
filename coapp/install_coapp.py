@@ -340,29 +340,37 @@ def ensure_companion_dependencies():
         if not ffmpeg_bin:
             print("  -> WARNING: Could not pre-download ffmpeg (will retry automatically on first download).")
 
-    if sys.platform.startswith("linux"):
-        deno_bin = platform_bins.find_tool("deno", COAPP_DIR)
-        if deno_bin:
-            print(f"  -> Found deno (JS runtime for yt-dlp): {deno_bin}")
-        else:
-            print("  -> deno JS runtime not found (required by yt-dlp to solve YouTube JS challenges on Linux).")
+    deno_bin = platform_bins.find_tool("deno", COAPP_DIR)
+    if deno_bin:
+        print(f"  -> Found deno (JS runtime for yt-dlp): {deno_bin}")
+    else:
+        print("  -> deno JS runtime not found (required by yt-dlp to solve YouTube JS challenges).")
+        should_install = True
+        try:
+            if sys.stdin and sys.stdin.isatty():
+                ans = input("     Install Deno automatically into coapp/ now? [Y/n]: ").strip().lower()
+                should_install = ans in ("", "y", "yes")
+        except (EOFError, OSError):
             should_install = True
-            try:
-                if sys.stdin and sys.stdin.isatty():
-                    ans = input("     Install Deno automatically into coapp/ now? [Y/n]: ").strip().lower()
-                    should_install = ans in ("", "y", "yes")
-            except (EOFError, OSError):
-                should_install = True
 
-            if should_install:
-                deno_bin = platform_bins.download_deno_binary(
-                    COAPP_DIR,
-                    log_fn=lambda msg: print(f"     {msg}")
-                )
+        if should_install:
+            deno_bin = platform_bins.download_deno_binary(
+                COAPP_DIR,
+                log_fn=lambda msg: print(f"     {msg}")
+            )
 
-            if not deno_bin:
-                print("  -> WARNING: Deno is not installed; YouTube challenge solving in yt-dlp may fail.")
-                print("     Install Deno manually with:")
+        if not deno_bin:
+            print("  -> WARNING: Deno is not installed; YouTube challenge solving in yt-dlp may fail.")
+            if sys.platform == "win32":
+                print("     Install Deno manually in PowerShell with:")
+                print("       irm https://deno.land/install.ps1 | iex")
+                print("     Then reload MediaSniff in chrome://extensions/ (coapp searches %USERPROFILE%\\.deno\\bin).")
+            elif sys.platform == "darwin":
+                print("     Install Deno manually on macOS with:")
+                print("       brew install deno   # or: curl -fsSL https://deno.land/install.sh | sh")
+                print("     Then reload MediaSniff in chrome://extensions/ (coapp.sh already searches ~/.deno/bin and Homebrew).")
+            else:
+                print("     Install Deno manually on Linux with:")
                 print("       curl -fsSL https://deno.land/install.sh | sh")
                 print("     Then reload MediaSniff in chrome://extensions/ (coapp.sh already searches ~/.deno/bin).")
 

@@ -132,7 +132,7 @@ class TestCrossPlatformCompanion(unittest.TestCase):
                 install_coapp.uninstall_native_host()
                 self.assertFalse(os.path.exists(chrome_manifest))
 
-    def test_deno_urls_path_and_linux_installer_check(self):
+    def test_deno_urls_path_and_installer_check_all_platforms(self):
         cases = [
             ("linux", "x86_64", "deno-x86_64-unknown-linux-gnu.zip"),
             ("linux", "aarch64", "deno-aarch64-unknown-linux-gnu.zip"),
@@ -152,21 +152,22 @@ class TestCrossPlatformCompanion(unittest.TestCase):
             fake_coapp = os.path.join(tmp, "coapp")
             os.makedirs(deno_dir, exist_ok=True)
             os.makedirs(fake_coapp, exist_ok=True)
-            with mock.patch.object(sys, "platform", "linux"), \
-                 mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", fake_home)):
-                env = platform_bins.build_subprocess_env(fake_coapp)
-                norm_parts = [os.path.normpath(p) for p in env["PATH"].split(os.pathsep) if p]
-                self.assertIn(os.path.normpath(deno_dir), norm_parts)
-                self.assertIn(os.path.normpath(fake_coapp), norm_parts)
+            for plat in ("win32", "darwin", "linux"):
+                with mock.patch.object(sys, "platform", plat), \
+                     mock.patch("os.path.expanduser", side_effect=lambda p, fh=fake_home: p.replace("~", fh)):
+                    env = platform_bins.build_subprocess_env(fake_coapp)
+                    norm_parts = [os.path.normpath(p) for p in env["PATH"].split(os.pathsep) if p]
+                    self.assertIn(os.path.normpath(deno_dir), norm_parts)
+                    self.assertIn(os.path.normpath(fake_coapp), norm_parts)
 
-                # Verify ensure_companion_dependencies checks deno on Linux and downloads when missing
-                with mock.patch.object(install_coapp, "COAPP_DIR", fake_coapp), \
-                     mock.patch.object(platform_bins, "find_tool", side_effect=["/usr/bin/yt-dlp", "/usr/bin/ffmpeg", None]), \
-                     mock.patch.object(platform_bins, "download_deno_binary", return_value=os.path.join(fake_coapp, "deno")) as dl_deno, \
-                     mock.patch("sys.stdin") as mock_stdin:
-                    mock_stdin.isatty.return_value = False
-                    install_coapp.ensure_companion_dependencies()
-                    dl_deno.assert_called_once()
+                    # Verify ensure_companion_dependencies checks deno on all OSes and downloads when missing
+                    with mock.patch.object(install_coapp, "COAPP_DIR", fake_coapp), \
+                         mock.patch.object(platform_bins, "find_tool", side_effect=["yt-dlp", "ffmpeg", None]), \
+                         mock.patch.object(platform_bins, "download_deno_binary", return_value=os.path.join(fake_coapp, "deno")) as dl_deno, \
+                         mock.patch("sys.stdin") as mock_stdin:
+                        mock_stdin.isatty.return_value = False
+                        install_coapp.ensure_companion_dependencies()
+                        dl_deno.assert_called_once()
 
     def test_coapp_ytdlp_resolution_sort_and_format_spec(self):
         import coapp

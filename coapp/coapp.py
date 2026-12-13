@@ -365,8 +365,8 @@ def handle_ytdlp_download(msg):
     deno_bin = platform_bins.find_tool("deno", COAPP_DIR)
     if deno_bin:
         log(f"Found deno JS runtime: {deno_bin}")
-    elif sys.platform.startswith("linux"):
-        log("WARNING: deno JS runtime not found in PATH or ~/.deno/bin; yt-dlp YouTube challenge solving may fail.")
+    elif "youtube.com" in url.lower() or "youtu.be" in url.lower():
+        log("WARNING: deno JS runtime not found in coapp/, PATH, or ~/.deno/bin; yt-dlp YouTube challenge solving may fail.")
 
     cmd.append(url)
     log(f"Executing: {' '.join(cmd)}")
@@ -418,10 +418,17 @@ def handle_ytdlp_download(msg):
             if not error_detail and last_output_lines:
                 error_detail = last_output_lines[-1]
             error_msg = error_detail or f"yt-dlp exit code {process.returncode}"
-            if sys.platform.startswith("linux") and not deno_bin:
+            if not deno_bin:
                 joined_out = " ".join(last_output_lines).lower()
                 if "challenge solving failed" in joined_out or "js runtimes: none" in joined_out or "requested format is not available" in joined_out:
-                    error_msg = f"{error_msg} (Deno JS runtime missing — install via: curl -fsSL https://deno.land/install.sh | sh)"
+                    install_cmd = (
+                        "irm https://deno.land/install.ps1 | iex (or re-run coapp\\install.bat)"
+                        if sys.platform == "win32"
+                        else "brew install deno or curl -fsSL https://deno.land/install.sh | sh"
+                        if sys.platform == "darwin"
+                        else "curl -fsSL https://deno.land/install.sh | sh (or re-run bash coapp/install.sh)"
+                    )
+                    error_msg = f"{error_msg} (Deno JS runtime missing — install via: {install_cmd})"
             log(f"yt-dlp failed with exit code {process.returncode} (jobId: {job_id}): {error_msg}")
             report("failed", status_label=f"yt-dlp failed: {error_msg}", error=error_msg)
             

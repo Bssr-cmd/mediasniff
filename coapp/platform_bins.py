@@ -56,7 +56,9 @@ def get_extra_bin_dirs(coapp_dir=None):
         dirs.append(coapp_dir)
     if sys.executable:
         dirs.append(os.path.dirname(os.path.abspath(sys.executable)))
-    if sys.platform == "darwin":
+    if sys.platform == "win32":
+        dirs.append(os.path.join(os.path.expanduser("~"), ".deno", "bin"))
+    elif sys.platform == "darwin":
         dirs.extend([
             "/opt/homebrew/bin",
             "/usr/local/bin",
@@ -144,11 +146,10 @@ def find_tool(base_name, coapp_dir):
     if found and os.path.exists(found):
         return found
 
-    if os.name != "nt":
-        for d in get_extra_bin_dirs():
-            candidate = os.path.join(d, bin_name)
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate
+    for d in get_extra_bin_dirs():
+        candidate = os.path.join(d, bin_name)
+        if os.path.isfile(candidate) and (os.name == "nt" or os.access(candidate, os.X_OK)):
+            return candidate
 
     return None
 

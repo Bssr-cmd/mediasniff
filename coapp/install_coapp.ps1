@@ -172,20 +172,12 @@ foreach ($regPath in $registryPaths) {
     Write-Host "  -> Registry entry created under: $regPath" -ForegroundColor Green
 }
 
-# 6. Verify FFmpeg & yt-dlp
-Write-Host "Checking companion binaries..." -ForegroundColor Yellow
-$localFfmpeg = Join-Path $coappDir "ffmpeg.exe"
-if (Test-Path $localFfmpeg) {
-    Write-Host "  -> ffmpeg.exe found in companion folder." -ForegroundColor Green
-} else {
-    Write-Host "  -> WARNING: ffmpeg.exe missing in companion folder!" -ForegroundColor Yellow
-}
-
-$localYtdlp = Join-Path $coappDir "yt-dlp.exe"
-if (Test-Path $localYtdlp) {
-    Write-Host "  -> yt-dlp.exe found in companion folder." -ForegroundColor Green
-} else {
-    Write-Host "  -> WARNING: yt-dlp.exe missing in companion folder!" -ForegroundColor Yellow
+# 6. Verify/install FFmpeg, yt-dlp & Deno JS runtime
+Write-Host "Checking companion binaries (yt-dlp, ffmpeg & deno)..." -ForegroundColor Yellow
+try {
+    & $pythonExe -B -c "import sys; sys.path.insert(0, r'$coappDir'); import install_coapp; install_coapp.ensure_companion_dependencies()"
+} catch {
+    Write-Host "  -> Warning checking companion dependencies: $_" -ForegroundColor Yellow
 }
 
 Write-Host ">>> MediaSniff Companion App installed successfully!" -ForegroundColor Green
