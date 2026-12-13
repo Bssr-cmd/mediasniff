@@ -6,6 +6,9 @@ __pycache__/
 *.pyc
 coapp/*.exe
 coapp/*.gz
+coapp/deno
+coapp/ffmpeg
+coapp/yt-dlp
 coapp/coapp.log
 coapp/coapp.sh
 coapp/python/

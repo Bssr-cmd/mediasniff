@@ -185,7 +185,7 @@ def write_launcher_wrapper():
         "#!/bin/sh\n"
         "set -e\n"
         'DIR="$(cd "$(dirname "$0")" && pwd)"\n'
-        'export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:$PATH"\n'
+        'export PATH="$DIR:$HOME/.deno/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/snap/bin:/usr/bin:/bin:$PATH"\n'
         f'PYTHON_BIN="{py_exe}"\n'
         'if [ ! -x "$PYTHON_BIN" ]; then\n'
         '  PYTHON_BIN="$(command -v python3 || command -v python || true)"\n'
@@ -339,6 +339,32 @@ def ensure_companion_dependencies():
         )
         if not ffmpeg_bin:
             print("  -> WARNING: Could not pre-download ffmpeg (will retry automatically on first download).")
+
+    if sys.platform.startswith("linux"):
+        deno_bin = platform_bins.find_tool("deno", COAPP_DIR)
+        if deno_bin:
+            print(f"  -> Found deno (JS runtime for yt-dlp): {deno_bin}")
+        else:
+            print("  -> deno JS runtime not found (required by yt-dlp to solve YouTube JS challenges on Linux).")
+            should_install = True
+            try:
+                if sys.stdin and sys.stdin.isatty():
+                    ans = input("     Install Deno automatically into coapp/ now? [Y/n]: ").strip().lower()
+                    should_install = ans in ("", "y", "yes")
+            except (EOFError, OSError):
+                should_install = True
+
+            if should_install:
+                deno_bin = platform_bins.download_deno_binary(
+                    COAPP_DIR,
+                    log_fn=lambda msg: print(f"     {msg}")
+                )
+
+            if not deno_bin:
+                print("  -> WARNING: Deno is not installed; YouTube challenge solving in yt-dlp may fail.")
+                print("     Install Deno manually with:")
+                print("       curl -fsSL https://deno.land/install.sh | sh")
+                print("     Then reload MediaSniff in chrome://extensions/ (coapp.sh already searches ~/.deno/bin).")
 
 
 def install(extra_ids=None, skip_deps=False):

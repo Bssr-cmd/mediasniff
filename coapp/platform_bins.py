@@ -11,6 +11,7 @@ import ssl
 import subprocess
 import sys
 import urllib.request
+import zipfile
 
 
 def get_ssl_context():
@@ -60,10 +61,12 @@ def get_extra_bin_dirs(coapp_dir=None):
             "/opt/homebrew/bin",
             "/usr/local/bin",
             "/opt/local/bin",
+            os.path.expanduser("~/.deno/bin"),
             os.path.expanduser("~/.local/bin"),
         ])
     elif sys.platform != "win32":
         dirs.extend([
+            os.path.expanduser("~/.deno/bin"),
             os.path.expanduser("~/.local/bin"),
             "/usr/local/bin",
             "/usr/bin",
@@ -182,6 +185,76 @@ def get_ytdlp_download_urls():
             "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp",
         ]
     return ["https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"]
+
+
+def get_deno_download_urls():
+    """Return ordered candidate official Deno release zip URLs for the current OS and architecture."""
+    os_name, arch = get_os_arch()
+    if os_name == "win32":
+        return ["https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"]
+    if os_name == "darwin":
+        target = "aarch64-apple-darwin" if arch == "arm64" else "x86_64-apple-darwin"
+        return [f"https://github.com/denoland/deno/releases/latest/download/deno-{target}.zip"]
+    target = "aarch64-unknown-linux-gnu" if arch == "arm64" else "x86_64-unknown-linux-gnu"
+    return [f"https://github.com/denoland/deno/releases/latest/download/deno-{target}.zip"]
+
+
+def download_deno_binary(coapp_dir, progress_cb=None, log_fn=None):
+    """Download and extract official Deno JS runtime binary into coapp_dir (for yt-dlp JS challenges)."""
+    bin_name = get_binary_name("deno")
+    output_bin = os.path.join(coapp_dir, bin_name)
+    zip_path = os.path.join(coapp_dir, "deno.zip")
+    ctx = get_ssl_context()
+
+    for url in get_deno_download_urls():
+        try:
+            if log_fn:
+                log_fn(f"Downloading Deno JS runtime from {url}...")
+            if progress_cb:
+                progress_cb(6, "Downloading Deno JS runtime...")
+
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, context=ctx, timeout=90) as resp, open(zip_path, "wb") as out_f:
+                shutil.copyfileobj(resp, out_f)
+
+            if progress_cb:
+                progress_cb(8, "Extracting Deno JS runtime...")
+
+            extracted = False
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                member = next((m for m in zf.namelist() if os.path.basename(m) == bin_name), None)
+                if member:
+                    with zf.open(member) as src_f, open(output_bin, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                    extracted = True
+
+            if extracted:
+                ensure_executable(output_bin)
+                if is_valid_binary_header(output_bin) and os.path.getsize(output_bin) > 1_000_000:
+                    if log_fn:
+                        log_fn(f"Deno JS runtime successfully installed to {output_bin}")
+                    return output_bin
+
+            if log_fn:
+                log_fn(f"Downloaded Deno from {url} failed validation.")
+            if os.path.exists(output_bin):
+                os.remove(output_bin)
+        except Exception as e:
+            if log_fn:
+                log_fn(f"Failed to download Deno from {url}: {e}")
+            if os.path.exists(output_bin):
+                try:
+                    os.remove(output_bin)
+                except OSError:
+                    pass
+        finally:
+            if os.path.exists(zip_path):
+                try:
+                    os.remove(zip_path)
+                except OSError:
+                    pass
+
+    return None
 
 
 def download_ffmpeg_binary(coapp_dir, progress_cb=None, log_fn=None):

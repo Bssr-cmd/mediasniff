@@ -102,7 +102,12 @@ The extension downloads YouTube (up to 1080p MP4), Instagram, Vimeo, Twitter/X, 
    ```bash
    bash coapp/install.sh
    ```
-   This generates executable `coapp/coapp.sh`, registers `net.mediasniff.coapp.json` across standard `~/.config/.../NativeMessagingHosts/` paths as well as Ubuntu **Snap** (`~/snap/chromium/...`, `~/snap/brave/...`) and **Flatpak** (`~/.var/app/...`) directories when present, resolves your XDG `Downloads` folder (`xdg-user-dir DOWNLOAD`), and locates or downloads `yt-dlp_linux` / `yt-dlp_linux_aarch64` plus static `ffmpeg`.
+   This generates executable `coapp/coapp.sh` (with `$HOME/.deno/bin`, `/snap/bin`, and `coapp/` included in `PATH`), registers `net.mediasniff.coapp.json` across standard `~/.config/.../NativeMessagingHosts/` paths as well as Ubuntu **Snap** (`~/snap/chromium/...`, `~/snap/brave/...`) and **Flatpak** (`~/.var/app/...`) directories when present, resolves your XDG `Downloads` folder (`xdg-user-dir DOWNLOAD`), locates or downloads `yt-dlp_linux` / `yt-dlp_linux_aarch64` plus static `ffmpeg`, and **checks for the `deno` JavaScript runtime** (offering to install `deno` into `coapp/` if missing).
+   * **Why Deno is needed on Linux:** `yt-dlp` requires a supported external JS runtime (`deno` recommended) to solve YouTube's JavaScript challenges when extracting authenticated formats (`yt_dlp_ejs`). Without `deno`, YouTube native downloads can fail with `n challenge solving failed` / `Requested format is not available` and fall back to the browser downloader.
+   * If you prefer installing Deno system-wide instead of using the installer prompt:
+     ```bash
+     curl -fsSL https://deno.land/install.sh | sh
+     ```
 3. Click **Refresh / Reload** on MediaSniff in `chrome://extensions/`.
 4. **Uninstall later:**
    ```bash
@@ -361,6 +366,13 @@ python3 -B tests/test_installer_and_downloads_e2e.py
 
 * **Chrome refuses to load unpacked extension (`Cannot load extension with file or directory name __pycache__`):**
   * Delete any `__pycache__` folder in the extension root (outside `coapp/yt-dlp-repo` if ignored) and always run local scripts using `python3 -B` (e.g., `python3 -B package_release.py`).
+* **Ubuntu / Linux `yt-dlp` fails with `n challenge solving failed` or `Requested format is not available` (`JS runtimes: none`):**
+  * `yt-dlp` needs **Deno** as an external JavaScript runtime to solve YouTube's JS challenges (especially with extracted Chrome cookies).
+  * Re-run `bash coapp/install.sh` (which checks for `deno` and installs it into `coapp/` if missing), or install Deno directly and reload the extension:
+    ```bash
+    curl -fsSL https://deno.land/install.sh | sh
+    ```
+  * Verify `coapp/coapp.log` confirms `Found deno JS runtime` (both `~/.deno/bin` and `coapp/` are automatically added to the companion `PATH`).
 * **YouTube fails mid-download or does not detect after navigating between videos:**
   * Wait 1–2 seconds for playback initialization or click **Rescan** in the popup header. If running an older unpacked copy, click **Reload** on MediaSniff in `chrome://extensions/`.
 * **Companion App Not Found / `NATIVE_UNAVAILABLE`:**
