@@ -51,6 +51,8 @@ class MediaRegistry(
     private val probedVimeoChunks = ConcurrentHashMap.newKeySet<String>()
     private val pendingYtVideo = ConcurrentHashMap<String, MutableMap<String, String>>()
     private val pendingYtAudio = ConcurrentHashMap<String, MutableMap<String, String>>()
+    private val pendingIgCdnVideo = ConcurrentHashMap<String, String>()
+    private val pendingIgCdnAudio = ConcurrentHashMap<String, String>()
 
     @Volatile
     private var activePageHostAndPath: String? = null
@@ -128,7 +130,86 @@ class MediaRegistry(
         probedVimeoChunks.clear()
         pendingYtVideo.clear()
         pendingYtAudio.clear()
+        pendingIgCdnVideo.clear()
+        pendingIgCdnAudio.clear()
         _detectedStreams.value = emptyList()
+    }
+
+    /**
+     * Fallback Instagram CDN stream assembler when IG plays MSE `blob:` video in WebView:
+     * pairs intercepted cdninstagram video + audio tracks (stripped of bytestart/byteend) into one Mux-ready IG card.
+     */
+    fun attachInstagramCdnTrack(
+        isAudio: Boolean,
+        cleanUrl: String,
+        pageUrl: String?,
+        pageTitle: String?
+    ) {
+        val sc = Regex("""/(?:reel|reels|p)/([a-zA-Z0-9_-]+)""").find(pageUrl.orEmpty())?.groupValues?.getOrNull(1)
+            ?: "active_ig"
+        if (isAudio) {
+            pendingIgCdnAudio[sc] = cleanUrl
+        } else {
+            pendingIgCdnVideo[sc] = cleanUrl
+        }
+
+        val existing = _detectedStreams.value.firstOrNull {
+            it.type == StreamType.INSTAGRAM && (it.shortcode == sc || sc == "active_ig")
+        }
+        // Never overwrite rich GraphQL/SSR formats if already extracted with real resolutions
+        if (existing != null && existing.parsed && existing.formats.any { !it.isAudioOnly && it.height > 0 }) {
+            return
+        }
+
+        val vUrl = pendingIgCdnVideo[sc] ?: existing?.url?.takeIf { !it.contains("instagram.com/") }
+        val aUrl = pendingIgCdnAudio[sc] ?: existing?.audioUrl
+        if (vUrl.isNullOrBlank()) return
+
+        val reelPageUrl = if (sc != "active_ig") "https://www.instagram.com/reel/$sc/" else (pageUrl ?: vUrl)
+        val title = SmartName.bestDisplayTitle(pageTitle, vUrl, reelPageUrl)
+        val formats = buildList {
+            add(
+                net.mediasniff.android.core.FormatOption(
+                    id = "ig_cdn_best",
+                    label = if (aUrl != null) "HD Mux (Video + Audio)" else "MP4 Video",
+                    selector = "bestvideo+bestaudio/best",
+                    height = 1080,
+                    ext = "mp4",
+                    isDash = aUrl != null,
+                    isDirect = aUrl == null,
+                    directUrl = vUrl,
+                    audioUrl = aUrl
+                )
+            )
+            if (aUrl != null) {
+                add(
+                    net.mediasniff.android.core.FormatOption(
+                        id = "ig_cdn_audio",
+                        label = "Audio Only (M4A)",
+                        selector = "bestaudio/best",
+                        ext = "m4a",
+                        isAudioOnly = true,
+                        directUrl = aUrl
+                    )
+                )
+            }
+        }
+
+        upsertStream(
+            DetectedStream(
+                id = Protocol.generateMediaId("instagram", if (sc != "active_ig") sc else reelPageUrl),
+                url = vUrl,
+                pageUrl = reelPageUrl,
+                title = title,
+                type = StreamType.INSTAGRAM,
+                headers = mapOf("Referer" to "https://www.instagram.com/"),
+                formats = formats,
+                audioUrl = aUrl,
+                shortcode = sc.takeIf { it != "active_ig" },
+                qualityLabel = if (aUrl != null) "HD Mux" else "MP4",
+                parsed = false
+            )
+        )
     }
 
     /**
@@ -359,7 +440,8 @@ class MediaRegistry(
         outputPathLabel: String? = null,
         fileSizeBytes: Long? = null,
         errorMessage: String? = null,
-        errorType: ErrorType? = null
+        errorType: ErrorType? = null,
+        canOfferYtDlpFallback: Boolean? = null
     ) {
         var shouldPersist = false
         _downloads.update { list ->
@@ -382,6 +464,7 @@ class MediaRegistry(
                     fileSizeBytes = fileSizeBytes ?: item.fileSizeBytes,
                     errorMessage = errorMessage ?: item.errorMessage,
                     errorType = errorType ?: item.errorType,
+                    canOfferYtDlpFallback = canOfferYtDlpFallback ?: item.canOfferYtDlpFallback,
                     completedAt = if (isTerminal) System.currentTimeMillis() else item.completedAt
                 )
             }

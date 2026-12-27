@@ -2,6 +2,7 @@ package net.mediasniff.android.engine
 
 import android.content.Context
 import android.net.Uri
+import android.webkit.CookieManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -35,7 +36,8 @@ import javax.xml.parsers.DocumentBuilderFactory
 
 /**
  * On-device HLS (.m3u8), DASH (.mpd), and Vimeo master.json parser + concurrent segment downloader.
- * Ports lib/hls-parser.js, lib/dash-parser.js, and lib/segment-downloader.js to Kotlin.
+ * Fixes cookie/header forwarding, nested master HLS playlists, AUDIO group matching,
+ * pre/post-#EXTINF byte-ranges, and DASH <SegmentTemplate> support.
  */
 class HlsDashEngine(
     private val context: Context,
@@ -64,7 +66,9 @@ class HlsDashEngine(
         val initUrl: String? = null,
         val initByteRange: String? = null,
         val variants: List<FormatOption> = emptyList(),
+        val variantAudioGroups: Map<String, String> = emptyMap(), // variantUrl -> audioGroupId
         val audioRenditions: List<AudioOption> = emptyList(),
+        val audioGroupByUrl: Map<String, Pair<String, Boolean>> = emptyMap(), // url -> (groupId, isDefault)
         val subtitles: List<SubtitleOption> = emptyList(),
         val segments: List<HlsSegment> = emptyList()
     )
@@ -99,9 +103,7 @@ class HlsDashEngine(
 
         val lowerUrl = manifestUrl.lowercase(Locale.US)
         val trimmed = text.trimStart()
-        val cleanTitle = SmartName.cleanTitle(titleHint).ifBlank {
-            SmartName.hostname(pageUrl ?: manifestUrl).ifBlank { "Stream" }
-        }
+        val cleanTitle = SmartName.bestDisplayTitle(titleHint, manifestUrl, pageUrl)
 
         when {
             lowerUrl.contains("master.json") || trimmed.startsWith("{") -> {
@@ -208,47 +210,60 @@ class HlsDashEngine(
     ): File = withContext(Dispatchers.IO) {
         workDir.mkdirs()
         onProgress(2f, "Parsing HLS playlist...")
-        val rootText = fetchText(playlistUrl, headers)
-        val parsed = parseHls(rootText, playlistUrl)
-        if (parsed.isDrm) throw IllegalStateException("Media stream is encrypted or DRM-protected (SAMPLE-AES).")
 
-        val chosenVariantUrl: String
-        val chosenAudioUrl: String?
-        if (parsed.isMaster && parsed.variants.isNotEmpty()) {
-            val picked = parsed.variants
+        // Follow nested master HLS playlists (up to 3 hops) until we reach a media segment playlist
+        var currentUrl = playlistUrl
+        var currentParsed = parseHls(fetchText(currentUrl, headers), currentUrl)
+        var pickedAudioUrl = audioPlaylistUrl
+        var hops = 0
+
+        while (currentParsed.isMaster && currentParsed.variants.isNotEmpty() && hops < 3) {
+            if (currentParsed.isDrm) throw IllegalStateException("Media stream is encrypted or DRM-protected (SAMPLE-AES).")
+            val pickedVariant = currentParsed.variants
                 .filter { !it.isAudioOnly }
-                .sortedByDescending { it.height }
-                .let { list ->
-                    list.firstOrNull { it.height in 1..targetHeight } ?: list.first()
-                }
-            chosenVariantUrl = picked.directUrl ?: playlistUrl
-            chosenAudioUrl = audioPlaylistUrl ?: parsed.audioRenditions.firstOrNull()?.url
-        } else {
-            chosenVariantUrl = playlistUrl
-            chosenAudioUrl = audioPlaylistUrl
+                .sortedByDescending { it.height * 10_000_000L + it.bitrate }
+                .let { list -> list.firstOrNull { it.height in 1..targetHeight } ?: list.first() }
+            val nextUrl = pickedVariant.directUrl ?: break
+
+            if (pickedAudioUrl == null && currentParsed.audioRenditions.isNotEmpty()) {
+                val desiredGroup = currentParsed.variantAudioGroups[nextUrl]
+                pickedAudioUrl = currentParsed.audioRenditions.firstOrNull { aud ->
+                    val meta = currentParsed.audioGroupByUrl[aud.url]
+                    desiredGroup != null && meta?.first == desiredGroup && meta.second
+                }?.url ?: currentParsed.audioRenditions.firstOrNull { aud ->
+                    val meta = currentParsed.audioGroupByUrl[aud.url]
+                    desiredGroup != null && meta?.first == desiredGroup
+                }?.url ?: currentParsed.audioRenditions.firstOrNull()?.url
+            }
+
+            currentUrl = nextUrl
+            currentParsed = parseHls(fetchText(currentUrl, headers), currentUrl)
+            hops++
         }
 
+        if (currentParsed.isDrm) throw IllegalStateException("Media stream is encrypted or DRM-protected (SAMPLE-AES).")
+
         val videoFile = if (!audioOnly) {
-            onProgress(5f, "Downloading HLS video segments...")
-            val vMedia = if (chosenVariantUrl == playlistUrl && !parsed.isMaster) {
-                parsed
-            } else {
-                parseHls(fetchText(chosenVariantUrl, headers), chosenVariantUrl)
+            if (currentParsed.segments.isEmpty()) {
+                throw IllegalStateException("No segments found in HLS playlist.")
             }
-            if (vMedia.isDrm) throw IllegalStateException("Media stream is DRM-protected.")
-            if (vMedia.segments.isEmpty()) throw IllegalStateException("No segments found in HLS playlist.")
-            val rawVideo = File(workDir, if (vMedia.initUrl != null) "hls_video.mp4" else "hls_video.ts")
-            downloadSegmentsConcurrent(vMedia, headers, rawVideo, cancelFlag) { pct, done, total ->
-                val scaled = if (chosenAudioUrl != null) 5f + pct * 0.65f else 5f + pct * 0.85f
+            onProgress(5f, "Downloading HLS video segments...")
+            val rawVideo = File(workDir, if (currentParsed.initUrl != null) "hls_video.mp4" else "hls_video.ts")
+            downloadSegmentsConcurrent(currentParsed, headers, rawVideo, cancelFlag) { pct, done, total ->
+                val scaled = if (pickedAudioUrl != null) 5f + pct * 0.65f else 5f + pct * 0.85f
                 onProgress(scaled, "Video segments $done/$total (${pct.toInt()}%)")
             }
             rawVideo
         } else null
 
-        val audioFile = if (chosenAudioUrl != null || audioOnly) {
-            val targetAudioUrl = chosenAudioUrl ?: chosenVariantUrl
+        val audioFile = if (pickedAudioUrl != null || audioOnly) {
+            val targetAudioUrl = pickedAudioUrl ?: currentUrl
             onProgress(if (audioOnly) 10f else 72f, "Downloading HLS audio...")
-            val aMedia = parseHls(fetchText(targetAudioUrl, headers), targetAudioUrl)
+            var aMedia = parseHls(fetchText(targetAudioUrl, headers), targetAudioUrl)
+            if (aMedia.isMaster && aMedia.variants.isNotEmpty()) {
+                val nextAUrl = aMedia.variants.firstOrNull()?.directUrl
+                if (nextAUrl != null) aMedia = parseHls(fetchText(nextAUrl, headers), nextAUrl)
+            }
             if (aMedia.segments.isNotEmpty()) {
                 val rawAudio = File(workDir, if (aMedia.initUrl != null) "hls_audio.m4a" else "hls_audio.aac")
                 downloadSegmentsConcurrent(aMedia, headers, rawAudio, cancelFlag) { pct, done, total ->
@@ -257,6 +272,8 @@ class HlsDashEngine(
                     onProgress(base + pct * (span / 100f), "Audio segments $done/$total")
                 }
                 rawAudio
+            } else if (pickedAudioUrl != null) {
+                throw IllegalStateException("Audio HLS playlist had 0 segments")
             } else null
         } else null
 
@@ -348,12 +365,14 @@ class HlsDashEngine(
 
     fun parseHls(text: String, baseUrl: String): ParsedHlsPlaylist {
         val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        val isMaster = lines.any { it.startsWith("#EXT-X-STREAM-INF") }
-        val isLive = !isMaster && !lines.any { it.startsWith("#EXT-X-ENDLIST") }
+        val isMaster = lines.any { it.startsWith("#EXT-X-STREAM-INF", ignoreCase = true) }
+        val isLive = !isMaster && !lines.any { it.startsWith("#EXT-X-ENDLIST", ignoreCase = true) }
 
         var isDrm = false
         val variants = mutableListOf<FormatOption>()
+        val variantAudioGroups = mutableMapOf<String, String>()
         val audioRenditions = mutableListOf<AudioOption>()
+        val audioGroupByUrl = mutableMapOf<String, Pair<String, Boolean>>()
         val subtitles = mutableListOf<SubtitleOption>()
         val segments = mutableListOf<HlsSegment>()
 
@@ -362,34 +381,39 @@ class HlsDashEngine(
         var keyMethod: String? = null
         var keyUri: String? = null
         var keyIv: ByteArray? = null
+        var pendingByteRange: String? = null
         var mediaSeq = 0
 
         var i = 0
         while (i < lines.size) {
             val line = lines[i]
             when {
-                line.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> {
+                line.startsWith("#EXT-X-MEDIA-SEQUENCE:", ignoreCase = true) -> {
                     mediaSeq = line.substringAfter(":").toIntOrNull() ?: 0
                 }
-                line.startsWith("#EXT-X-MEDIA:") -> {
+                line.startsWith("#EXT-X-MEDIA:", ignoreCase = true) -> {
                     val attrs = parseAttrs(line.substringAfter(":"))
                     val type = attrs["TYPE"]?.uppercase(Locale.US)
                     val uri = attrs["URI"]?.let { resolveUrl(baseUrl, it) }
                     val name = attrs["NAME"] ?: attrs["LANGUAGE"] ?: "Track"
                     val lang = attrs["LANGUAGE"]
+                    val groupId = attrs["GROUP-ID"].orEmpty()
+                    val isDef = attrs["DEFAULT"].equals("YES", ignoreCase = true)
                     if (type == "AUDIO" && uri != null) {
                         audioRenditions += AudioOption("hls_aud_${audioRenditions.size}", name, uri, lang)
+                        audioGroupByUrl[uri] = groupId to isDef
                     } else if (type == "SUBTITLES" && uri != null) {
                         subtitles += SubtitleOption("hls_sub_${subtitles.size}", name, uri, lang)
                     }
                 }
-                line.startsWith("#EXT-X-STREAM-INF:") -> {
+                line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) -> {
                     val attrs = parseAttrs(line.substringAfter(":"))
                     val nextUrl = lines.drop(i + 1).firstOrNull { !it.startsWith("#") }
                     if (nextUrl != null) {
                         val abs = resolveUrl(baseUrl, nextUrl)
+                        attrs["AUDIO"]?.takeIf { it.isNotBlank() }?.let { variantAudioGroups[abs] = it }
                         val res = attrs["RESOLUTION"] ?: ""
-                        val parts = res.split("x")
+                        val parts = res.split("x", "X")
                         val w = parts.getOrNull(0)?.toIntOrNull() ?: 0
                         val h = parts.getOrNull(1)?.toIntOrNull() ?: 0
                         val bw = attrs["BANDWIDTH"]?.toLongOrNull() ?: 0L
@@ -412,12 +436,12 @@ class HlsDashEngine(
                         )
                     }
                 }
-                line.startsWith("#EXT-X-MAP:") -> {
+                line.startsWith("#EXT-X-MAP:", ignoreCase = true) -> {
                     val attrs = parseAttrs(line.substringAfter(":"))
                     attrs["URI"]?.let { initUrl = resolveUrl(baseUrl, it) }
                     initByteRange = attrs["BYTERANGE"]
                 }
-                line.startsWith("#EXT-X-KEY:") -> {
+                line.startsWith("#EXT-X-KEY:", ignoreCase = true) -> {
                     val attrs = parseAttrs(line.substringAfter(":"))
                     keyMethod = attrs["METHOD"]?.uppercase(Locale.US)
                     if (keyMethod == "SAMPLE-AES" || keyMethod == "SAMPLE-AES-CTR") {
@@ -426,11 +450,15 @@ class HlsDashEngine(
                     keyUri = attrs["URI"]?.let { resolveUrl(baseUrl, it) }
                     keyIv = attrs["IV"]?.let { parseHexIv(it) }
                 }
-                line.startsWith("#EXTINF:") -> {
-                    var byteRange: String? = null
+                line.startsWith("#EXT-X-BYTERANGE:", ignoreCase = true) -> {
+                    pendingByteRange = line.substringAfter(":")
+                }
+                line.startsWith("#EXTINF:", ignoreCase = true) -> {
+                    var byteRange = pendingByteRange
+                    pendingByteRange = null
                     var j = i + 1
                     while (j < lines.size && lines[j].startsWith("#")) {
-                        if (lines[j].startsWith("#EXT-X-BYTERANGE:")) {
+                        if (lines[j].startsWith("#EXT-X-BYTERANGE:", ignoreCase = true)) {
                             byteRange = lines[j].substringAfter(":")
                         }
                         j++
@@ -460,7 +488,9 @@ class HlsDashEngine(
             initUrl = initUrl,
             initByteRange = initByteRange,
             variants = sortedVariants,
+            variantAudioGroups = variantAudioGroups,
             audioRenditions = audioRenditions,
+            audioGroupByUrl = audioGroupByUrl,
             subtitles = subtitles,
             segments = segments
         )
@@ -475,6 +505,9 @@ class HlsDashEngine(
         try {
             val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = false }
             val doc = factory.newDocumentBuilder().parse(ByteArrayInputStream(xmlText.toByteArray()))
+            val mpdEl = doc.documentElement
+            val totalDurSec = parseIsoDurationSeconds(mpdEl?.getAttribute("mediaPresentationDuration"))
+
             val adaptNodes = doc.getElementsByTagName("AdaptationSet")
             for (i in 0 until adaptNodes.length) {
                 val asEl = adaptNodes.item(i) as? Element ?: continue
@@ -503,26 +536,69 @@ class HlsDashEngine(
 
                     val baseEl = rep.getElementsByTagName("BaseURL").item(0) as? Element
                         ?: asEl.getElementsByTagName("BaseURL").item(0) as? Element
-                    val rawBase = baseEl?.textContent?.trim()?.let { resolveUrl(baseUrl, it) }
+                    val rawBase = baseEl?.textContent?.trim()?.let { resolveUrl(baseUrl, it) } ?: baseUrl
 
-                    // Check SegmentList or BaseURL
-                    val segList = (rep.getElementsByTagName("SegmentList").item(0)
-                        ?: asEl.getElementsByTagName("SegmentList").item(0)) as? Element
                     var initSegUrl: String? = null
                     val segUrls = mutableListOf<String>()
+
+                    // 1. Check <SegmentList>
+                    val segList = (rep.getElementsByTagName("SegmentList").item(0)
+                        ?: asEl.getElementsByTagName("SegmentList").item(0)) as? Element
                     if (segList != null) {
                         val initEl = segList.getElementsByTagName("Initialization").item(0) as? Element
-                        initSegUrl = initEl?.getAttribute("sourceURL")?.let { resolveUrl(rawBase ?: baseUrl, it) }
+                        initSegUrl = initEl?.getAttribute("sourceURL")?.let { resolveUrl(rawBase, it) }
                         val segUrlNodes = segList.getElementsByTagName("SegmentURL")
                         for (s in 0 until segUrlNodes.length) {
                             val mediaAttr = (segUrlNodes.item(s) as? Element)?.getAttribute("media")
                             if (!mediaAttr.isNullOrBlank()) {
-                                segUrls += resolveUrl(rawBase ?: baseUrl, mediaAttr)
+                                segUrls += resolveUrl(rawBase, mediaAttr)
                             }
                         }
                     }
 
-                    val trackUrl = rawBase ?: baseUrl
+                    // 2. Check <SegmentTemplate> ($Number$ / $Time$ / <SegmentTimeline>)
+                    if (segUrls.isEmpty()) {
+                        val segTpl = (rep.getElementsByTagName("SegmentTemplate").item(0)
+                            ?: asEl.getElementsByTagName("SegmentTemplate").item(0)) as? Element
+                        if (segTpl != null) {
+                            val initTpl = segTpl.getAttribute("initialization")
+                            val mediaTpl = segTpl.getAttribute("media")
+                            if (initTpl.isNotBlank()) {
+                                initSegUrl = resolveUrl(rawBase, applyDashTemplate(initTpl, repId, bw, 0, 0L))
+                            }
+                            if (mediaTpl.isNotBlank()) {
+                                val startNum = segTpl.getAttribute("startNumber").toIntOrNull() ?: 1
+                                val timeline = segTpl.getElementsByTagName("SegmentTimeline").item(0) as? Element
+                                if (timeline != null) {
+                                    val sNodes = timeline.getElementsByTagName("S")
+                                    var curTime = 0L
+                                    var curNum = startNum
+                                    for (si in 0 until sNodes.length) {
+                                        val sEl = sNodes.item(si) as? Element ?: continue
+                                        if (sEl.hasAttribute("t")) curTime = sEl.getAttribute("t").toLongOrNull() ?: curTime
+                                        val d = sEl.getAttribute("d").toLongOrNull() ?: 0L
+                                        val repeat = sEl.getAttribute("r").toIntOrNull() ?: 0
+                                        for (rk in 0..repeat.coerceAtMost(5000)) {
+                                            segUrls += resolveUrl(rawBase, applyDashTemplate(mediaTpl, repId, bw, curNum, curTime))
+                                            curTime += d
+                                            curNum++
+                                        }
+                                    }
+                                } else {
+                                    val timescale = segTpl.getAttribute("timescale").toDoubleOrNull()?.takeIf { it > 0 } ?: 1.0
+                                    val dur = segTpl.getAttribute("duration").toDoubleOrNull()?.takeIf { it > 0 }
+                                    if (dur != null && totalDurSec > 0) {
+                                        val segSec = dur / timescale
+                                        val count = kotlin.math.ceil(totalDurSec / segSec).toInt().coerceIn(1, 5000)
+                                        for (idx in 0 until count) {
+                                            segUrls += resolveUrl(rawBase, applyDashTemplate(mediaTpl, repId, bw, startNum + idx, 0L))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     val label = if (isVideo) {
                         if (height > 0) "${height}p (DASH)" else "DASH ${bw / 1000} kbps"
                     } else {
@@ -531,7 +607,7 @@ class HlsDashEngine(
                     }
 
                     val track = DashTrack(
-                        url = trackUrl,
+                        url = rawBase,
                         initUrl = initSegUrl,
                         segmentUrls = segUrls,
                         width = width,
@@ -544,7 +620,6 @@ class HlsDashEngine(
                 }
             }
         } catch (_: Exception) {
-            // Fallback regex for simple BaseURL MPD (e.g., Instagram)
             val repRegex = Regex("""<Representation\b([^>]*)>([\s\S]*?)</Representation>""", RegexOption.IGNORE_CASE)
             for (m in repRegex.findAll(xmlText)) {
                 val attrs = m.groupValues[1]
@@ -564,6 +639,28 @@ class HlsDashEngine(
             }
         }
         return ParsedDash(isDrm, videoTracks, audioTracks)
+    }
+
+    private fun applyDashTemplate(tpl: String, repId: String, bw: Long, num: Int, time: Long): String {
+        return tpl
+            .replace("\$RepresentationID\$", repId)
+            .replace("\$Bandwidth\$", bw.toString())
+            .replace("\$Number\$", num.toString())
+            .replace("\$Time\$", time.toString())
+            .replace(Regex("""\$Number%0(\d+)d\$""")) { m ->
+                val pad = m.groupValues[1].toIntOrNull() ?: 1
+                num.toString().padStart(pad, '0')
+            }
+    }
+
+    private fun parseIsoDurationSeconds(raw: String?): Double {
+        if (raw.isNullOrBlank()) return 0.0
+        val m = Regex("""PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?""", RegexOption.IGNORE_CASE).find(raw)
+            ?: return 0.0
+        val h = m.groupValues[1].toDoubleOrNull() ?: 0.0
+        val min = m.groupValues[2].toDoubleOrNull() ?: 0.0
+        val s = m.groupValues[3].toDoubleOrNull() ?: 0.0
+        return h * 3600.0 + min * 60.0 + s
     }
 
     private fun parseVimeoMasterJson(
@@ -599,7 +696,6 @@ class HlsDashEngine(
                 }
             }
 
-            // Build HLS playlist URL if available on vimeocdn (master.json -> playlist.m3u8)
             val hlsGuess = masterUrl.replace("master.json", "playlist.m3u8")
             val formats = mutableListOf<FormatOption>()
             for (i in 0 until videos.length()) {
@@ -700,10 +796,7 @@ class HlsDashEngine(
         cancelFlag: AtomicBoolean,
         onProgress: ((Float) -> Unit)? = null
     ): File {
-        val builder = Request.Builder().url(url)
-        headers.forEach { (k, v) ->
-            if (!k.equals("cookie", ignoreCase = true) && v.isNotBlank()) builder.header(k, v)
-        }
+        val builder = applyHeadersWithCookies(Request.Builder().url(url), url, headers)
         client.newCall(builder.build()).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
             val body = resp.body ?: throw IllegalStateException("Empty body")
@@ -729,10 +822,7 @@ class HlsDashEngine(
     }
 
     private fun fetchText(url: String, headers: Map<String, String>): String {
-        val builder = Request.Builder().url(url)
-        headers.forEach { (k, v) ->
-            if (!k.equals("cookie", ignoreCase = true) && v.isNotBlank()) builder.header(k, v)
-        }
+        val builder = applyHeadersWithCookies(Request.Builder().url(url), url, headers)
         client.newCall(builder.build()).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code} fetching manifest")
             return resp.body?.string() ?: throw IllegalStateException("Empty manifest response")
@@ -766,15 +856,43 @@ class HlsDashEngine(
                 return android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
             }
         }
-        val builder = Request.Builder().url(url)
-        headers.forEach { (k, v) ->
-            if (!k.equals("cookie", ignoreCase = true) && v.isNotBlank()) builder.header(k, v)
-        }
+        val builder = applyHeadersWithCookies(Request.Builder().url(url), url, headers)
         parseHlsByteRangeHeader(byteRange)?.let { builder.header("Range", it) }
         client.newCall(builder.build()).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code} on segment")
             return resp.body?.bytes() ?: ByteArray(0)
         }
+    }
+
+    private fun applyHeadersWithCookies(
+        builder: Request.Builder,
+        url: String,
+        headers: Map<String, String>
+    ): Request.Builder {
+        var hasUa = false
+        headers.forEach { (k, v) ->
+            if (!k.equals("cookie", ignoreCase = true) && v.isNotBlank()) {
+                if (k.equals("user-agent", ignoreCase = true)) hasUa = true
+                builder.header(k, v)
+            }
+        }
+        if (!hasUa) {
+            builder.header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+        }
+        // Attach WebView session cookies on demand for protected manifests/segments (never persisted)
+        if ("googlevideo.com" !in url.lowercase(Locale.US)) {
+            val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+            if (!cookie.isNullOrBlank()) {
+                builder.header("Cookie", cookie)
+            } else {
+                val ref = headers["Referer"] ?: headers["referer"]
+                if (!ref.isNullOrBlank()) {
+                    val refCookie = runCatching { CookieManager.getInstance().getCookie(ref) }.getOrNull()
+                    if (!refCookie.isNullOrBlank()) builder.header("Cookie", refCookie)
+                }
+            }
+        }
+        return builder
     }
 
     private fun parseHlsByteRangeHeader(raw: String?): String? {

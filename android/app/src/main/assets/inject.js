@@ -20,6 +20,33 @@
     } catch (_) {}
   }
 
+  // Safely parse standard JSON, Facebook/IG "for (;;);" JSON, or NDJSON chunks
+  function _msParseInstagramPayloadText(text) {
+    if (!text || typeof text !== 'string') return [];
+    const results = [];
+    const trimmed = text.trim().replace(/^for\s*\(;;\);/, '');
+    try {
+      results.push(JSON.parse(trimmed));
+      return results;
+    } catch (_) {}
+    for (const line of trimmed.split(/\r?\n/)) {
+      const l = line.trim().replace(/^for\s*\(;;\);/, '');
+      if (!l.startsWith('{')) continue;
+      try { results.push(JSON.parse(l)); } catch (_) {}
+    }
+    return results;
+  }
+
+  function _msTextHasInstagramMedia(text) {
+    return Boolean(text && (
+      text.includes('video_versions') ||
+      text.includes('video_dash_manifest') ||
+      text.includes('"GraphVideo"') ||
+      text.includes('"video_url"') ||
+      text.includes('"playable_url"')
+    ));
+  }
+
   // Ported from content/content.js: DOM <video>/<audio>/<iframe> embed & manifest scanner
   const _msDomReportedUrls = new Set();
   const _msEmbedReported = new Set();
@@ -50,7 +77,6 @@
 
   function _msScanDomAndEmbeds() {
     try {
-      // 1. Scan iframes for YouTube / Vimeo embeds (mirrors content/content.js)
       const iframes = document.querySelectorAll('iframe');
       for (const iframe of iframes) {
         const src = iframe.src || iframe.getAttribute('data-src');
@@ -76,7 +102,6 @@
         } catch (_) {}
       }
 
-      // 2. Skip generic DOM media scraping on Instagram & YouTube (dedicated pipelines handle them)
       const host = location.hostname.toLowerCase();
       if (host.includes('instagram.com') || host.includes('youtube.com')) return;
 
@@ -115,7 +140,6 @@
     } catch (_) {}
   }
 
-  // Exact port of content/content.js extractInstagramData() <video> + og:video fallback
   function _msScanInstagramDomAndMeta() {
     try {
       if (!location.hostname.includes('instagram.com')) return;
@@ -170,6 +194,24 @@
       }
     } catch (_) {}
   }
+
+  window.__msFitDesktopViewport = function () {
+    try {
+      const vw = window.innerWidth || document.documentElement?.clientWidth || 0;
+      const sw = document.documentElement?.scrollWidth || 0;
+      if (vw > 0 && sw > vw + 12) {
+        let meta = document.querySelector('meta[name="viewport"]');
+        if (!meta && document.head) {
+          meta = document.createElement('meta');
+          meta.name = 'viewport';
+          document.head.appendChild(meta);
+        }
+        if (meta) {
+          meta.setAttribute('content', 'width=' + Math.min(sw, 1180) + ', initial-scale=1.0');
+        }
+      }
+    } catch (_) {}
+  };
 
 
 
@@ -364,7 +406,7 @@
 
     const hasVideoVersions = Array.isArray(root.video_versions) && root.video_versions.length > 0;
     const hasDashManifest = typeof root.video_dash_manifest === 'string' && root.video_dash_manifest.includes('<MPD');
-    const hasVideoUrl = typeof root.video_url === 'string' && (root.is_video === true || root.__typename === 'GraphVideo');
+    const hasVideoUrl = (typeof root.video_url === 'string' && root.video_url.startsWith('http')) || (typeof root.playable_url === 'string' && root.playable_url.startsWith('http')) || (typeof root.playable_url_quality_hd === 'string' && root.playable_url_quality_hd.startsWith('http'));
 
     if (hasVideoVersions || hasDashManifest || hasVideoUrl) {
       const id = root.code || root.shortcode || root.id || root.pk || (hasVideoVersions ? root.video_versions[0].url : root.video_url);
@@ -517,14 +559,26 @@
         label: v.height ? `${v.height}p` : 'HD Video',
         isDirect: true
       })).filter(v => v.url);
-    } else if (node.video_url) {
-      videoVersions = [{
-        url: node.video_url,
-        width: node.dimensions?.width || 0,
-        height: node.dimensions?.height || 0,
-        label: node.dimensions?.height ? `${node.dimensions.height}p` : 'HD Video',
-        isDirect: true
-      }];
+    } else if (node.playable_url_quality_hd || node.playable_url || node.video_url) {
+      if (node.playable_url_quality_hd) {
+        videoVersions.push({
+          url: node.playable_url_quality_hd,
+          width: node.dimensions?.width || 1080,
+          height: node.dimensions?.height || 1080,
+          label: 'HD Video',
+          isDirect: true
+        });
+      }
+      const fallbackVu = node.video_url || node.playable_url;
+      if (fallbackVu && fallbackVu !== node.playable_url_quality_hd) {
+        videoVersions.push({
+          url: fallbackVu,
+          width: node.dimensions?.width || 0,
+          height: node.dimensions?.height || 720,
+          label: node.dimensions?.height ? `${node.dimensions.height}p` : 'SD Video',
+          isDirect: true
+        });
+      }
     }
 
     // Sort descending by resolution (area, then height) so index 0 is always highest quality
@@ -628,7 +682,7 @@
       for (const s of scripts) {
         const text = s.textContent;
         if (!text || text.length > 3000000) continue;
-        if (text.includes('video_versions') || text.includes('video_dash_manifest') || text.includes('"GraphVideo"')) {
+        if (_msTextHasInstagramMedia(text)) {
           // 1. Try direct JSON.parse if script is pure JSON
           try {
             const data = JSON.parse(text);
@@ -762,19 +816,18 @@
           }).catch(() => {});
         }
 
-        // 2b. Instagram GraphQL & API responses
-        if ((location.hostname.includes('instagram.com') || url.includes('/graphql/query') || url.includes('/api/v1/')) && !url.includes('.js') && !url.includes('.css')) {
+        // 2b. Instagram GraphQL & API responses (handles NDJSON + for (;;); + video_url)
+        if ((location.hostname.includes('instagram.com') || url.includes('/graphql') || url.includes('/api/v1/')) && !url.includes('.js') && !url.includes('.css')) {
           result.then(response => {
             if (response.ok) {
               response.clone().text().then(text => {
-                if (text && (text.includes('video_versions') || text.includes('video_dash_manifest') || text.includes('"GraphVideo"'))) {
-                  try {
-                    const data = JSON.parse(text);
+                if (_msTextHasInstagramMedia(text)) {
+                  for (const data of _msParseInstagramPayloadText(text)) {
                     const nodes = findInstagramMediaNodes(data);
                     if (nodes.length > 0) {
                       reportInstagramMedia(nodes.map(formatInstagramItem));
                     }
-                  } catch (_) {}
+                  }
                 }
               }).catch(() => {});
             }
@@ -866,16 +919,15 @@
             } catch (_) {}
           }
 
-          // Instagram GraphQL / API responses
-          if ((location.hostname.includes('instagram.com') || url.includes('/graphql/query') || url.includes('/api/v1/')) && responseText) {
-            if (responseText.includes('video_versions') || responseText.includes('video_dash_manifest') || responseText.includes('"GraphVideo"')) {
-              try {
-                const data = JSON.parse(responseText);
+          // Instagram GraphQL / API responses (handles NDJSON + for (;;); + video_url)
+          if ((location.hostname.includes('instagram.com') || url.includes('/graphql') || url.includes('/api/v1/')) && responseText) {
+            if (_msTextHasInstagramMedia(responseText)) {
+              for (const data of _msParseInstagramPayloadText(responseText)) {
                 const nodes = findInstagramMediaNodes(data);
                 if (nodes.length > 0) {
                   reportInstagramMedia(nodes.map(formatInstagramItem));
                 }
-              } catch (_) {}
+              }
             }
           }
 
@@ -1004,6 +1056,31 @@
         const nodes2 = findInstagramMediaNodes(json2);
         if (nodes2.length > 0) {
           reportInstagramMedia(nodes2.map(formatInstagramItem));
+          return;
+        }
+      }
+    } catch (_) {}
+
+    // Public embed endpoint works even without Instagram login!
+    try {
+      const embedUrl = `https://www.instagram.com/reel/${shortcode}/embed/captioned/`;
+      const resp3 = await fetch(embedUrl, { credentials: 'include' });
+      if (resp3.ok) {
+        const html = await resp3.text();
+        const vuMatch = html.match(/"video_url"\s*:\s*"([^"]+)"/);
+        if (vuMatch && vuMatch[1]) {
+          const decodedUrl = vuMatch[1].replace(/\\u0026/g, '&').replace(/\\\//g, '/');
+          reportInstagramMedia([{
+            id: shortcode,
+            shortcode,
+            username: html.match(/"username"\s*:\s*"([^"]+)"/)?.[1] || '',
+            caption: document.title || ('Instagram Reel ' + shortcode),
+            thumbnail: null,
+            videoVersions: [{ url: decodedUrl, width: 0, height: 720, label: '720p', isDirect: true }],
+            dashVariants: [],
+            dashAudio: [],
+            pageUrl: `https://www.instagram.com/reel/${shortcode}/`
+          }]);
         }
       }
     } catch (_) {}
@@ -1079,19 +1156,26 @@
     reportedManifests.clear();
     runScrapers(sc, true);
   };
-  try {
-    const _msObs = new MutationObserver((muts) => {
-      for (const m of muts) {
-        for (const n of m.addedNodes) {
-          if (n.nodeType === 1 && (n.tagName === 'VIDEO' || n.tagName === 'AUDIO' || n.tagName === 'IFRAME' || n.querySelector?.('video, audio, iframe'))) {
-            setTimeout(() => { _msScanDomAndEmbeds(); _msScanInstagramDomAndMeta(); }, 300);
-            return;
+  function _msStartObserver() {
+    try {
+      const root = document.documentElement;
+      if (!root || root._msObserved) return;
+      root._msObserved = true;
+      const _msObs = new MutationObserver((muts) => {
+        for (const m of muts) {
+          for (const n of m.addedNodes) {
+            if (n.nodeType === 1 && (n.tagName === 'VIDEO' || n.tagName === 'AUDIO' || n.tagName === 'IFRAME' || n.querySelector?.('video, audio, iframe'))) {
+              setTimeout(() => { _msScanDomAndEmbeds(); _msScanInstagramDomAndMeta(); }, 300);
+              return;
+            }
           }
         }
-      }
-    });
-    _msObs.observe(document.documentElement, { childList: true, subtree: true });
-  } catch (_) {}
+      });
+      _msObs.observe(root, { childList: true, subtree: true });
+    } catch (_) {}
+  }
+  if (document.documentElement) _msStartObserver();
+  document.addEventListener('DOMContentLoaded', () => { _msStartObserver(); runScrapers(null, false); });
   try {
     const origPush = history.pushState;
     history.pushState = function () {

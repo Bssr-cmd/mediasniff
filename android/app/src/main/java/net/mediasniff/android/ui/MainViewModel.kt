@@ -53,6 +53,87 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
+    data class PendingYtDlpInspect(
+        val url: String,
+        val headers: Map<String, String>,
+        val reason: String
+    )
+
+    private val _pendingYtDlpInspect = MutableStateFlow<PendingYtDlpInspect?>(null)
+    val pendingYtDlpInspect: StateFlow<PendingYtDlpInspect?> = _pendingYtDlpInspect.asStateFlow()
+
+    private val _pendingYtDlpRetryTask = MutableStateFlow<DownloadTask?>(null)
+    val pendingYtDlpRetryTask: StateFlow<DownloadTask?> = _pendingYtDlpRetryTask.asStateFlow()
+
+    private val promptedFailedTaskIds = mutableSetOf<String>()
+
+    init {
+        viewModelScope.launch {
+            downloads.collect { list ->
+                val newlyFailed = list.firstOrNull {
+                    it.status == net.mediasniff.android.core.DownloadStatus.FAILED &&
+                        it.canOfferYtDlpFallback &&
+                        it.id !in promptedFailedTaskIds
+                }
+                if (newlyFailed != null) {
+                    promptedFailedTaskIds.add(newlyFailed.id)
+                    _pendingYtDlpRetryTask.value = newlyFailed
+                }
+            }
+        }
+    }
+
+    fun dismissYtDlpInspectPrompt() {
+        _pendingYtDlpInspect.value = null
+    }
+
+    fun dismissYtDlpRetryPrompt() {
+        _pendingYtDlpRetryTask.value = null
+    }
+
+    fun confirmYtDlpInspect() {
+        val pending = _pendingYtDlpInspect.value ?: return
+        _pendingYtDlpInspect.value = null
+        _isFetchingInfo.value = true
+        viewModelScope.launch {
+            try {
+                val info = app.downloadEngine.fetchInfoWithYtDlp(
+                    url = pending.url,
+                    headers = pending.headers,
+                    useCookies = settings.value.useWebViewCookies
+                )
+                app.registry.upsertStream(info)
+                _selectedStream.value = info
+            } catch (e: Exception) {
+                val classified = Protocol.classifyError(e.message, e)
+                showToast("yt-dlp could not inspect link: ${classified.message}")
+            } finally {
+                _isFetchingInfo.value = false
+            }
+        }
+    }
+
+    fun retryFailedWithYtDlp(failedTask: DownloadTask) {
+        _pendingYtDlpRetryTask.value = null
+        val ytdlpTask = failedTask.copy(
+            id = UUID.randomUUID().toString(),
+            actionMode = DownloadActionMode.YTDLP,
+            engineMode = DownloadEngineMode.YTDLP,
+            status = net.mediasniff.android.core.DownloadStatus.QUEUED,
+            progress = 0f,
+            etaSeconds = -1L,
+            statusLine = "Queued (yt-dlp)...",
+            errorMessage = null,
+            errorType = null,
+            canOfferYtDlpFallback = false,
+            createdAt = System.currentTimeMillis(),
+            completedAt = null
+        )
+        app.registry.removeDownload(failedTask.id)
+        DownloadService.enqueue(app, ytdlpTask)
+        showToast("Retrying with yt-dlp: ${ytdlpTask.filename}")
+    }
+
     fun consumeToast() {
         _toastMessage.value = null
     }
@@ -79,7 +160,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _isFetchingInfo.value = true
         viewModelScope.launch {
             try {
-                val info = app.downloadEngine.fetchInfo(
+                val info = app.downloadEngine.fetchInfoOnDevice(
                     url = url,
                     headers = headers,
                     useCookies = settings.value.useWebViewCookies
@@ -87,8 +168,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 app.registry.upsertStream(info)
                 _selectedStream.value = info
             } catch (e: Exception) {
-                val classified = Protocol.classifyError(e.message, e)
-                showToast("Could not inspect link: ${classified.message}")
+                val reason = e.message?.takeIf { it.isNotBlank() } ?: "On-device extractor could not parse this link."
+                if (!StreamFilters.isYouTubeUrl(url)) {
+                    _pendingYtDlpInspect.value = PendingYtDlpInspect(url, headers, reason)
+                } else {
+                    val classified = Protocol.classifyError(reason, e)
+                    showToast("Could not inspect link: ${classified.message}")
+                }
             } finally {
                 _isFetchingInfo.value = false
             }
@@ -151,7 +237,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // For yt-dlp actionMode on YouTube/IG/Vimeo, pass the canonical page URL so yt-dlp extracts cleanly
+        // Keep Instagram/Vimeo direct CDN URL for SMART & MUX, and canonical page URL for YTDLP
         val taskUrl = if (engineMode == DownloadEngineMode.YTDLP && !stream.pageUrl.isNullOrBlank() &&
             (stream.type == StreamType.YOUTUBE || stream.type == StreamType.INSTAGRAM || stream.type == StreamType.VIMEO)
         ) {

@@ -120,6 +120,7 @@ data class DownloadTask(
     val outputPathLabel: String? = null,
     val errorMessage: String? = null,
     val errorType: ErrorType? = null,
+    val canOfferYtDlpFallback: Boolean = false,
     val thumbnailUrl: String? = null,
     val fileSizeBytes: Long = 0L,
     val createdAt: Long = System.currentTimeMillis(),

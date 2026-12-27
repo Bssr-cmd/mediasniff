@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
@@ -57,6 +58,7 @@ fun DownloadsTab(
     engineError: String?,
     onAnalyzeUrl: (String) -> Unit,
     onCancelDownload: (String) -> Unit,
+    onRetryWithYtDlp: (DownloadTask) -> Unit,
     onRemoveDownload: (String) -> Unit,
     onOpenFile: (DownloadTask) -> Unit,
     onClearCompleted: () -> Unit
@@ -172,6 +174,7 @@ fun DownloadsTab(
                     DownloadCard(
                         task = task,
                         onCancel = { onCancelDownload(task.id) },
+                        onRetryWithYtDlp = { onRetryWithYtDlp(task) },
                         onRemove = { onRemoveDownload(task.id) },
                         onOpen = { onOpenFile(task) }
                     )
@@ -185,6 +188,7 @@ fun DownloadsTab(
 private fun DownloadCard(
     task: DownloadTask,
     onCancel: () -> Unit,
+    onRetryWithYtDlp: () -> Unit,
     onRemove: () -> Unit,
     onOpen: () -> Unit
 ) {
@@ -255,6 +259,11 @@ private fun DownloadCard(
                         }
                     }
                     DownloadStatus.FAILED, DownloadStatus.CANCELLED -> {
+                        if (task.status == DownloadStatus.FAILED && task.canOfferYtDlpFallback) {
+                            IconButton(onClick = onRetryWithYtDlp) {
+                                Icon(Icons.Default.Build, contentDescription = "Retry with yt-dlp", tint = MaterialTheme.colorScheme.primary)
+                            }
+                        }
                         IconButton(onClick = onRemove) {
                             Icon(Icons.Default.Delete, contentDescription = "Remove")
                         }

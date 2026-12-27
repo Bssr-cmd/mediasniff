@@ -86,6 +86,30 @@ object StreamFilters {
         }
     }
 
+    /**
+     * Extracts Instagram CDN track info (video vs audio) from base64 `efg=` metadata or mime params,
+     * stripping `bytestart`/`byteend` so the full progressive track can be downloaded & muxed.
+     */
+    fun parseInstagramCdnTrack(url: String): Pair<Boolean, String>? {
+        if (!isInstagramCdn(url)) return null
+        val lower = url.lowercase(Locale.US)
+        if (".jpg" in lower || ".png" in lower || ".webp" in lower) return null
+        if (".mp4" !in lower && "mime=video" !in lower && "mime=audio" !in lower && "efg=" !in lower) return null
+        val cleanUrl = canonicalDirectUrl(url)
+        val isAudio = try {
+            val uri = Uri.parse(url)
+            val efgB64 = uri.getQueryParameter("efg").orEmpty()
+            val decoded = if (efgB64.isNotBlank()) {
+                String(android.util.Base64.decode(efgB64, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP), Charsets.UTF_8)
+                    .lowercase(Locale.US)
+            } else ""
+            "audio" in decoded || "heaac" in decoded || "aac" in decoded || "mime=audio" in lower
+        } catch (_: Exception) {
+            "mime=audio" in lower
+        }
+        return isAudio to cleanUrl
+    }
+
     fun isInstagramCdn(url: String): Boolean = INSTAGRAM_CDN.containsMatchIn(url)
 
     fun isGoogleVideo(url: String): Boolean = url.contains(".googlevideo.com/", ignoreCase = true)

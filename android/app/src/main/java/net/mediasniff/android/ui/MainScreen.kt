@@ -7,6 +7,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
@@ -18,6 +19,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -44,6 +46,8 @@ fun MainScreen(
     val engineReady by viewModel.engineReady.collectAsStateWithLifecycle()
     val engineError by viewModel.engineError.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
+    val pendingYtDlpInspect by viewModel.pendingYtDlpInspect.collectAsStateWithLifecycle()
+    val pendingYtDlpRetryTask by viewModel.pendingYtDlpRetryTask.collectAsStateWithLifecycle()
 
     var activeTab by remember(initialTab) { mutableIntStateOf(initialTab) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -128,6 +132,7 @@ fun MainScreen(
                             engineError = engineError,
                             onAnalyzeUrl = { viewModel.analyzeUrl(it) },
                             onCancelDownload = { viewModel.cancelDownload(it) },
+                            onRetryWithYtDlp = { viewModel.retryFailedWithYtDlp(it) },
                             onRemoveDownload = { viewModel.removeDownload(it) },
                             onOpenFile = { viewModel.openDownloadedFile(context, it) },
                             onClearCompleted = { viewModel.clearCompleted() }
@@ -163,6 +168,46 @@ fun MainScreen(
             },
             onRefreshFormats = { viewModel.refreshStreamInfo(stream) },
             onCopyUrl = { viewModel.copyUrl(context, stream.url) }
+        )
+    }
+
+    pendingYtDlpInspect?.let { pending ->
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissYtDlpInspectPrompt() },
+            title = { Text("Use yt-dlp?") },
+            text = {
+                Text("${pending.reason}\n\nDo you want permission to probe this link using yt-dlp?")
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.confirmYtDlpInspect() }) {
+                    Text("Allow yt-dlp")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.dismissYtDlpInspectPrompt() }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    pendingYtDlpRetryTask?.let { failedTask ->
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissYtDlpRetryPrompt() },
+            title = { Text("On-device download failed") },
+            text = {
+                Text("\"${failedTask.title}\" failed: ${failedTask.errorMessage ?: "Unknown error"}.\n\nDo you want to fall back to yt-dlp for this download?")
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.retryFailedWithYtDlp(failedTask) }) {
+                    Text("Allow yt-dlp")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.dismissYtDlpRetryPrompt() }) {
+                    Text("Keep Failed")
+                }
+            }
         )
     }
 }

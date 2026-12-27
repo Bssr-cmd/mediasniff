@@ -39,6 +39,9 @@ object SnifferWebViewFactory {
             webView.settings.userAgentString = if (enabled) DESKTOP_UA else defaultMobileUa
             webView.settings.useWideViewPort = true
             webView.settings.loadWithOverviewMode = true
+            webView.settings.layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
+            webView.settings.textZoom = 100
+            webView.setInitialScale(0) // Fit wide desktop pages inside the screen width
         }
     }
 
@@ -75,8 +78,11 @@ object SnifferWebViewFactory {
                 builtInZoomControls = true
                 displayZoomControls = false
                 cacheMode = WebSettings.LOAD_DEFAULT
+                layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
+                textZoom = 100
                 userAgentString = if (initialDesktopMode) DESKTOP_UA else defaultMobileUa
             }
+            setInitialScale(0)
 
             val bridge = MediaSniffBridge(
                 registry = registry,
@@ -148,6 +154,12 @@ object SnifferWebViewFactory {
                     }
                     if (injectScript.isNotBlank()) {
                         view?.evaluateJavascript(injectScript, null)
+                    }
+                    if (view?.settings?.userAgentString == DESKTOP_UA) {
+                        view.evaluateJavascript(
+                            "if (window.__msFitDesktopViewport) { window.__msFitDesktopViewport(); }",
+                            null
+                        )
                     }
                 }
 
@@ -228,6 +240,17 @@ object SnifferWebViewFactory {
                 if (!containsKey("Referer") && !pageUrl.isNullOrBlank()) put("Referer", pageUrl)
             }
             registry.tryUpgradeVimeoChunk(requestUrl, mergedHeaders, pageUrl, pageTitle)
+            return
+        }
+
+        // 2b. Fallback Instagram CDN track capture (when IG plays MSE blob: video)
+        StreamFilters.parseInstagramCdnTrack(requestUrl)?.let { (isAudio, cleanIgUrl) ->
+            registry.attachInstagramCdnTrack(
+                isAudio = isAudio,
+                cleanUrl = cleanIgUrl,
+                pageUrl = pageUrl,
+                pageTitle = pageTitle
+            )
             return
         }
 
