@@ -144,6 +144,7 @@ fun MainScreen(
                             onAudioFormatChange = { viewModel.setAudioFormat(it) },
                             onCookiesToggle = { viewModel.setUseWebViewCookies(it) },
                             onDirectHttpToggle = { viewModel.setPreferDirectHttp(it) },
+                            onInstagramYtDlpToggle = { viewModel.setUseYtDlpForInstagram(it) },
                             onUpdateYtDlp = { viewModel.updateYtDlp() }
                         )
                     }

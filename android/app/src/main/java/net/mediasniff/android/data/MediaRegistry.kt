@@ -321,6 +321,7 @@ class MediaRegistry(
                     directAudioUrls = mergedAudioMap,
                     audioUrl = normalizedStream.audioUrl ?: existing.audioUrl ?: mergedAudioMap["mp4"] ?: mergedAudioMap["default"],
                     visitorData = normalizedStream.visitorData ?: existing.visitorData,
+                    cachedManifestContent = preloadedManifest ?: normalizedStream.cachedManifestContent ?: existing.cachedManifestContent,
                     youtubeId = normalizedStream.youtubeId ?: existing.youtubeId,
                     vimeoId = normalizedStream.vimeoId ?: existing.vimeoId,
                     shortcode = normalizedStream.shortcode ?: existing.shortcode,
@@ -337,7 +338,8 @@ class MediaRegistry(
                 val enriched = normalizedStream.copy(
                     directVideoUrls = pVideo + normalizedStream.directVideoUrls,
                     directAudioUrls = pAudio + normalizedStream.directAudioUrls,
-                    audioUrl = normalizedStream.audioUrl ?: pAudio["mp4"] ?: pAudio["default"]
+                    audioUrl = normalizedStream.audioUrl ?: pAudio["mp4"] ?: pAudio["default"],
+                    cachedManifestContent = preloadedManifest ?: normalizedStream.cachedManifestContent
                 )
                 val cleaned = if (enriched.type == StreamType.INSTAGRAM) {
                     list.filterNot { it.type == StreamType.DIRECT && StreamFilters.isInstagramCdn(it.url) }
@@ -348,12 +350,14 @@ class MediaRegistry(
             }
         }
 
-        if (!normalizedStream.parsed &&
+        val shouldParseNow = (!normalizedStream.parsed && parsedManifestUrls.add(normalizedStream.url)) ||
+            (!preloadedManifest.isNullOrBlank() && parsedManifestUrls.add("${normalizedStream.url}#preloaded"))
+
+        if (shouldParseNow &&
             (normalizedStream.type == StreamType.HLS ||
                 normalizedStream.type == StreamType.DASH ||
                 normalizedStream.type == StreamType.VIMEO ||
-                normalizedStream.url.contains("master.json", ignoreCase = true)) &&
-            parsedManifestUrls.add(normalizedStream.url)
+                normalizedStream.url.contains("master.json", ignoreCase = true))
         ) {
             scope.launch {
                 val parsed = hlsDashEngine.parseManifestToStream(
@@ -363,7 +367,7 @@ class MediaRegistry(
                     titleHint = normalizedStream.title,
                     preloadedContent = preloadedManifest
                 ) ?: return@launch
-                upsertStream(parsed.copy(id = normalizedStream.id, type = normalizedStream.type))
+                upsertStream(parsed.copy(id = normalizedStream.id, type = normalizedStream.type, cachedManifestContent = preloadedManifest))
             }
         }
     }

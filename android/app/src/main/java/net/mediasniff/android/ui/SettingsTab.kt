@@ -37,6 +37,7 @@ fun SettingsTab(
     onAudioFormatChange: (String) -> Unit,
     onCookiesToggle: (Boolean) -> Unit,
     onDirectHttpToggle: (Boolean) -> Unit,
+    onInstagramYtDlpToggle: (Boolean) -> Unit,
     onUpdateYtDlp: () -> Unit
 ) {
     Column(
@@ -88,9 +89,15 @@ fun SettingsTab(
             )
             ToggleRow(
                 title = "Fast Direct HTTP Downloads",
-                subtitle = "Uses OkHttp for plain MP4/MP3 links instead of spawning yt-dlp (falls back automatically on error).",
+                subtitle = "Uses OkHttp for plain MP4/MP3 links instead of spawning yt-dlp.",
                 checked = settings.preferDirectHttp,
                 onCheckedChange = onDirectHttpToggle
+            )
+            ToggleRow(
+                title = "Use yt-dlp for Instagram",
+                subtitle = "Allows yt-dlp extraction & muxing for Instagram links when on-device extraction is login-blocked.",
+                checked = settings.useYtDlpForInstagram,
+                onCheckedChange = onInstagramYtDlpToggle
             )
         }
 

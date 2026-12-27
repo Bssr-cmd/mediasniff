@@ -13,6 +13,7 @@
       if (payload && typeof payload === 'object') {
         if (!payload.pageTitle) payload.pageTitle = document.title || '';
         payload.pageUrl = payload.pageUrl || location.href;
+        if (!payload.userAgent && typeof navigator !== 'undefined') payload.userAgent = navigator.userAgent || '';
       }
       if (window.MediaSniffBridge && typeof window.MediaSniffBridge.postMessage === 'function') {
         window.MediaSniffBridge.postMessage(JSON.stringify(payload));
@@ -1035,9 +1036,14 @@
   async function fetchInstagramReelData(shortcode) {
     if (!shortcode || fetchedIgShortcodes.has(shortcode)) return;
     fetchedIgShortcodes.add(shortcode);
+    const csrfMatch = (document.cookie || '').match(/csrftoken=([^;]+)/);
+    const csrf = csrfMatch ? csrfMatch[1] : '';
     try {
-      const queryUrl = `https://www.instagram.com/graphql/query/?doc_id=8845758582119845&variables=${encodeURIComponent(JSON.stringify({ shortcode }))}`;
-      const resp = await fetch(queryUrl, { credentials: 'include', headers: { 'X-Requested-With': 'XMLHttpRequest', 'X-IG-App-ID': '936619743392459' } });
+      const vars = JSON.stringify({ shortcode, child_comment_count: 3, fetch_comment_count: 40, parent_comment_count: 24, has_threaded_comments: true });
+      const queryUrl = `https://www.instagram.com/graphql/query/?doc_id=8845758582119845&variables=${encodeURIComponent(vars)}`;
+      const hdrs = { 'X-Requested-With': 'XMLHttpRequest', 'X-IG-App-ID': '936619743392459' };
+      if (csrf) hdrs['X-CSRFToken'] = csrf;
+      const resp = await fetch(queryUrl, { credentials: 'include', headers: hdrs });
       if (resp.ok) {
         const json = await resp.json();
         const nodes = findInstagramMediaNodes(json);
@@ -1061,29 +1067,30 @@
       }
     } catch (_) {}
 
-    // Public embed endpoint works even without Instagram login!
-    try {
-      const embedUrl = `https://www.instagram.com/reel/${shortcode}/embed/captioned/`;
-      const resp3 = await fetch(embedUrl, { credentials: 'include' });
-      if (resp3.ok) {
-        const html = await resp3.text();
-        const vuMatch = html.match(/"video_url"\s*:\s*"([^"]+)"/);
-        if (vuMatch && vuMatch[1]) {
-          const decodedUrl = vuMatch[1].replace(/\\u0026/g, '&').replace(/\\\//g, '/');
-          reportInstagramMedia([{
-            id: shortcode,
-            shortcode,
-            username: html.match(/"username"\s*:\s*"([^"]+)"/)?.[1] || '',
-            caption: document.title || ('Instagram Reel ' + shortcode),
-            thumbnail: null,
-            videoVersions: [{ url: decodedUrl, width: 0, height: 720, label: '720p', isDirect: true }],
-            dashVariants: [],
-            dashAudio: [],
-            pageUrl: `https://www.instagram.com/reel/${shortcode}/`
-          }]);
+    for (const embedPath of [`https://www.instagram.com/reel/${shortcode}/embed/`, `https://www.instagram.com/reel/${shortcode}/embed/captioned/`]) {
+      try {
+        const resp3 = await fetch(embedPath, { credentials: 'include' });
+        if (resp3.ok) {
+          const html = await resp3.text();
+          const vuMatch = html.match(/"video_url"\s*:\s*"([^"]+)"/) || html.match(/"playable_url"\s*:\s*"([^"]+)"/);
+          if (vuMatch && vuMatch[1]) {
+            const decodedUrl = vuMatch[1].replace(/\\u0026/g, '&').replace(/\\\//g, '/');
+            reportInstagramMedia([{
+              id: shortcode,
+              shortcode,
+              username: html.match(/"username"\s*:\s*"([^"]+)"/)?.[1] || '',
+              caption: document.title || ('Instagram Reel ' + shortcode),
+              thumbnail: null,
+              videoVersions: [{ url: decodedUrl, width: 0, height: 720, label: '720p', isDirect: true }],
+              dashVariants: [],
+              dashAudio: [],
+              pageUrl: `https://www.instagram.com/reel/${shortcode}/`
+            }]);
+            return;
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
   }
 
   // ─── Page Messages & Scrapers ───────────────────────────────────────

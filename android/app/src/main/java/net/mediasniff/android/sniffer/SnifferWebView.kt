@@ -61,6 +61,7 @@ object SnifferWebViewFactory {
         var cachedUrl: String? = null
         var cachedTitle: String? = null
         var defaultMobileUa = ""
+        var cachedUa = ""
 
         val webView = WebView(context).apply {
             CookieManager.getInstance().setAcceptCookie(true)
@@ -81,6 +82,7 @@ object SnifferWebViewFactory {
                 layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
                 textZoom = 100
                 userAgentString = if (initialDesktopMode) DESKTOP_UA else defaultMobileUa
+                cachedUa = userAgentString
             }
             setInitialScale(0)
 
@@ -175,7 +177,8 @@ object SnifferWebViewFactory {
                             requestUrl = reqUrl,
                             headers = req.requestHeaders.orEmpty(),
                             pageUrl = cachedUrl,
-                            pageTitle = cachedTitle
+                            pageTitle = cachedTitle,
+                            userAgent = cachedUa
                         )
                     }
                     return null
@@ -198,11 +201,24 @@ object SnifferWebViewFactory {
         requestUrl: String,
         headers: Map<String, String>,
         pageUrl: String?,
-        pageTitle: String?
+        pageTitle: String?,
+        userAgent: String
     ) {
         val lower = requestUrl.lowercase(Locale.US)
         val cleanTitle = SmartName.bestDisplayTitle(pageTitle, requestUrl, pageUrl)
         val safeHeaders = headers.filterKeys { !it.equals("cookie", ignoreCase = true) }
+        val pageOrigin = pageUrl?.let {
+            runCatching {
+                val u = android.net.Uri.parse(it)
+                if (!u.scheme.isNullOrBlank() && !u.authority.isNullOrBlank()) "${u.scheme}://${u.authority}" else null
+            }.getOrNull()
+        }
+        val enrichedBaseHeaders = buildMap {
+            putAll(safeHeaders)
+            if (!containsKey("Referer") && !pageUrl.isNullOrBlank()) put("Referer", pageUrl)
+            if (!containsKey("Origin") && !pageOrigin.isNullOrBlank()) put("Origin", pageOrigin)
+            if (!containsKey("User-Agent") && userAgent.isNotBlank()) put("User-Agent", userAgent)
+        }
 
         // 1. Handle googlevideo.com runtime capture (leave YouTube pipeline untouched)
         if (StreamFilters.isGoogleVideo(requestUrl)) {
@@ -235,11 +251,7 @@ object SnifferWebViewFactory {
 
         // 2. Upgrade Vimeo adaptive chunks (vod-adaptive*.vimeocdn.com) to master.json / master.m3u8
         if (StreamFilters.isVimeoAdaptiveChunk(requestUrl)) {
-            val mergedHeaders = buildMap {
-                putAll(safeHeaders)
-                if (!containsKey("Referer") && !pageUrl.isNullOrBlank()) put("Referer", pageUrl)
-            }
-            registry.tryUpgradeVimeoChunk(requestUrl, mergedHeaders, pageUrl, pageTitle)
+            registry.tryUpgradeVimeoChunk(requestUrl, enrichedBaseHeaders, pageUrl, pageTitle)
             return
         }
 
@@ -268,10 +280,6 @@ object SnifferWebViewFactory {
 
         val finalUrl = if (type == StreamType.DIRECT) StreamFilters.canonicalDirectUrl(requestUrl) else requestUrl
         val ext = SmartName.inferExtension(finalUrl, type).removePrefix(".")
-        val mergedHeaders = buildMap {
-            putAll(safeHeaders)
-            if (!containsKey("Referer") && !pageUrl.isNullOrBlank()) put("Referer", pageUrl)
-        }
 
         registry.upsertStream(
             DetectedStream(
@@ -280,7 +288,7 @@ object SnifferWebViewFactory {
                 pageUrl = pageUrl,
                 title = cleanTitle,
                 type = type,
-                headers = mergedHeaders,
+                headers = enrichedBaseHeaders,
                 qualityLabel = when (type) {
                     StreamType.HLS -> "HLS"
                     StreamType.DASH -> "DASH"

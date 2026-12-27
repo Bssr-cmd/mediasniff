@@ -111,6 +111,7 @@ class DownloadService : Service() {
                 }
 
                 val downloadedFile = runPipelineWithFallback(task, workDir, cancelFlag, onProgress)
+                validateOutputMediaFile(downloadedFile, task.isAudioOnly)
 
                 if (cancelFlag.get()) {
                     app.registry.updateTask(
@@ -210,7 +211,8 @@ class DownloadService : Service() {
                         outputFile = muxOutFile,
                         audioOnly = task.isAudioOnly,
                         audioExt = outExt,
-                        cancelFlag = cancelFlag
+                        cancelFlag = cancelFlag,
+                        preloadedText = task.cachedManifestContent
                     ) { pct, msg -> onProgress(pct, -1L, msg) }
                 } else {
                     app.hlsDashEngine.downloadHlsStream(
@@ -222,7 +224,8 @@ class DownloadService : Service() {
                         outputFile = muxOutFile,
                         audioOnly = task.isAudioOnly,
                         audioExt = outExt,
-                        cancelFlag = cancelFlag
+                        cancelFlag = cancelFlag,
+                        preloadedText = task.cachedManifestContent
                     ) { pct, msg -> onProgress(pct, -1L, msg) }
                 }
             }
@@ -239,7 +242,8 @@ class DownloadService : Service() {
                         outputFile = muxOutFile,
                         audioOnly = task.isAudioOnly,
                         audioExt = outExt,
-                        cancelFlag = cancelFlag
+                        cancelFlag = cancelFlag,
+                        preloadedText = task.cachedManifestContent
                     ) { pct, msg -> onProgress(pct, -1L, msg) }
                 } else {
                     onProgress(5f, -1L, "Downloading video track...")
@@ -278,6 +282,33 @@ class DownloadService : Service() {
             DownloadEngineMode.YTDLP -> {
                 app.downloadEngine.executeDownload(task, File(workDir, "ytdlp"), onProgress)
             }
+        }
+    }
+
+    /**
+     * Prevents saving 14-byte errors, .unknown_video placeholders, or HTML pages as Completed media.
+     */
+    private fun validateOutputMediaFile(file: File, isAudioOnly: Boolean) {
+        if (!file.exists()) throw IllegalStateException("Output file missing.")
+        val size = file.length()
+        if (file.extension.equals("unknown_video", ignoreCase = true)) {
+            throw IllegalStateException("Site returned non-media data (${size} B) instead of video.")
+        }
+        val minBytes = if (isAudioOnly) 4 * 1024L else 16 * 1024L
+        if (size < minBytes) {
+            throw IllegalStateException("Downloaded file too small (${size} B) — likely blocked or expired link.")
+        }
+        val head = runCatching {
+            file.inputStream().use { inp ->
+                val buf = ByteArray(256)
+                val n = inp.read(buf)
+                if (n > 0) String(buf, 0, n, Charsets.UTF_8).trimStart().lowercase() else ""
+            }
+        }.getOrDefault("")
+        if (head.startsWith("<!doctype") || head.startsWith("<html") || head.startsWith("<head") ||
+            head.startsWith("{\"error") || head.startsWith("#extm3u")
+        ) {
+            throw IllegalStateException("Server returned text/HTML/playlist instead of media (${size} B).")
         }
     }
 

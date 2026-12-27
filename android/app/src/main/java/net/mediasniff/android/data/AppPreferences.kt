@@ -20,6 +20,7 @@ class AppPreferences(private val context: Context) {
         val USE_COOKIES = booleanPreferencesKey("use_webview_cookies")
         val PREFER_DIRECT_HTTP = booleanPreferencesKey("prefer_direct_http")
         val DESKTOP_USER_AGENT = booleanPreferencesKey("desktop_user_agent")
+        val USE_YTDLP_FOR_INSTAGRAM = booleanPreferencesKey("use_ytdlp_for_instagram")
         val YTDLP_VERSION = stringPreferencesKey("ytdlp_version")
     }
 
@@ -30,6 +31,7 @@ class AppPreferences(private val context: Context) {
             useWebViewCookies = prefs[Keys.USE_COOKIES] ?: true,
             preferDirectHttp = prefs[Keys.PREFER_DIRECT_HTTP] ?: true,
             desktopUserAgent = prefs[Keys.DESKTOP_USER_AGENT] ?: false,
+            useYtDlpForInstagram = prefs[Keys.USE_YTDLP_FOR_INSTAGRAM] ?: true,
             ytDlpVersion = prefs[Keys.YTDLP_VERSION] ?: "bundled"
         )
     }
@@ -52,6 +54,10 @@ class AppPreferences(private val context: Context) {
 
     suspend fun setDesktopUserAgent(enabled: Boolean) {
         context.dataStore.edit { it[Keys.DESKTOP_USER_AGENT] = enabled }
+    }
+
+    suspend fun setUseYtDlpForInstagram(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.USE_YTDLP_FOR_INSTAGRAM] = enabled }
     }
 
     suspend fun setYtDlpVersion(version: String) {

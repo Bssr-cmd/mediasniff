@@ -48,7 +48,8 @@ class DownloadEngine(
     suspend fun fetchInfoOnDevice(
         url: String,
         headers: Map<String, String> = emptyMap(),
-        useCookies: Boolean = false
+        useCookies: Boolean = false,
+        allowYtDlpForInstagram: Boolean = true
     ): DetectedStream = withContext(Dispatchers.IO) {
         val lower = url.lowercase(Locale.US)
 
@@ -81,9 +82,15 @@ class DownloadEngine(
             )
         }
 
-        // 4. On-Device Instagram Paste/Share Extractor (handles /share/reel/, /reel/, /reels/, /p/)
+        // 4. Instagram: try on-device (ruling->csrf->graphql + i.instagram.com + embed) first;
+        // if login-blocked and user enabled yt-dlp for Instagram, invoke yt-dlp cleanly.
         if ("instagram.com" in lower || "instagr.am" in lower) {
             extractInstagramOnDevice(url, useCookies)?.let { return@withContext it }
+            if (allowYtDlpForInstagram) {
+                runCatching { fetchInfoWithYtDlp(url, headers, useCookies) }.getOrNull()?.let {
+                    return@withContext it
+                }
+            }
             throw OnDeviceInspectException("Instagram blocked unauthenticated extraction for this link. Open it in the Sniffer tab (or allow yt-dlp).")
         }
 
@@ -218,13 +225,81 @@ class DownloadEngine(
 
         val sc = shortcode ?: return null
         val canonicalPage = "https://www.instagram.com/reel/$sc/"
+        val mediaPk = shortcodeToInstagramPk(sc)
 
-        // Strategy A: Public embed/captioned endpoint (no login needed for public Reels)
-        for (embedPath in listOf("https://www.instagram.com/reel/$sc/embed/captioned/", "https://www.instagram.com/p/$sc/embed/captioned/")) {
+        // Strategy A: yt-dlp's exact session bootstrap (get_ruling_for_content -> csrf -> GraphQL) + API info
+        var csrfToken = cookies?.let { Regex("""csrftoken=([^;]+)""").find(it)?.groupValues?.getOrNull(1) }
+        var combinedCookies = cookies.orEmpty()
+
+        if (mediaPk != null) {
+            runCatching {
+                val rulingReq = Request.Builder()
+                    .url("https://i.instagram.com/api/v1/web/get_ruling_for_content/?content_type=MEDIA&target_id=$mediaPk")
+                    .header("User-Agent", desktopUa)
+                    .header("X-IG-App-ID", "936619743392459")
+                    .apply { if (combinedCookies.isNotBlank()) header("Cookie", combinedCookies) }
+                    .build()
+                httpClient.newCall(rulingReq).execute().use { resp ->
+                    val setCookies = resp.headers("Set-Cookie")
+                    for (scHdr in setCookies) {
+                        val nv = scHdr.substringBefore(";")
+                        if (nv.startsWith("csrftoken=")) csrfToken = nv.substringAfter("=")
+                        if (nv.isNotBlank()) {
+                            combinedCookies = if (combinedCookies.isBlank()) nv else "$combinedCookies; $nv"
+                        }
+                    }
+                }
+            }
+
+            if ("sessionid=" in combinedCookies) {
+                runCatching {
+                    val apiReq = Request.Builder()
+                        .url("https://i.instagram.com/api/v1/media/$mediaPk/info/")
+                        .header("User-Agent", desktopUa)
+                        .header("X-IG-App-ID", "936619743392459")
+                        .header("Cookie", combinedCookies)
+                        .build()
+                    httpClient.newCall(apiReq).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            parseInstagramFromHtmlOrJson(resp.body?.string().orEmpty(), sc, canonicalPage)?.let { return it }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Strategy B: GraphQL endpoint with X-CSRFToken + X-IG-App-ID
+        runCatching {
+            val vars = URLEncoder.encode("""{"shortcode":"$sc","child_comment_count":3,"fetch_comment_count":40,"parent_comment_count":24,"has_threaded_comments":true}""", "UTF-8")
+            val gqlUrl = "https://www.instagram.com/graphql/query/?doc_id=8845758582119845&variables=$vars"
+            val req = Request.Builder().url(gqlUrl)
+                .header("User-Agent", desktopUa)
+                .header("X-Requested-With", "XMLHttpRequest")
+                .header("X-IG-App-ID", "936619743392459")
+                .header("Referer", canonicalPage)
+                .apply {
+                    csrfToken?.let { header("X-CSRFToken", it) }
+                    if (combinedCookies.isNotBlank()) header("Cookie", combinedCookies)
+                }
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string().orEmpty()
+                    parseInstagramFromHtmlOrJson(body, sc, canonicalPage)?.let { return it }
+                }
+            }
+        }
+
+        // Strategy C: Public /embed/ & /embed/captioned/ endpoints
+        for (embedPath in listOf(
+            "https://www.instagram.com/reel/$sc/embed/",
+            "https://www.instagram.com/reel/$sc/embed/captioned/",
+            "https://www.instagram.com/p/$sc/embed/"
+        )) {
             runCatching {
                 val req = Request.Builder().url(embedPath)
                     .header("User-Agent", desktopUa)
-                    .apply { if (!cookies.isNullOrBlank()) header("Cookie", cookies) }
+                    .apply { if (combinedCookies.isNotBlank()) header("Cookie", combinedCookies) }
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
@@ -235,32 +310,13 @@ class DownloadEngine(
             }
         }
 
-        // Strategy B: GraphQL endpoint (same as inject.js)
-        runCatching {
-            val vars = URLEncoder.encode("""{"shortcode":"$sc"}""", "UTF-8")
-            val gqlUrl = "https://www.instagram.com/graphql/query/?doc_id=8845758582119845&variables=$vars"
-            val req = Request.Builder().url(gqlUrl)
-                .header("User-Agent", desktopUa)
-                .header("X-Requested-With", "XMLHttpRequest")
-                .header("X-IG-App-ID", "936619743392459")
-                .header("Referer", canonicalPage)
-                .apply { if (!cookies.isNullOrBlank()) header("Cookie", cookies) }
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val body = resp.body?.string().orEmpty()
-                    parseInstagramFromHtmlOrJson(body, sc, canonicalPage)?.let { return it }
-                }
-            }
-        }
-
-        // Strategy C: ?__a=1&__d=dis + full page HTML
+        // Strategy D: ?__a=1&__d=dis + full page HTML
         for (candUrl in listOf("https://www.instagram.com/p/$sc/?__a=1&__d=dis", canonicalPage)) {
             runCatching {
                 val req = Request.Builder().url(candUrl)
                     .header("User-Agent", desktopUa)
                     .header("X-IG-App-ID", "936619743392459")
-                    .apply { if (!cookies.isNullOrBlank()) header("Cookie", cookies) }
+                    .apply { if (combinedCookies.isNotBlank()) header("Cookie", combinedCookies) }
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
@@ -271,6 +327,23 @@ class DownloadEngine(
             }
         }
         return null
+    }
+
+    private fun shortcodeToInstagramPk(shortcode: String): String? {
+        if (shortcode.length > 28) return null
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        return try {
+            var id = java.math.BigInteger.ZERO
+            val base = java.math.BigInteger.valueOf(64L)
+            for (ch in shortcode) {
+                val idx = alphabet.indexOf(ch)
+                if (idx < 0) return null
+                id = id.multiply(base).add(java.math.BigInteger.valueOf(idx.toLong()))
+            }
+            id.toString()
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun parseInstagramFromHtmlOrJson(raw: String, shortcode: String?, pageUrl: String): DetectedStream? {
@@ -621,21 +694,29 @@ class DownloadEngine(
 
         val options = mutableListOf<FormatOption>()
 
+        val bestCombinedAudioUrl = rawFormats
+            .filter { it.acodec != null && it.acodec != "none" && (it.vcodec == null || it.vcodec == "none") }
+            .maxByOrNull { (it.tbr as? Number)?.toDouble() ?: 0.0 }
+            ?.url
+
         if (heights.isEmpty()) {
+            val singleMuxedUrl = rawFormats.firstOrNull { !it.url.isNullOrBlank() }?.url
             options += FormatOption(
                 id = "best",
                 label = "Best Available (MP4)",
                 selector = "bestvideo+bestaudio/best",
-                ext = "mp4"
+                ext = "mp4",
+                directUrl = singleMuxedUrl
             )
         } else {
             heights.take(6).forEach { h ->
-                val approxBytes = rawFormats
-                    .filter { ((it.height as? Number)?.toInt() ?: 0) == h }
-                    .maxOfOrNull { fmt ->
-                        val exact = (fmt.fileSize as? Number)?.toLong() ?: 0L
-                        if (exact > 0L) exact else ((fmt.fileSizeApproximate as? Number)?.toLong() ?: 0L)
-                    } ?: 0L
+                val matching = rawFormats.filter { ((it.height as? Number)?.toInt() ?: 0) == h }
+                val approxBytes = matching.maxOfOrNull { fmt ->
+                    val exact = (fmt.fileSize as? Number)?.toLong() ?: 0L
+                    if (exact > 0L) exact else ((fmt.fileSizeApproximate as? Number)?.toLong() ?: 0L)
+                } ?: 0L
+                val muxedFmt = matching.firstOrNull { it.acodec != null && it.acodec != "none" && !it.url.isNullOrBlank() }
+                val videoOnlyFmt = matching.firstOrNull { !it.url.isNullOrBlank() }
                 val tag = when {
                     h >= 2160 -> "${h}p (4K)"
                     h >= 1440 -> "${h}p (2K)"
@@ -646,9 +727,14 @@ class DownloadEngine(
                 options += FormatOption(
                     id = "video_$h",
                     label = tag,
-                    selector = "bestvideo[height<=$h][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$h]+bestaudio/best[height<=$h]/best",
+                    // Flexible selector avoids missing audio when IG/sites use non-m4a audio or muxed mp4
+                    selector = "bestvideo[height<=$h]+bestaudio/best[height<=$h]/best",
                     height = h,
                     ext = "mp4",
+                    isDirect = muxedFmt != null,
+                    isDash = muxedFmt == null && videoOnlyFmt != null && bestCombinedAudioUrl != null,
+                    directUrl = muxedFmt?.url ?: videoOnlyFmt?.url,
+                    audioUrl = if (muxedFmt == null) bestCombinedAudioUrl else null,
                     estimatedBytes = approxBytes
                 )
             }
@@ -657,16 +743,18 @@ class DownloadEngine(
         options += FormatOption(
             id = "audio_m4a",
             label = "Audio Only (M4A)",
-            selector = "bestaudio[ext=m4a]/bestaudio/best",
+            selector = "bestaudio/best",
             ext = "m4a",
-            isAudioOnly = true
+            isAudioOnly = true,
+            directUrl = bestCombinedAudioUrl
         )
         options += FormatOption(
             id = "audio_mp3",
             label = "Audio Only (MP3)",
             selector = "bestaudio/best",
             ext = "mp3",
-            isAudioOnly = true
+            isAudioOnly = true,
+            directUrl = bestCombinedAudioUrl
         )
 
         return options

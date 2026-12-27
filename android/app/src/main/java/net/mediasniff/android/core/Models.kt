@@ -83,6 +83,7 @@ data class DetectedStream(
     val directAudioUrls: Map<String, String> = emptyMap(),
     val audioUrl: String? = null,
     val visitorData: String? = null,
+    val cachedManifestContent: String? = null,
     val youtubeId: String? = null,
     val vimeoId: String? = null,
     val shortcode: String? = null,
@@ -109,6 +110,7 @@ data class DownloadTask(
     val fallbackVideoUrls: Map<String, String> = emptyMap(),
     val fallbackAudioUrls: Map<String, String> = emptyMap(),
     val visitorData: String? = null,
+    val cachedManifestContent: String? = null,
     val headers: Map<String, String> = emptyMap(),
     val useCookies: Boolean = false,
     val cookieDomainUrl: String? = null,
@@ -133,5 +135,6 @@ data class AppSettings(
     val useWebViewCookies: Boolean = true,
     val preferDirectHttp: Boolean = true,
     val desktopUserAgent: Boolean = false,
+    val useYtDlpForInstagram: Boolean = true,
     val ytDlpVersion: String = "bundled"
 )

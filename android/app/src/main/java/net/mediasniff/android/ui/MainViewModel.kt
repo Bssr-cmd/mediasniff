@@ -163,7 +163,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val info = app.downloadEngine.fetchInfoOnDevice(
                     url = url,
                     headers = headers,
-                    useCookies = settings.value.useWebViewCookies
+                    useCookies = settings.value.useWebViewCookies,
+                    allowYtDlpForInstagram = settings.value.useYtDlpForInstagram
                 )
                 app.registry.upsertStream(info)
                 _selectedStream.value = info
@@ -208,12 +209,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val effectiveVideoUrl = format.directUrl ?: stream.url
         val effectiveAudioUrl = selectedAudio?.url ?: format.audioUrl ?: stream.audioUrl
+        val isWebPageOnlyUrl = ("instagram.com/" in effectiveVideoUrl.lowercase() ||
+            "instagr.am/" in effectiveVideoUrl.lowercase()) && !effectiveVideoUrl.contains(".mp4")
 
         val engineMode = when (actionMode) {
             DownloadActionMode.YTDLP -> DownloadEngineMode.YTDLP
             DownloadActionMode.MUX -> when {
                 stream.type == StreamType.YOUTUBE || StreamFilters.isYouTubeUrl(stream.url) ->
                     DownloadEngineMode.ON_DEVICE_YOUTUBE
+                isWebPageOnlyUrl ->
+                    if (currentSettings.useYtDlpForInstagram) DownloadEngineMode.YTDLP else DownloadEngineMode.ON_DEVICE_MUX
                 ".m3u8" in effectiveVideoUrl.lowercase() || ".mpd" in effectiveVideoUrl.lowercase() ||
                     stream.type == StreamType.HLS || stream.type == StreamType.DASH ->
                     DownloadEngineMode.ON_DEVICE_HLS_DASH
@@ -222,6 +227,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             DownloadActionMode.SMART -> when {
                 stream.type == StreamType.YOUTUBE || StreamFilters.isYouTubeUrl(stream.url) ->
                     DownloadEngineMode.ON_DEVICE_YOUTUBE
+                isWebPageOnlyUrl -> DownloadEngineMode.YTDLP
                 ".m3u8" in effectiveVideoUrl.lowercase() || ".mpd" in effectiveVideoUrl.lowercase() ||
                     stream.type == StreamType.HLS || stream.type == StreamType.DASH ->
                     DownloadEngineMode.ON_DEVICE_HLS_DASH
@@ -262,6 +268,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             fallbackVideoUrls = stream.directVideoUrls,
             fallbackAudioUrls = stream.directAudioUrls,
             visitorData = stream.visitorData,
+            cachedManifestContent = stream.cachedManifestContent,
             headers = stream.headers,
             useCookies = currentSettings.useWebViewCookies,
             cookieDomainUrl = stream.pageUrl ?: stream.url,
@@ -357,4 +364,5 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setUseWebViewCookies(enabled: Boolean) = viewModelScope.launch { app.preferences.setUseWebViewCookies(enabled) }
     fun setPreferDirectHttp(enabled: Boolean) = viewModelScope.launch { app.preferences.setPreferDirectHttp(enabled) }
     fun setDesktopUserAgent(enabled: Boolean) = viewModelScope.launch { app.preferences.setDesktopUserAgent(enabled) }
+    fun setUseYtDlpForInstagram(enabled: Boolean) = viewModelScope.launch { app.preferences.setUseYtDlpForInstagram(enabled) }
 }

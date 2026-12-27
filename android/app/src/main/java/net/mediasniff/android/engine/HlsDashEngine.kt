@@ -206,14 +206,17 @@ class HlsDashEngine(
         audioOnly: Boolean,
         audioExt: String,
         cancelFlag: AtomicBoolean,
+        preloadedText: String? = null,
         onProgress: (Float, String) -> Unit
     ): File = withContext(Dispatchers.IO) {
         workDir.mkdirs()
         onProgress(2f, "Parsing HLS playlist...")
 
-        // Follow nested master HLS playlists (up to 3 hops) until we reach a media segment playlist
+        // Use WebView-captured manifest text if available (bypasses CDN/Cloudflare TLS checks on re-fetch)
         var currentUrl = playlistUrl
-        var currentParsed = parseHls(fetchText(currentUrl, headers), currentUrl)
+        val rootText = preloadedText?.takeIf { it.trimStart().startsWith("#EXTM3U", ignoreCase = true) }
+            ?: fetchHlsTextValidated(currentUrl, headers)
+        var currentParsed = parseHls(rootText, currentUrl)
         var pickedAudioUrl = audioPlaylistUrl
         var hops = 0
 
@@ -237,7 +240,7 @@ class HlsDashEngine(
             }
 
             currentUrl = nextUrl
-            currentParsed = parseHls(fetchText(currentUrl, headers), currentUrl)
+            currentParsed = parseHls(fetchHlsTextValidated(currentUrl, headers), currentUrl)
             hops++
         }
 
@@ -296,11 +299,12 @@ class HlsDashEngine(
         audioOnly: Boolean,
         audioExt: String,
         cancelFlag: AtomicBoolean,
+        preloadedText: String? = null,
         onProgress: (Float, String) -> Unit
     ): File = withContext(Dispatchers.IO) {
         workDir.mkdirs()
         onProgress(3f, "Parsing DASH manifest...")
-        val mpdText = fetchText(mpdUrl, headers)
+        val mpdText = preloadedText?.takeIf { "<MPD" in it } ?: fetchText(mpdUrl, headers)
         val dash = parseDash(mpdText, mpdUrl)
         if (dash.isDrm) throw IllegalStateException("Media stream is encrypted or DRM-protected.")
 
@@ -819,6 +823,16 @@ class HlsDashEngine(
             }
         }
         return destFile
+    }
+
+    private fun fetchHlsTextValidated(url: String, headers: Map<String, String>): String {
+        val text = fetchText(url, headers)
+        val trimmed = text.trimStart()
+        if (!trimmed.startsWith("#EXTM3U", ignoreCase = true)) {
+            val preview = trimmed.replace(Regex("""\s+"""), " ").take(60)
+            throw IllegalStateException("Site blocked HLS playlist (non-M3U8 response: $preview)")
+        }
+        return text
     }
 
     private fun fetchText(url: String, headers: Map<String, String>): String {
