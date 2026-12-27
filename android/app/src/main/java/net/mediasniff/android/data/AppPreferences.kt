@@ -1,0 +1,54 @@
+package net.mediasniff.android.data
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import net.mediasniff.android.core.AppSettings
+
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "mediasniff_prefs")
+
+class AppPreferences(private val context: Context) {
+    private object Keys {
+        val DEFAULT_QUALITY = stringPreferencesKey("default_quality")
+        val AUDIO_FORMAT = stringPreferencesKey("audio_format")
+        val USE_COOKIES = booleanPreferencesKey("use_webview_cookies")
+        val PREFER_DIRECT_HTTP = booleanPreferencesKey("prefer_direct_http")
+        val YTDLP_VERSION = stringPreferencesKey("ytdlp_version")
+    }
+
+    val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
+        AppSettings(
+            defaultQuality = prefs[Keys.DEFAULT_QUALITY] ?: "1080",
+            audioFormat = prefs[Keys.AUDIO_FORMAT] ?: "m4a",
+            useWebViewCookies = prefs[Keys.USE_COOKIES] ?: true,
+            preferDirectHttp = prefs[Keys.PREFER_DIRECT_HTTP] ?: true,
+            ytDlpVersion = prefs[Keys.YTDLP_VERSION] ?: "bundled"
+        )
+    }
+
+    suspend fun setDefaultQuality(quality: String) {
+        context.dataStore.edit { it[Keys.DEFAULT_QUALITY] = quality }
+    }
+
+    suspend fun setAudioFormat(format: String) {
+        context.dataStore.edit { it[Keys.AUDIO_FORMAT] = format }
+    }
+
+    suspend fun setUseWebViewCookies(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.USE_COOKIES] = enabled }
+    }
+
+    suspend fun setPreferDirectHttp(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.PREFER_DIRECT_HTTP] = enabled }
+    }
+
+    suspend fun setYtDlpVersion(version: String) {
+        context.dataStore.edit { it[Keys.YTDLP_VERSION] = version }
+    }
+}

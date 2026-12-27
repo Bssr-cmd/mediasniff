@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MediaSniff</string>
+    <string name="download_channel_name">Media Downloads</string>
+    <string name="download_channel_description">Shows live progress for active MediaSniff downloads</string>
+</resources>
