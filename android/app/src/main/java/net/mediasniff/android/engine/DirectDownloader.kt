@@ -3,6 +3,7 @@ package net.mediasniff.android.engine
 import android.webkit.CookieManager
 import net.mediasniff.android.core.DownloadTask
 import okhttp3.Call
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -16,6 +17,10 @@ import java.util.concurrent.TimeUnit
  */
 class DirectDownloader {
     private val client = OkHttpClient.Builder()
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 12
+        })
         .followRedirects(true)
         .followSslRedirects(true)
         .connectTimeout(20, TimeUnit.SECONDS)

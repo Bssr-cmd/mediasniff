@@ -60,7 +60,8 @@ class DownloadService : Service() {
             ACTION_START -> {
                 val jobId = intent.getStringExtra(EXTRA_JOB_ID) ?: return START_NOT_STICKY
                 val task = app.registry.consumePendingTask(jobId) ?: return START_NOT_STICKY
-                promoteToForeground(task.title)
+                activeJobIds.add(jobId)
+                promoteToForeground()
                 startTask(task)
             }
             ACTION_CANCEL -> {
@@ -68,15 +69,34 @@ class DownloadService : Service() {
                 cancelFlags[jobId]?.set(true)
                 app.downloadEngine.cancel(jobId)
                 app.directDownloader.cancel(jobId)
+                notificationManager.cancel(notifIdForJob(jobId))
+                activeJobIds.remove(jobId)
                 app.registry.updateTask(
                     jobId = jobId,
                     status = DownloadStatus.CANCELLED,
                     statusLine = "Cancelled",
                     errorType = ErrorType.CANCELLED
                 )
+                refreshForegroundOrStop()
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun notifIdForJob(jobId: String): Int {
+        val raw = jobId.hashCode() and 0x7FFFFFFF
+        return if (raw <= FOREGROUND_ID) raw + 2000 else raw
+    }
+
+    private fun refreshForegroundOrStop() {
+        if (activeJobIds.isEmpty()) {
+            releaseWakeLock()
+            notificationManager.cancel(FOREGROUND_ID)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        } else {
+            notificationManager.notify(FOREGROUND_ID, buildSummaryNotification(activeJobIds.size))
+        }
     }
 
     private fun startTask(task: DownloadTask) {
@@ -85,7 +105,7 @@ class DownloadService : Service() {
         activeJobIds.add(task.id)
         acquireWakeLock()
 
-        val notifId = (task.id.hashCode() and 0x7FFFFFFF).let { if (it == FOREGROUND_ID) it + 1 else it }
+        val notifId = notifIdForJob(task.id)
         app.registry.updateTask(task.id, status = DownloadStatus.RUNNING, statusLine = "Starting...")
 
         serviceScope.launch {
@@ -93,27 +113,28 @@ class DownloadService : Service() {
             try {
                 var lastNotifMs = 0L
                 val onProgress: (Float, Long, String) -> Unit = { progress, eta, line ->
-                    app.registry.updateTask(
-                        jobId = task.id,
-                        status = DownloadStatus.RUNNING,
-                        progress = progress,
-                        etaSeconds = eta,
-                        statusLine = line.ifBlank { "${progress.toInt()}%" }
-                    )
-                    val now = System.currentTimeMillis()
-                    if (now - lastNotifMs >= 500L) {
-                        lastNotifMs = now
-                        notificationManager.notify(
-                            notifId,
-                            buildProgressNotification(task.id, task.title, progress, line)
+                    if (!cancelFlag.get()) {
+                        app.registry.updateTask(
+                            jobId = task.id,
+                            status = DownloadStatus.RUNNING,
+                            progress = progress,
+                            etaSeconds = eta,
+                            statusLine = line.ifBlank { "${progress.toInt()}%" }
                         )
+                        val now = System.currentTimeMillis()
+                        if (now - lastNotifMs >= 500L && !cancelFlag.get()) {
+                            lastNotifMs = now
+                            notificationManager.notify(
+                                notifId,
+                                buildProgressNotification(task.id, task.title, progress, line)
+                            )
+                        }
                     }
                 }
 
                 val downloadedFile = runPipelineWithFallback(task, workDir, cancelFlag, onProgress)
-                validateOutputMediaFile(downloadedFile, task.isAudioOnly)
-
                 if (cancelFlag.get()) {
+                    notificationManager.cancel(notifId)
                     app.registry.updateTask(
                         jobId = task.id,
                         status = DownloadStatus.CANCELLED,
@@ -122,6 +143,7 @@ class DownloadService : Service() {
                     )
                     return@launch
                 }
+                validateOutputMediaFile(downloadedFile, task.isAudioOnly)
 
                 app.registry.updateTask(task.id, progress = 100f, statusLine = "Saving to Downloads...")
                 val finalName = if (downloadedFile.extension.isNotBlank() &&
@@ -146,6 +168,7 @@ class DownloadService : Service() {
                 notificationManager.notify(notifId, buildFinishedNotification(task.title, "Saved to ${saved.displayPath}"))
             } catch (e: Exception) {
                 if (cancelFlag.get() || e is InterruptedException) {
+                    notificationManager.cancel(notifId)
                     app.registry.updateTask(
                         jobId = task.id,
                         status = DownloadStatus.CANCELLED,
@@ -154,7 +177,8 @@ class DownloadService : Service() {
                     )
                 } else {
                     val classified = Protocol.classifyError(e.message, e)
-                    val offerYtDlp = task.actionMode != DownloadActionMode.YTDLP &&
+                    val offerYtDlp = task.streamType == StreamType.INSTAGRAM &&
+                        task.actionMode != DownloadActionMode.YTDLP &&
                         classified.type != ErrorType.DRM_PROTECTED &&
                         classified.type != ErrorType.CANCELLED
                     app.registry.updateTask(
@@ -171,11 +195,7 @@ class DownloadService : Service() {
                 cancelFlags.remove(task.id)
                 activeJobIds.remove(task.id)
                 runCatching { workDir.deleteRecursively() }
-                if (activeJobIds.isEmpty()) {
-                    releaseWakeLock()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
+                refreshForegroundOrStop()
             }
         }
     }
@@ -212,7 +232,8 @@ class DownloadService : Service() {
                         audioOnly = task.isAudioOnly,
                         audioExt = outExt,
                         cancelFlag = cancelFlag,
-                        preloadedText = task.cachedManifestContent
+                        preloadedText = task.cachedManifestContent,
+                        audioTrackUrl = task.directAudioUrl
                     ) { pct, msg -> onProgress(pct, -1L, msg) }
                 } else {
                     app.hlsDashEngine.downloadHlsStream(
@@ -225,7 +246,9 @@ class DownloadService : Service() {
                         audioOnly = task.isAudioOnly,
                         audioExt = outExt,
                         cancelFlag = cancelFlag,
-                        preloadedText = task.cachedManifestContent
+                        preloadedText = task.cachedManifestContent,
+                        masterPlaylistUrl = task.url,
+                        preferredAudioId = task.fallbackAudioUrls["vimeo_aid"]
                     ) { pct, msg -> onProgress(pct, -1L, msg) }
                 }
             }
@@ -255,10 +278,40 @@ class DownloadService : Service() {
                     val aFile = aUrl?.let { audioU ->
                         onProgress(76f, -1L, "Downloading audio track...")
                         val f = File(workDir, "mux_audio.m4a")
-                        app.hlsDashEngine.downloadDirectToFile(audioU, task.headers, f, cancelFlag) { pct ->
-                            onProgress(76f + pct * 0.16f, -1L, "Audio ${pct.toInt()}%")
+                        val lowA = audioU.lowercase()
+                        when {
+                            ".m3u8" in lowA -> app.hlsDashEngine.downloadHlsStream(
+                                playlistUrl = audioU,
+                                audioPlaylistUrl = null,
+                                targetHeight = task.targetHeight,
+                                headers = task.headers,
+                                workDir = File(workDir, "audio_hls"),
+                                outputFile = f,
+                                audioOnly = true,
+                                audioExt = "m4a",
+                                cancelFlag = cancelFlag
+                            ) { pct, _ ->
+                                onProgress(76f + pct * 0.16f, -1L, "Audio ${pct.toInt()}%")
+                            }
+                            ".mpd" in lowA -> app.hlsDashEngine.downloadDashStream(
+                                mpdUrl = audioU,
+                                targetHeight = task.targetHeight,
+                                headers = task.headers,
+                                workDir = File(workDir, "audio_dash"),
+                                outputFile = f,
+                                audioOnly = true,
+                                audioExt = "m4a",
+                                cancelFlag = cancelFlag
+                            ) { pct, _ ->
+                                onProgress(76f + pct * 0.16f, -1L, "Audio ${pct.toInt()}%")
+                            }
+                            else -> {
+                                app.hlsDashEngine.downloadDirectToFile(audioU, task.headers, f, cancelFlag) { pct ->
+                                    onProgress(76f + pct * 0.16f, -1L, "Audio ${pct.toInt()}%")
+                                }
+                                f
+                            }
                         }
-                        f
                     }
                     onProgress(93f, -1L, "Muxing on-device...")
                     app.onDeviceMuxer.muxVideoAndAudio(
@@ -266,7 +319,8 @@ class DownloadService : Service() {
                         audioFile = aFile,
                         outputFile = muxOutFile,
                         audioOnly = task.isAudioOnly,
-                        audioExt = outExt
+                        audioExt = outExt,
+                        cancelFlag = cancelFlag
                     )
                 }
             }
@@ -274,7 +328,7 @@ class DownloadService : Service() {
                 val directTarget = task.copy(url = task.directVideoUrl ?: task.url)
                 val dl = app.directDownloader.download(directTarget, File(workDir, "direct"), onProgress)
                 if (task.isAudioOnly) {
-                    app.onDeviceMuxer.muxVideoAndAudio(dl, null, muxOutFile, audioOnly = true, audioExt = outExt)
+                    app.onDeviceMuxer.muxVideoAndAudio(dl, null, muxOutFile, audioOnly = true, audioExt = outExt, cancelFlag = cancelFlag)
                 } else {
                     dl
                 }
@@ -312,8 +366,8 @@ class DownloadService : Service() {
         }
     }
 
-    private fun promoteToForeground(title: String) {
-        val notification = buildProgressNotification("service", title, 0f, "Preparing download...")
+    private fun promoteToForeground() {
+        val notification = buildSummaryNotification(activeJobIds.size.coerceAtLeast(1))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 FOREGROUND_ID,
@@ -323,6 +377,24 @@ class DownloadService : Service() {
         } else {
             startForeground(FOREGROUND_ID, notification)
         }
+    }
+
+    private fun buildSummaryNotification(activeCount: Int): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, MediaSniffApp.DOWNLOAD_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_download_stat)
+            .setContentTitle("MediaSniff Downloader")
+            .setContentText(if (activeCount == 1) "1 download active" else "$activeCount downloads active")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setContentIntent(openIntent)
+            .build()
     }
 
     private fun buildProgressNotification(
@@ -374,6 +446,7 @@ class DownloadService : Service() {
             .setSmallIcon(R.drawable.ic_download_stat)
             .setContentTitle(title.take(60))
             .setContentText(summary.take(100))
+            .setOngoing(false)
             .setAutoCancel(true)
             .setContentIntent(openIntent)
             .build()
@@ -418,11 +491,22 @@ class DownloadService : Service() {
         }
 
         fun cancel(context: Context, jobId: String) {
+            (context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.let { nm ->
+                val raw = jobId.hashCode() and 0x7FFFFFFF
+                nm.cancel(if (raw <= FOREGROUND_ID) raw + 2000 else raw)
+            }
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_CANCEL
                 putExtra(EXTRA_JOB_ID, jobId)
             }
             context.startService(intent)
+        }
+
+        fun dismissNotification(context: Context, jobId: String) {
+            (context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.let { nm ->
+                val raw = jobId.hashCode() and 0x7FFFFFFF
+                nm.cancel(if (raw <= FOREGROUND_ID) raw + 2000 else raw)
+            }
         }
     }
 }

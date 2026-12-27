@@ -55,7 +55,7 @@ object StreamFilters {
 
     /**
      * Port of service-worker.js tryUpgradeSegmentToPlaylist Vimeo candidate builder:
-     * converts vod-adaptive / parcel / avf chunk URLs into candidate master.json / master.m3u8 / playlist.m3u8 URLs.
+     * converts vod-adaptive / parcel / avf chunk URLs into candidate master.m3u8 / playlist.m3u8 / master.json URLs.
      */
     fun buildVimeoMasterCandidates(chunkUrl: String): List<String> {
         if (!chunkUrl.contains("vimeocdn.com", ignoreCase = true)) return emptyList()
@@ -66,23 +66,113 @@ object StreamFilters {
             val query = uri.encodedQuery?.let { "?$it" }.orEmpty()
             val out = LinkedHashSet<String>()
             val patterns = listOf(
+                Regex("""/range/avf/.*$"""),
                 Regex("""/avf/.*$"""),
                 Regex("""/[^/]+/avf/.*$"""),
                 Regex("""/(?:v2/)?playlist/av/.*$"""),
                 Regex("""/parcel/(?:video|audio)/.*$"""),
-                Regex("""/sep/(?:video|audio)/.*$""")
+                Regex("""/sep/(?:video|audio)/.*$"""),
+                Regex("""/chop/.*$""")
             )
             for (pat in patterns) {
                 if (pat.containsMatchIn(p)) {
                     val base = p.replace(pat, "")
-                    out.add("$origin$base/master.json$query")
-                    out.add("$origin$base/master.m3u8$query")
                     out.add("$origin$base/playlist.m3u8$query")
+                    out.add("$origin$base/master.m3u8$query")
+                    out.add("$origin$base/master.json$query")
                 }
             }
             out.toList()
         } catch (_: Exception) {
             emptyList()
+        }
+    }
+
+    /**
+     * Extracts a canonical Vimeo CDN clip root so vod-adaptive-ak.vimeocdn.com, skyfire.vimeocdn.com,
+     * video/audio chunks, master.json, and playlist.m3u8 for the same Vimeo video collapse into one stream card.
+     */
+    fun extractVimeoRootKey(url: String): String? {
+        if (!url.contains("vimeocdn.com", ignoreCase = true)) return null
+        return try {
+            val uri = Uri.parse(url)
+            val p = uri.path.orEmpty()
+            val uuidMatch = Regex("""/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/""", RegexOption.IGNORE_CASE)
+                .find(p)?.groupValues?.getOrNull(1)
+            if (uuidMatch != null) return "vimeo_uuid:$uuidMatch"
+            val host = uri.host.orEmpty().lowercase(Locale.US)
+            val rootPath = p
+                .replace(Regex("""/(?:v2/)?(?:range/)?avf/.*$"""), "")
+                .replace(Regex("""/(?:v2/)?playlist/av/.*$"""), "")
+                .replace(Regex("""/parcel/(?:video|audio)/.*$"""), "")
+                .replace(Regex("""/sep/(?:video|audio)/.*$"""), "")
+                .replace(Regex("""/chop/.*$"""), "")
+                .replace(Regex("""/(?:master\.(?:json|m3u8)|playlist\.m3u8)$"""), "")
+            "$host$rootPath"
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Port of service-worker.js tryUpgradeToMasterPlaylist:
+     * generates relative parent master playlist candidates when a child media .m3u8 is captured first.
+     */
+    fun buildGenericMasterCandidates(playlistUrl: String): List<String> {
+        return try {
+            val base = java.net.URL(playlistUrl)
+            val query = base.query?.let { "?$it" }.orEmpty()
+            val templates = listOf(
+                "master.m3u8",
+                "playlist.m3u8",
+                "index.m3u8",
+                "../master.m3u8",
+                "../playlist.m3u8",
+                "../index.m3u8",
+                "../../master.m3u8",
+                "../../playlist.m3u8",
+                "../../../master.m3u8",
+                "../../../master.json"
+            )
+            val out = LinkedHashSet<String>()
+            for (rel in templates) {
+                val cand = java.net.URL(base, rel + query).toString()
+                if (cand != playlistUrl) out.add(cand)
+            }
+            out.toList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private val VOLATILE_QUERY_PARAMS = setOf(
+        "token", "exp", "expires", "hmac", "sig", "signature", "policy", "key-pair-id",
+        "hdnea", "hash", "t", "ts", "_", "cb", "cachebust", "range", "bytestart", "byteend",
+        "sq", "rn", "rbuf", "rnd", "time", "timestamp", "pathsig", "rh", "qsr", "omit",
+        "ext-subs", "locale", "sf", "r", "jplx", "dmpr", "igsh", "si", "pp"
+    )
+
+    /**
+     * Strips ONLY volatile CDN tokens, expiry, range, and tracking query parameters while preserving
+     * all identifying parameters (?url=, ?src=, ?media=, ?id=, etc.) so distinct videos never collide.
+     */
+    fun getBaseUrl(urlStr: String): String {
+        return try {
+            val uri = Uri.parse(urlStr)
+            val scheme = uri.scheme?.lowercase(Locale.US) ?: return urlStr.substringBefore('#')
+            val host = uri.host?.lowercase(Locale.US) ?: return urlStr.substringBefore('#')
+            val port = if (uri.port > 0) ":${uri.port}" else ""
+            val path = uri.path.orEmpty()
+            val kept = uri.queryParameterNames
+                .filterNot { it.lowercase(Locale.US) in VOLATILE_QUERY_PARAMS }
+                .sorted()
+                .mapNotNull { key ->
+                    uri.getQueryParameter(key)?.let { v -> "$key=${Uri.encode(v)}" }
+                }
+            val query = if (kept.isNotEmpty()) "?${kept.joinToString("&")}" else ""
+            "$scheme://$host$port$path$query"
+        } catch (_: Exception) {
+            urlStr.substringBefore('#')
         }
     }
 
@@ -93,20 +183,29 @@ object StreamFilters {
     fun parseInstagramCdnTrack(url: String): Pair<Boolean, String>? {
         if (!isInstagramCdn(url)) return null
         val lower = url.lowercase(Locale.US)
-        if (".jpg" in lower || ".png" in lower || ".webp" in lower) return null
-        if (".mp4" !in lower && "mime=video" !in lower && "mime=audio" !in lower && "efg=" !in lower) return null
-        val cleanUrl = canonicalDirectUrl(url)
-        val isAudio = try {
+        if (".jpg" in lower || ".png" in lower || ".webp" in lower || ".jpeg" in lower ||
+            "stp=dst-jpg" in lower || "stp=dst-png" in lower || "stp=dst-webp" in lower
+        ) return null
+        if (".mp4" !in lower && ".m4a" !in lower && "mime=video" !in lower && "mime=audio" !in lower && "efg=" !in lower) return null
+        val decodedEfg = try {
             val uri = Uri.parse(url)
-            val efgB64 = uri.getQueryParameter("efg").orEmpty()
-            val decoded = if (efgB64.isNotBlank()) {
-                String(android.util.Base64.decode(efgB64, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP), Charsets.UTF_8)
+            val rawEfg = uri.getQueryParameter("efg").orEmpty()
+            if (rawEfg.isNotBlank()) {
+                val padded = rawEfg.replace('-', '+').replace('_', '/').let { s ->
+                    val rem = s.length % 4
+                    if (rem == 0) s else s + "=".repeat(4 - rem)
+                }
+                String(android.util.Base64.decode(padded, android.util.Base64.DEFAULT), Charsets.UTF_8)
                     .lowercase(Locale.US)
             } else ""
-            "audio" in decoded || "heaac" in decoded || "aac" in decoded || "mime=audio" in lower
         } catch (_: Exception) {
-            "mime=audio" in lower
+            ""
         }
+        if ("thumbnail" in decodedEfg || "photo" in decodedEfg || "image" in decodedEfg || "cover_frame" in decodedEfg) {
+            return null
+        }
+        val cleanUrl = canonicalDirectUrl(url)
+        val isAudio = "audio" in decodedEfg || "heaac" in decodedEfg || "aac" in decodedEfg || "mime=audio" in lower || ".m4a" in lower
         return isAudio to cleanUrl
     }
 

@@ -44,6 +44,7 @@ class DownloadEngine(
         .build()
 
     class OnDeviceInspectException(message: String) : Exception(message)
+    class InstagramBlockedException(val resolvedUrl: String, message: String) : Exception(message)
 
     suspend fun fetchInfoOnDevice(
         url: String,
@@ -82,16 +83,21 @@ class DownloadEngine(
             )
         }
 
-        // 4. Instagram: try on-device (ruling->csrf->graphql + i.instagram.com + embed) first;
-        // if login-blocked and user enabled yt-dlp for Instagram, invoke yt-dlp cleanly.
+        // 4. Instagram: resolve /share/... links first, try on-device (ruling->csrf->graphql + i.instagram.com + embed);
+        // if login-blocked and user enabled yt-dlp for Instagram, invoke yt-dlp on the canonical URL.
         if ("instagram.com" in lower || "instagr.am" in lower) {
-            extractInstagramOnDevice(url, useCookies)?.let { return@withContext it }
+            val (stream, resolvedCanonicalUrl) = extractInstagramOnDeviceWithResolved(url, useCookies)
+            if (stream != null) return@withContext stream
+            val probeTarget = resolvedCanonicalUrl ?: url
             if (allowYtDlpForInstagram) {
-                runCatching { fetchInfoWithYtDlp(url, headers, useCookies) }.getOrNull()?.let {
+                runCatching { fetchInfoWithYtDlp(probeTarget, headers, useCookies) }.getOrNull()?.let {
                     return@withContext it
                 }
             }
-            throw OnDeviceInspectException("Instagram blocked unauthenticated extraction for this link. Open it in the Sniffer tab (or allow yt-dlp).")
+            throw InstagramBlockedException(
+                resolvedUrl = probeTarget,
+                message = "Instagram blocked unauthenticated extraction for this link. Open it in the Sniffer tab (or allow yt-dlp)."
+            )
         }
 
         // 5. Generic Webpage HTML / Vimeo / HLS / DASH / og:video extractor
@@ -204,29 +210,60 @@ class DownloadEngine(
      * 3. GraphQL doc_id=8845758582119845 with X-IG-App-ID + optional WebView cookies
      * 4. ?__a=1&__d=dis + SSR HTML fallback
      */
-    private fun extractInstagramOnDevice(rawUrl: String, useCookies: Boolean): DetectedStream? {
+    private fun extractInstagramOnDeviceWithResolved(rawUrl: String, useCookies: Boolean): Pair<DetectedStream?, String?> {
         val desktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         val cookies = if (useCookies) runCatching { CookieManager.getInstance().getCookie("https://www.instagram.com/") }.getOrNull() else null
 
         var resolvedUrl = rawUrl
         var shortcode = Regex("""/(?:reel|reels|p|tv)/([a-zA-Z0-9_-]+)""").find(rawUrl)?.groupValues?.getOrNull(1)
         if (shortcode == null) {
-            // Follow /share/reel/... redirects
+            // Follow /share/... and /share/reel/... redirects & canonical tags
             runCatching {
-                val req = Request.Builder().url(rawUrl).header("User-Agent", desktopUa).build()
+                val req = Request.Builder().url(rawUrl)
+                    .header("User-Agent", desktopUa)
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .apply { if (!cookies.isNullOrBlank()) header("Cookie", cookies) }
+                    .build()
                 httpClient.newCall(req).execute().use { resp ->
                     resolvedUrl = resp.request.url.toString()
-                    shortcode = Regex("""/(?:reel|reels|p|tv)/([a-zA-Z0-9_-]+)""").find(resolvedUrl)?.groupValues?.getOrNull(1)
+                    if ("/accounts/login" in resolvedUrl) {
+                        val nextUrl = android.net.Uri.parse(resolvedUrl).getQueryParameter("next")
+                        if (!nextUrl.isNullOrBlank()) {
+                            resolvedUrl = if (nextUrl.startsWith("/")) "https://www.instagram.com$nextUrl" else nextUrl
+                        }
+                    }
                     val html = resp.body?.string().orEmpty()
-                    parseInstagramFromHtmlOrJson(html, shortcode, resolvedUrl)?.let { return it }
+                    val scRegex = Regex("""/(?:reel|reels|p|tv)/([a-zA-Z0-9_-]+)""")
+                    shortcode = scRegex.find(resolvedUrl)?.groupValues?.getOrNull(1)
+                        ?: Regex("""<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                            .find(html)?.groupValues?.getOrNull(1)?.let { scRegex.find(it)?.groupValues?.getOrNull(1) }
+                        ?: Regex("""<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                            .find(html)?.groupValues?.getOrNull(1)?.let { scRegex.find(it)?.groupValues?.getOrNull(1) }
+                        ?: scRegex.find(html.replace("\\/", "/"))?.groupValues?.getOrNull(1)
+                        ?: Regex(""""shortcode"\s*:\s*"([a-zA-Z0-9_-]+)"""").find(html)?.groupValues?.getOrNull(1)
+                    if (shortcode != null) {
+                        resolvedUrl = "https://www.instagram.com/reel/$shortcode/"
+                    }
+                    parseInstagramFromHtmlOrJson(html, shortcode, resolvedUrl)?.let { return it to resolvedUrl }
                 }
             }
         }
 
-        val sc = shortcode ?: return null
+        val sc = shortcode ?: return null to resolvedUrl
         val canonicalPage = "https://www.instagram.com/reel/$sc/"
         val mediaPk = shortcodeToInstagramPk(sc)
+        val result = extractInstagramFromStrategies(sc, canonicalPage, mediaPk, desktopUa, cookies)
+        return result to canonicalPage
+    }
 
+    private fun extractInstagramFromStrategies(
+        sc: String,
+        canonicalPage: String,
+        mediaPk: String?,
+        desktopUa: String,
+        cookies: String?
+    ): DetectedStream? {
         // Strategy A: yt-dlp's exact session bootstrap (get_ruling_for_content -> csrf -> GraphQL) + API info
         var csrfToken = cookies?.let { Regex("""csrftoken=([^;]+)""").find(it)?.groupValues?.getOrNull(1) }
         var combinedCookies = cookies.orEmpty()
@@ -572,6 +609,12 @@ class DownloadEngine(
 
             val pageTitle = Regex("""<title[^>]*>([^<]+)</title>""", RegexOption.IGNORE_CASE)
                 .find(html)?.groupValues?.getOrNull(1)?.trim()
+            val pageThumb = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)?.replace("&amp;", "&")
+                ?: Regex("""<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                    .find(html)?.groupValues?.getOrNull(1)?.replace("&amp;", "&")
+                ?: Regex("""<video[^>]+poster=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                    .find(html)?.groupValues?.getOrNull(1)?.replace("&amp;", "&")
 
             // Look for Vimeo embed
             Regex("""player\.vimeo\.com/video/(\d+)""").find(html)?.groupValues?.getOrNull(1)?.let { vimeoId ->
@@ -603,11 +646,15 @@ class DownloadEngine(
 
             val m3u8 = Regex("""https?://[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*""", RegexOption.IGNORE_CASE).find(html)?.value?.replace("\\u0026", "&")
             if (m3u8 != null) {
-                return hlsDashEngine.parseManifestToStream(m3u8, headers + mapOf("Referer" to url), url, pageTitle)
+                return hlsDashEngine.parseManifestToStream(m3u8, headers + mapOf("Referer" to url), url, pageTitle)?.let {
+                    if (it.thumbnailUrl.isNullOrBlank() && !pageThumb.isNullOrBlank()) it.copy(thumbnailUrl = pageThumb) else it
+                }
             }
             val mpd = Regex("""https?://[^\s"'<>\\]+\.mpd[^\s"'<>\\]*""", RegexOption.IGNORE_CASE).find(html)?.value?.replace("\\u0026", "&")
             if (mpd != null) {
-                return hlsDashEngine.parseManifestToStream(mpd, headers + mapOf("Referer" to url), url, pageTitle)
+                return hlsDashEngine.parseManifestToStream(mpd, headers + mapOf("Referer" to url), url, pageTitle)?.let {
+                    if (it.thumbnailUrl.isNullOrBlank() && !pageThumb.isNullOrBlank()) it.copy(thumbnailUrl = pageThumb) else it
+                }
             }
             val ogVideo = Regex("""<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
                 .find(html)?.groupValues?.getOrNull(1)?.replace("&amp;", "&")
@@ -623,6 +670,7 @@ class DownloadEngine(
                     pageUrl = url,
                     title = title,
                     type = StreamType.DIRECT,
+                    thumbnailUrl = pageThumb,
                     headers = headers + mapOf("Referer" to url),
                     qualityLabel = ext.uppercase(Locale.US),
                     formats = listOf(FormatOption("direct", "Direct ($ext)", "best", ext = ext, isDirect = true, directUrl = ogVideo)),
@@ -666,16 +714,27 @@ class DownloadEngine(
             it.formatNote?.contains("drm", ignoreCase = true) == true
         }
 
+        val baseUrl = info.webpageUrl ?: sourceUrl
+        val resolvedHeaders = if (headers.isEmpty() && streamType == StreamType.INSTAGRAM) {
+            mapOf(
+                "Referer" to "https://www.instagram.com/",
+                "Origin" to "https://www.instagram.com",
+                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+        } else {
+            headers
+        }
+
         return DetectedStream(
-            id = Protocol.generateMediaId(streamType.name.lowercase(Locale.US), info.webpageUrl ?: sourceUrl),
-            url = info.webpageUrl ?: sourceUrl,
-            pageUrl = info.webpageUrl ?: sourceUrl,
+            id = Protocol.generateMediaId(streamType.name.lowercase(Locale.US), baseUrl),
+            url = baseUrl,
+            pageUrl = baseUrl,
             title = SmartName.cleanTitle(info.title).ifBlank { info.title ?: "Untitled" },
             type = streamType,
             thumbnailUrl = info.thumbnail,
             durationSec = (info.duration as? Number)?.toLong() ?: 0L,
             uploader = info.uploader,
-            headers = headers,
+            headers = resolvedHeaders,
             formats = formats,
             isDrm = isDrm,
             parsed = true

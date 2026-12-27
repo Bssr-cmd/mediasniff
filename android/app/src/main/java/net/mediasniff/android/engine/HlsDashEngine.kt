@@ -17,6 +17,7 @@ import net.mediasniff.android.core.Protocol
 import net.mediasniff.android.core.SmartName
 import net.mediasniff.android.core.StreamType
 import net.mediasniff.android.core.SubtitleOption
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -44,6 +45,10 @@ class HlsDashEngine(
     private val muxer: OnDeviceMuxer
 ) {
     private val client = OkHttpClient.Builder()
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 128
+            maxRequestsPerHost = 16
+        })
         .followRedirects(true)
         .followSslRedirects(true)
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -70,7 +75,8 @@ class HlsDashEngine(
         val audioRenditions: List<AudioOption> = emptyList(),
         val audioGroupByUrl: Map<String, Pair<String, Boolean>> = emptyMap(), // url -> (groupId, isDefault)
         val subtitles: List<SubtitleOption> = emptyList(),
-        val segments: List<HlsSegment> = emptyList()
+        val segments: List<HlsSegment> = emptyList(),
+        val totalDurationSec: Long = 0L
     )
 
     data class DashTrack(
@@ -87,7 +93,8 @@ class HlsDashEngine(
     data class ParsedDash(
         val isDrm: Boolean,
         val videoTracks: List<DashTrack> = emptyList(),
-        val audioTracks: List<DashTrack> = emptyList()
+        val audioTracks: List<DashTrack> = emptyList(),
+        val durationSec: Long = 0L
     )
 
     suspend fun parseManifestToStream(
@@ -97,58 +104,99 @@ class HlsDashEngine(
         titleHint: String? = null,
         preloadedContent: String? = null
     ): DetectedStream? = withContext(Dispatchers.IO) {
+        val cleanManifestUrl = manifestUrl.replace("\\u0026", "&").replace("\\/", "/")
         val text = preloadedContent?.takeIf { it.isNotBlank() }
-            ?: runCatching { fetchText(manifestUrl, headers) }.getOrNull()
+            ?: runCatching { fetchText(cleanManifestUrl, headers) }.getOrNull()
             ?: return@withContext null
 
-        val lowerUrl = manifestUrl.lowercase(Locale.US)
+        val lowerUrl = cleanManifestUrl.lowercase(Locale.US)
         val trimmed = text.trimStart()
-        val cleanTitle = SmartName.bestDisplayTitle(titleHint, manifestUrl, pageUrl)
+        val cleanTitle = SmartName.bestDisplayTitle(titleHint, cleanManifestUrl, pageUrl)
 
         when {
             lowerUrl.contains("master.json") || trimmed.startsWith("{") -> {
-                parseVimeoMasterJson(manifestUrl, text, headers, pageUrl, cleanTitle)
+                parseVimeoMasterJson(cleanManifestUrl, text, headers, pageUrl, cleanTitle)
             }
             trimmed.startsWith("#EXTM3U") || lowerUrl.contains(".m3u8") -> {
-                val parsed = parseHls(text, manifestUrl)
-                val variants = if (parsed.variants.isNotEmpty()) {
-                    parsed.variants
+                val parsed = parseHls(text, cleanManifestUrl)
+                val firstSegLower = parsed.segments.firstOrNull()?.url?.lowercase(Locale.US).orEmpty()
+                val looksAudioOnlyHls = !parsed.isMaster && parsed.variants.isEmpty() && (
+                    Regex("""(\.|/|_|-)(aac|m4a|mp3|opus|audio)(/|_|\.|=|\?|#|$)""", RegexOption.IGNORE_CASE).containsMatchIn(lowerUrl) ||
+                        Regex("""\.(aac|m4a|mp3|opus)(\?|#|$)""", RegexOption.IGNORE_CASE).containsMatchIn(firstSegLower)
+                    )
+                val defaultAudioUrl = parsed.audioRenditions.firstOrNull()?.url
+                    ?: if (looksAudioOnlyHls) cleanManifestUrl else null
+                val effectiveAudioRenditions = if (looksAudioOnlyHls && parsed.audioRenditions.isEmpty()) {
+                    listOf(AudioOption("hls_aud_self", cleanTitle.ifBlank { "HLS Audio" }, cleanManifestUrl))
                 } else {
-                    listOf(
+                    parsed.audioRenditions
+                }
+                val uniqueVariants = parsed.variants
+                    .sortedByDescending { it.height * 10_000_000L + it.bitrate }
+                    .distinctBy { if (it.height > 0) "h_${it.height}" else "b_${it.bitrate}_${it.directUrl}" }
+                    .map { v ->
+                        val desiredGroup = v.directUrl?.let { parsed.variantAudioGroups[it] }
+                        val matchedAudio = effectiveAudioRenditions.firstOrNull { aud ->
+                            val meta = parsed.audioGroupByUrl[aud.url]
+                            desiredGroup != null && meta?.first == desiredGroup && meta.second
+                        }?.url ?: effectiveAudioRenditions.firstOrNull { aud ->
+                            val meta = parsed.audioGroupByUrl[aud.url]
+                            desiredGroup != null && meta?.first == desiredGroup
+                        }?.url ?: defaultAudioUrl
+                        v.copy(audioUrl = matchedAudio)
+                    }
+                val variants = when {
+                    uniqueVariants.isNotEmpty() -> uniqueVariants
+                    looksAudioOnlyHls -> emptyList()
+                    else -> listOf(
                         FormatOption(
                             id = "hls_best",
                             label = if (parsed.isLive) "Live HLS → MP4" else "Best HLS → MP4",
                             selector = "bestvideo+bestaudio/best",
-                            directUrl = manifestUrl,
+                            directUrl = cleanManifestUrl,
+                            audioUrl = defaultAudioUrl,
                             ext = "mp4"
                         )
                     )
                 }
+                var hlsDuration = parsed.totalDurationSec
+                if (hlsDuration <= 0L && parsed.isMaster && uniqueVariants.isNotEmpty()) {
+                    val sampleUrl = uniqueVariants.lastOrNull()?.directUrl
+                    if (!sampleUrl.isNullOrBlank()) {
+                        hlsDuration = runCatching {
+                            parseHls(fetchText(sampleUrl, headers), sampleUrl).totalDurationSec
+                        }.getOrDefault(0L)
+                    }
+                }
                 val formats = variants + listOf(
-                    FormatOption("audio_m4a", "Audio Only (M4A)", "bestaudio/best", ext = "m4a", isAudioOnly = true, directUrl = parsed.audioRenditions.firstOrNull()?.url ?: manifestUrl),
-                    FormatOption("audio_mp3", "Audio Only (MP3)", "bestaudio/best", ext = "mp3", isAudioOnly = true, directUrl = parsed.audioRenditions.firstOrNull()?.url ?: manifestUrl)
+                    FormatOption("audio_m4a", "Audio Only (M4A)", "bestaudio/best", ext = "m4a", isAudioOnly = true, directUrl = defaultAudioUrl ?: cleanManifestUrl),
+                    FormatOption("audio_mp3", "Audio Only (MP3)", "bestaudio/best", ext = "mp3", isAudioOnly = true, directUrl = defaultAudioUrl ?: cleanManifestUrl)
                 )
                 DetectedStream(
-                    id = Protocol.generateMediaId("hls", manifestUrl),
-                    url = manifestUrl,
+                    id = Protocol.generateMediaId("hls", cleanManifestUrl),
+                    url = cleanManifestUrl,
                     pageUrl = pageUrl,
                     title = cleanTitle,
                     type = StreamType.HLS,
+                    durationSec = hlsDuration,
                     headers = headers,
                     formats = formats,
-                    audioRenditions = parsed.audioRenditions,
+                    audioRenditions = effectiveAudioRenditions,
                     subtitles = parsed.subtitles,
-                    qualityLabel = variants.firstOrNull()?.label ?: "HLS",
+                    audioUrl = defaultAudioUrl,
+                    cachedManifestContent = if (parsed.isMaster) text else null,
+                    qualityLabel = variants.firstOrNull()?.label ?: if (looksAudioOnlyHls) "HLS Audio" else "HLS",
                     isDrm = parsed.isDrm,
                     isLive = parsed.isLive,
                     parsed = true
                 )
             }
             trimmed.contains("<MPD") || lowerUrl.contains(".mpd") -> {
-                val dash = parseDash(text, manifestUrl)
+                val dash = parseDash(text, cleanManifestUrl)
                 val defaultAudio = dash.audioTracks.maxByOrNull { it.bitrate }?.url
                 val variants = dash.videoTracks
                     .sortedByDescending { it.height * 10_000_000L + it.bitrate }
+                    .distinctBy { if (it.height > 0) "h_${it.height}" else "b_${it.bitrate}" }
                     .mapIndexed { idx, v ->
                         FormatOption(
                             id = "dash_${v.height}_$idx",
@@ -173,20 +221,22 @@ class HlsDashEngine(
                     )
                 }
                 val allFormats = (if (variants.isNotEmpty()) variants else listOf(
-                    FormatOption("dash_best", "Best DASH → MP4", "bestvideo+bestaudio/best", ext = "mp4", isDash = true, directUrl = manifestUrl)
+                    FormatOption("dash_best", "Best DASH → MP4", "bestvideo+bestaudio/best", ext = "mp4", isDash = true, directUrl = cleanManifestUrl, audioUrl = defaultAudio)
                 )) + listOf(
-                    FormatOption("audio_m4a", "Audio Only (M4A)", "bestaudio/best", ext = "m4a", isAudioOnly = true, directUrl = defaultAudio ?: manifestUrl)
+                    FormatOption("audio_m4a", "Audio Only (M4A)", "bestaudio/best", ext = "m4a", isAudioOnly = true, directUrl = defaultAudio ?: cleanManifestUrl)
                 )
                 DetectedStream(
-                    id = Protocol.generateMediaId("dash", manifestUrl),
-                    url = manifestUrl,
+                    id = Protocol.generateMediaId("dash", cleanManifestUrl),
+                    url = cleanManifestUrl,
                     pageUrl = pageUrl,
                     title = cleanTitle,
                     type = StreamType.DASH,
+                    durationSec = dash.durationSec,
                     headers = headers,
                     formats = allFormats,
                     audioRenditions = audioOptions,
                     audioUrl = defaultAudio,
+                    cachedManifestContent = text,
                     qualityLabel = variants.firstOrNull()?.label ?: "DASH",
                     isDrm = dash.isDrm,
                     parsed = true
@@ -207,25 +257,47 @@ class HlsDashEngine(
         audioExt: String,
         cancelFlag: AtomicBoolean,
         preloadedText: String? = null,
+        masterPlaylistUrl: String? = null,
+        preferredAudioId: String? = null,
         onProgress: (Float, String) -> Unit
     ): File = withContext(Dispatchers.IO) {
         workDir.mkdirs()
+        if (playlistUrl.contains("master.json", ignoreCase = true) || preloadedText?.trimStart()?.startsWith("{") == true) {
+            return@withContext downloadVimeoMasterJson(
+                masterUrl = masterPlaylistUrl ?: playlistUrl,
+                targetHeight = targetHeight,
+                headers = headers,
+                workDir = workDir,
+                outputFile = outputFile,
+                audioOnly = audioOnly,
+                audioExt = audioExt,
+                cancelFlag = cancelFlag,
+                preloadedText = preloadedText,
+                preferredAudioId = preferredAudioId,
+                onProgress = onProgress
+            )
+        }
+
         onProgress(2f, "Parsing HLS playlist...")
 
-        // Use WebView-captured manifest text if available (bypasses CDN/Cloudflare TLS checks on re-fetch)
-        var currentUrl = playlistUrl
-        val rootText = preloadedText?.takeIf { it.trimStart().startsWith("#EXTM3U", ignoreCase = true) }
-            ?: fetchHlsTextValidated(currentUrl, headers)
+        val preloadedIsMaster = preloadedText?.contains("#EXT-X-STREAM-INF", ignoreCase = true) == true
+        var currentUrl = if (preloadedIsMaster && !masterPlaylistUrl.isNullOrBlank()) masterPlaylistUrl else playlistUrl
+        val rootText = preloadedText?.takeIf {
+            it.trimStart().startsWith("#EXTM3U", ignoreCase = true) &&
+                (!preloadedIsMaster || masterPlaylistUrl.isNullOrBlank() || currentUrl == masterPlaylistUrl)
+        } ?: fetchHlsTextValidated(currentUrl, headers)
         var currentParsed = parseHls(rootText, currentUrl)
         var pickedAudioUrl = audioPlaylistUrl
         var hops = 0
 
         while (currentParsed.isMaster && currentParsed.variants.isNotEmpty() && hops < 3) {
             if (currentParsed.isDrm) throw IllegalStateException("Media stream is encrypted or DRM-protected (SAMPLE-AES).")
-            val pickedVariant = currentParsed.variants
+            val sortedVariants = currentParsed.variants
                 .filter { !it.isAudioOnly }
                 .sortedByDescending { it.height * 10_000_000L + it.bitrate }
-                .let { list -> list.firstOrNull { it.height in 1..targetHeight } ?: list.first() }
+            val pickedVariant = sortedVariants.firstOrNull { it.directUrl == playlistUrl }
+                ?: sortedVariants.firstOrNull { it.height in 1..targetHeight }
+                ?: sortedVariants.first()
             val nextUrl = pickedVariant.directUrl ?: break
 
             if (pickedAudioUrl == null && currentParsed.audioRenditions.isNotEmpty()) {
@@ -262,31 +334,24 @@ class HlsDashEngine(
         val audioFile = if (pickedAudioUrl != null || audioOnly) {
             val targetAudioUrl = pickedAudioUrl ?: currentUrl
             onProgress(if (audioOnly) 10f else 72f, "Downloading HLS audio...")
-            var aMedia = parseHls(fetchText(targetAudioUrl, headers), targetAudioUrl)
-            if (aMedia.isMaster && aMedia.variants.isNotEmpty()) {
-                val nextAUrl = aMedia.variants.firstOrNull()?.directUrl
-                if (nextAUrl != null) aMedia = parseHls(fetchText(nextAUrl, headers), nextAUrl)
-            }
-            if (aMedia.segments.isNotEmpty()) {
-                val rawAudio = File(workDir, if (aMedia.initUrl != null) "hls_audio.m4a" else "hls_audio.aac")
-                downloadSegmentsConcurrent(aMedia, headers, rawAudio, cancelFlag) { pct, done, total ->
-                    val base = if (audioOnly) 10f else 72f
-                    val span = if (audioOnly) 80f else 20f
-                    onProgress(base + pct * (span / 100f), "Audio segments $done/$total")
-                }
-                rawAudio
-            } else if (pickedAudioUrl != null) {
-                throw IllegalStateException("Audio HLS playlist had 0 segments")
-            } else null
+            val resolvedAudio = fetchAudioPlaylistOrDirect(
+                targetUrl = targetAudioUrl,
+                headers = headers,
+                workDir = workDir,
+                audioOnly = audioOnly,
+                cancelFlag = cancelFlag,
+                onProgress = onProgress
+            )
+            resolvedAudio
         } else null
 
         onProgress(94f, "Muxing on-device...")
         if (audioOnly) {
             val src = audioFile ?: videoFile ?: throw IllegalStateException("No audio stream found")
-            muxer.muxVideoAndAudio(src, null, outputFile, audioOnly = true, audioExt = audioExt)
+            muxer.muxVideoAndAudio(src, null, outputFile, audioOnly = true, audioExt = audioExt, cancelFlag = cancelFlag)
         } else {
             val v = videoFile ?: throw IllegalStateException("No video stream found")
-            muxer.muxVideoAndAudio(v, audioFile, outputFile)
+            muxer.muxVideoAndAudio(v, audioFile, outputFile, cancelFlag = cancelFlag)
         }
     }
 
@@ -300,6 +365,7 @@ class HlsDashEngine(
         audioExt: String,
         cancelFlag: AtomicBoolean,
         preloadedText: String? = null,
+        audioTrackUrl: String? = null,
         onProgress: (Float, String) -> Unit
     ): File = withContext(Dispatchers.IO) {
         workDir.mkdirs()
@@ -313,7 +379,9 @@ class HlsDashEngine(
             .let { list -> list.firstOrNull { it.height in 1..targetHeight } ?: list.firstOrNull() }
             ?: throw IllegalStateException("No video tracks found in DASH manifest.")
 
-        val audioTrack = dash.audioTracks.maxByOrNull { it.bitrate }
+        val audioTrack = audioTrackUrl?.let { desired ->
+            dash.audioTracks.firstOrNull { it.url == desired }
+        } ?: dash.audioTracks.maxByOrNull { it.bitrate }
 
         val videoFile = if (!audioOnly) {
             val dst = File(workDir, "dash_video.mp4")
@@ -336,9 +404,9 @@ class HlsDashEngine(
         onProgress(94f, "Muxing on-device...")
         if (audioOnly) {
             val src = audioFile ?: videoFile ?: throw IllegalStateException("No DASH audio track found")
-            muxer.muxVideoAndAudio(src, null, outputFile, audioOnly = true, audioExt = audioExt)
+            muxer.muxVideoAndAudio(src, null, outputFile, audioOnly = true, audioExt = audioExt, cancelFlag = cancelFlag)
         } else {
-            muxer.muxVideoAndAudio(videoFile!!, audioFile, outputFile)
+            muxer.muxVideoAndAudio(videoFile!!, audioFile, outputFile, cancelFlag = cancelFlag)
         }
     }
 
@@ -387,6 +455,7 @@ class HlsDashEngine(
         var keyIv: ByteArray? = null
         var pendingByteRange: String? = null
         var mediaSeq = 0
+        var totalDurationSecAccum = 0.0
 
         var i = 0
         while (i < lines.size) {
@@ -458,6 +527,8 @@ class HlsDashEngine(
                     pendingByteRange = line.substringAfter(":")
                 }
                 line.startsWith("#EXTINF:", ignoreCase = true) -> {
+                    val segDur = line.substringAfter(":").substringBefore(",").trim().toDoubleOrNull() ?: 0.0
+                    if (segDur > 0.0) totalDurationSecAccum += segDur
                     var byteRange = pendingByteRange
                     pendingByteRange = null
                     var j = i + 1
@@ -496,13 +567,15 @@ class HlsDashEngine(
             audioRenditions = audioRenditions,
             audioGroupByUrl = audioGroupByUrl,
             subtitles = subtitles,
-            segments = segments
+            segments = segments,
+            totalDurationSec = kotlin.math.round(totalDurationSecAccum).toLong()
         )
     }
 
     fun parseDash(xmlText: String, baseUrl: String): ParsedDash {
         val videoTracks = mutableListOf<DashTrack>()
         val audioTracks = mutableListOf<DashTrack>()
+        var parsedDurationSec = 0L
         var isDrm = xmlText.contains("cenc:", ignoreCase = true) ||
             xmlText.contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed", ignoreCase = true)
 
@@ -511,8 +584,41 @@ class HlsDashEngine(
             val doc = factory.newDocumentBuilder().parse(ByteArrayInputStream(xmlText.toByteArray()))
             val mpdEl = doc.documentElement
             val totalDurSec = parseIsoDurationSeconds(mpdEl?.getAttribute("mediaPresentationDuration"))
+            parsedDurationSec = kotlin.math.round(totalDurSec).toLong()
 
-            val adaptNodes = doc.getElementsByTagName("AdaptationSet")
+            val periodNodes = doc.getElementsByTagName("Period")
+            val chosenPeriod: Element? = if (periodNodes.length > 1) {
+                var bestP: Element? = null
+                var bestScore = -1.0
+                for (pi in 0 until periodNodes.length) {
+                    val pEl = periodNodes.item(pi) as? Element ?: continue
+                    val pDur = parseIsoDurationSeconds(pEl.getAttribute("duration"))
+                    val repCount = pEl.getElementsByTagName("Representation").length
+                    val score = if (repCount > 0) (pDur + repCount * 0.01) else -1.0
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestP = pEl
+                    }
+                }
+                bestP
+            } else {
+                periodNodes.item(0) as? Element
+            }
+            if (parsedDurationSec <= 0L) {
+                val pDur = parseIsoDurationSeconds(chosenPeriod?.getAttribute("duration"))
+                if (pDur > 0.0) parsedDurationSec = kotlin.math.round(pDur).toLong()
+            }
+
+            val mpdBaseEl = (chosenPeriod?.let {
+                (0 until it.childNodes.length).asSequence()
+                    .mapNotNull { idx -> it.childNodes.item(idx) as? Element }
+                    .firstOrNull { el -> el.tagName.equals("BaseURL", ignoreCase = true) }
+            } ?: (0 until (mpdEl?.childNodes?.length ?: 0)).asSequence()
+                .mapNotNull { idx -> mpdEl?.childNodes?.item(idx) as? Element }
+                .firstOrNull { el -> el.tagName.equals("BaseURL", ignoreCase = true) })
+            val periodBaseUrl = mpdBaseEl?.textContent?.trim()?.let { resolveUrl(baseUrl, it) } ?: baseUrl
+
+            val adaptNodes = (chosenPeriod ?: doc.documentElement).getElementsByTagName("AdaptationSet")
             for (i in 0 until adaptNodes.length) {
                 val asEl = adaptNodes.item(i) as? Element ?: continue
                 if (asEl.getElementsByTagName("ContentProtection").length > 0) {
@@ -540,7 +646,7 @@ class HlsDashEngine(
 
                     val baseEl = rep.getElementsByTagName("BaseURL").item(0) as? Element
                         ?: asEl.getElementsByTagName("BaseURL").item(0) as? Element
-                    val rawBase = baseEl?.textContent?.trim()?.let { resolveUrl(baseUrl, it) } ?: baseUrl
+                    val rawBase = baseEl?.textContent?.trim()?.let { resolveUrl(periodBaseUrl, it) } ?: periodBaseUrl
 
                     var initSegUrl: String? = null
                     val segUrls = mutableListOf<String>()
@@ -642,7 +748,7 @@ class HlsDashEngine(
                 }
             }
         }
-        return ParsedDash(isDrm, videoTracks, audioTracks)
+        return ParsedDash(isDrm, videoTracks, audioTracks, parsedDurationSec)
     }
 
     private fun applyDashTemplate(tpl: String, repId: String, bw: Long, num: Int, time: Long): String {
@@ -676,67 +782,208 @@ class HlsDashEngine(
     ): DetectedStream? {
         return try {
             val root = JSONObject(jsonText)
-            val baseResolved = root.optString("base_url").let {
-                if (it.isNotBlank()) resolveUrl(masterUrl, it) else masterUrl
-            }
+            val clipId = root.optString("clip_id").takeIf { it.isNotBlank() }
             val videos = root.optJSONArray("video") ?: return null
             val audios = root.optJSONArray("audio")
 
-            var bestAudioUrl: String? = null
-            var bestAudioBw = 0L
+            val audioOptions = mutableListOf<AudioOption>()
             if (audios != null) {
                 for (i in 0 until audios.length()) {
                     val a = audios.optJSONObject(i) ?: continue
-                    val bw = a.optLong("bitrate", 0L)
-                    if (bw >= bestAudioBw) {
-                        bestAudioBw = bw
-                        val segs = a.optJSONArray("segments")
-                        if (segs == null || segs.length() == 0) {
-                            a.optString("base_url").takeIf { it.isNotBlank() }?.let {
-                                bestAudioUrl = resolveUrl(baseResolved, it)
-                            }
-                        }
-                    }
+                    val bw = a.optLong("avg_bitrate", a.optLong("bitrate", 0L))
+                    val aid = a.optString("id").ifBlank { "audio_$i" }
+                    audioOptions += AudioOption(
+                        id = "vimeo_aud_$i",
+                        label = "Audio (${bw / 1000} kbps)",
+                        url = masterUrl,
+                        language = aid,
+                        bitrate = bw,
+                        isDash = true
+                    )
                 }
             }
+            val bestAudioBw = audioOptions.maxByOrNull { it.bitrate }?.bitrate ?: 0L
+            val hasAudio = audioOptions.isNotEmpty()
 
-            val hlsGuess = masterUrl.replace("master.json", "playlist.m3u8")
             val formats = mutableListOf<FormatOption>()
             for (i in 0 until videos.length()) {
                 val v = videos.optJSONObject(i) ?: continue
                 val h = v.optInt("height", 0)
                 val w = v.optInt("width", 0)
-                val bw = v.optLong("bitrate", 0L)
-                if (h > 0) {
+                val bw = v.optLong("avg_bitrate", v.optLong("bitrate", 0L))
+                if (h > 0 || bw > 0) {
+                    val hLabel = if (h > 0) "${h}p" else "${bw / 1000} kbps"
                     formats += FormatOption(
                         id = "vimeo_${h}_$i",
-                        label = "${h}p (Vimeo)",
-                        selector = "bestvideo[height<=$h]+bestaudio/best[height<=$h]/best",
+                        label = if (hasAudio) "$hLabel (Vimeo Mux)" else "$hLabel (Vimeo)",
+                        selector = "bestvideo[height<=${h.coerceAtLeast(1080)}]+bestaudio/best",
                         height = h,
                         width = w,
                         bitrate = bw,
                         ext = "mp4",
-                        directUrl = hlsGuess
+                        isDash = true,
+                        directUrl = masterUrl,
+                        audioUrl = if (hasAudio) masterUrl else null
                     )
                 }
             }
-            val deduped = formats.distinctBy { it.height }.sortedByDescending { it.height }
+            val deduped = formats
+                .sortedByDescending { it.height * 10_000_000L + it.bitrate }
+                .distinctBy { if (it.height > 0) "h_${it.height}" else "b_${it.bitrate}" }
+                .toMutableList()
+            if (deduped.isEmpty()) {
+                deduped += FormatOption("vimeo_best", "Best Vimeo → MP4", "bestvideo+bestaudio/best", isDash = true, directUrl = masterUrl, audioUrl = if (hasAudio) masterUrl else null)
+            }
+            if (hasAudio) {
+                deduped += FormatOption("audio_m4a", "Audio Only (M4A)", "bestaudio/best", ext = "m4a", isAudioOnly = true, directUrl = masterUrl)
+            }
+            val vimeoDur = kotlin.math.round(
+                root.optDouble("duration", 0.0).takeIf { !it.isNaN() && it > 0 }
+                    ?: (0 until videos.length()).firstNotNullOfOrNull { idx ->
+                        videos.optJSONObject(idx)?.optDouble("duration", 0.0)?.takeIf { !it.isNaN() && it > 0 }
+                    }
+                    ?: 0.0
+            ).toLong()
             DetectedStream(
-                id = Protocol.generateMediaId("vimeo", hlsGuess),
-                url = hlsGuess,
+                id = Protocol.generateMediaId("vimeo", clipId ?: masterUrl),
+                url = masterUrl,
                 pageUrl = pageUrl,
                 title = title,
                 type = StreamType.VIMEO,
+                durationSec = vimeoDur,
                 headers = headers,
-                formats = deduped.ifEmpty {
-                    listOf(FormatOption("vimeo_best", "Best Vimeo → MP4", "bestvideo+bestaudio/best", directUrl = hlsGuess))
-                },
-                audioUrl = bestAudioUrl,
+                formats = deduped,
+                audioRenditions = audioOptions.sortedByDescending { it.bitrate },
+                audioUrl = if (hasAudio || bestAudioBw > 0) masterUrl else null,
+                cachedManifestContent = jsonText,
+                vimeoId = clipId,
                 qualityLabel = deduped.firstOrNull()?.label ?: "Vimeo",
                 parsed = true
             )
         } catch (_: Exception) {
             null
+        }
+    }
+
+    suspend fun downloadVimeoMasterJson(
+        masterUrl: String,
+        targetHeight: Int,
+        headers: Map<String, String>,
+        workDir: File,
+        outputFile: File,
+        audioOnly: Boolean,
+        audioExt: String,
+        cancelFlag: AtomicBoolean,
+        preloadedText: String? = null,
+        preferredAudioId: String? = null,
+        onProgress: (Float, String) -> Unit
+    ): File = withContext(Dispatchers.IO) {
+        workDir.mkdirs()
+        onProgress(3f, "Parsing Vimeo master.json...")
+        val jsonText = preloadedText?.takeIf { it.trimStart().startsWith("{") } ?: fetchText(masterUrl, headers)
+        val root = JSONObject(jsonText)
+        val rootBase = root.optString("base_url").let {
+            if (it.isNotBlank()) resolveUrl(masterUrl, it) else masterUrl
+        }
+        val videos = root.optJSONArray("video") ?: org.json.JSONArray()
+        val audios = root.optJSONArray("audio") ?: org.json.JSONArray()
+
+        var pickedVideo: JSONObject? = null
+        val videoList = (0 until videos.length()).mapNotNull { videos.optJSONObject(it) }
+            .sortedByDescending { it.optInt("height", 0) * 10_000_000L + it.optLong("avg_bitrate", it.optLong("bitrate", 0L)) }
+        pickedVideo = videoList.firstOrNull { it.optInt("height", 0) in 1..targetHeight } ?: videoList.firstOrNull()
+
+        val audioList = (0 until audios.length()).mapNotNull { audios.optJSONObject(it) }
+            .sortedByDescending { it.optLong("avg_bitrate", it.optLong("bitrate", 0L)) }
+        val pickedAudio = preferredAudioId?.takeIf { it.isNotBlank() }?.let { pid ->
+            audioList.firstOrNull { it.optString("id") == pid }
+        } ?: audioList.firstOrNull()
+
+        val videoFile = if (!audioOnly) {
+            val vObj = pickedVideo ?: throw IllegalStateException("No video track in Vimeo master.json")
+            val dst = File(workDir, "vimeo_video.mp4")
+            downloadVimeoJsonTrack(vObj, rootBase, headers, dst, cancelFlag) { pct, msg ->
+                val span = if (pickedAudio != null) 0.65f else 0.85f
+                onProgress(5f + pct * span, "Video: $msg")
+            }
+            dst
+        } else null
+
+        val audioFile = if (pickedAudio != null) {
+            val dst = File(workDir, "vimeo_audio.m4a")
+            downloadVimeoJsonTrack(pickedAudio, rootBase, headers, dst, cancelFlag) { pct, msg ->
+                val base = if (audioOnly) 10f else 72f
+                val span = if (audioOnly) 80f else 20f
+                onProgress(base + pct * (span / 100f), "Audio: $msg")
+            }
+            dst
+        } else null
+
+        onProgress(94f, "Muxing on-device...")
+        if (audioOnly) {
+            val src = audioFile ?: videoFile ?: throw IllegalStateException("No audio track in Vimeo master.json")
+            muxer.muxVideoAndAudio(src, null, outputFile, audioOnly = true, audioExt = audioExt, cancelFlag = cancelFlag)
+        } else {
+            val v = videoFile ?: throw IllegalStateException("No video track found")
+            muxer.muxVideoAndAudio(v, audioFile, outputFile, cancelFlag = cancelFlag)
+        }
+    }
+
+    private suspend fun downloadVimeoJsonTrack(
+        track: JSONObject,
+        rootBase: String,
+        headers: Map<String, String>,
+        destFile: File,
+        cancelFlag: AtomicBoolean,
+        onProgress: (Float, String) -> Unit
+    ) {
+        val trackBase = track.optString("base_url").let {
+            if (it.isNotBlank()) resolveUrl(rootBase, it) else rootBase
+        }
+        val segArray = track.optJSONArray("segments")
+        if (segArray == null || segArray.length() == 0) {
+            val singleUrl = track.optString("url").takeIf { it.isNotBlank() }?.let { resolveUrl(trackBase, it) }
+                ?: trackBase
+            downloadDirectToFile(singleUrl, headers, destFile, cancelFlag) { pct ->
+                onProgress(pct, "${pct.toInt()}%")
+            }
+            return
+        }
+
+        val initSeg = track.optString("init_segment").takeIf { it.isNotBlank() && it != "null" }
+        val initDataUri = initSeg?.let { raw ->
+            if (raw.startsWith("data:", ignoreCase = true) || raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
+                raw
+            } else if ("/" !in raw && ".mp4" !in raw && raw.length > 32) {
+                "data:video/mp4;base64,$raw"
+            } else {
+                resolveUrl(trackBase, raw)
+            }
+        }
+
+        val segs = mutableListOf<HlsSegment>()
+        for (i in 0 until segArray.length()) {
+            val s = segArray.opt(i)
+            val relUrl = when (s) {
+                is JSONObject -> s.optString("url")
+                is String -> s
+                else -> ""
+            }
+            if (relUrl.isNotBlank()) {
+                segs += HlsSegment(url = resolveUrl(trackBase, relUrl), sequence = i)
+            }
+        }
+        if (segs.isEmpty()) throw IllegalStateException("Vimeo track contained 0 segments")
+
+        val playlistEquiv = ParsedHlsPlaylist(
+            isMaster = false,
+            isLive = false,
+            isDrm = false,
+            initUrl = initDataUri,
+            segments = segs
+        )
+        downloadSegmentsConcurrent(playlistEquiv, headers, destFile, cancelFlag) { pct, done, total ->
+            onProgress(pct, "$done/$total")
         }
     }
 
@@ -775,6 +1022,8 @@ class HlsDashEngine(
                         val iv = seg.keyIv ?: sequenceToIv(seg.sequence)
                         data = decryptAes128(data, key, iv)
                     }
+                    // Strip spoofed PNG/GIF/JPEG/header bytes prepended by hosts like Streamvin/Filemoon before TS/fMP4 sync
+                    data = stripFakeMediaPrefix(data)
                     out.writeBytes(data)
                     val done = completed.incrementAndGet()
                     val pct = (done * 100f / total.coerceAtLeast(1)).coerceIn(0f, 100f)
@@ -791,6 +1040,153 @@ class HlsDashEngine(
             }
         }
         runCatching { segDir.deleteRecursively() }
+    }
+
+    /**
+     * Handles both standard `.m3u8` and extensionless HLS audio playlists (like Streamvin `#EXT-X-MEDIA` URIs
+     * without `.m3u8` in the URL) as well as direct audio binary files in one clean path.
+     */
+    private suspend fun fetchAudioPlaylistOrDirect(
+        targetUrl: String,
+        headers: Map<String, String>,
+        workDir: File,
+        audioOnly: Boolean,
+        cancelFlag: AtomicBoolean,
+        onProgress: (Float, String) -> Unit
+    ): File? {
+        val builder = applyHeadersWithCookies(Request.Builder().url(targetUrl), targetUrl, headers)
+        var detectedPlaylistText: String? = null
+        val directOut = File(workDir, "hls_audio.m4a")
+
+        client.newCall(builder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code} fetching audio")
+            val body = resp.body ?: throw IllegalStateException("Empty audio response")
+            val ct = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
+            val total = body.contentLength()
+            val inp = body.byteStream().buffered()
+            inp.mark(1024)
+            val headBuf = ByteArray(256)
+            val headLen = inp.read(headBuf)
+            val headStr = if (headLen > 0) String(headBuf, 0, headLen, Charsets.UTF_8).trimStart() else ""
+
+            if (ct.contains("mpegurl") || headStr.startsWith("#EXTM3U", ignoreCase = true)) {
+                inp.reset()
+                detectedPlaylistText = inp.readBytes().toString(Charsets.UTF_8)
+            } else {
+                // Direct binary audio file (already has first bytes read!)
+                var received = 0L
+                FileOutputStream(directOut).use { out ->
+                    if (headLen > 0) {
+                        out.write(headBuf, 0, headLen)
+                        received += headLen
+                    }
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        if (cancelFlag.get()) throw InterruptedException("Cancelled")
+                        val n = inp.read(buf)
+                        if (n == -1) break
+                        out.write(buf, 0, n)
+                        received += n
+                        if (total > 0) {
+                            val base = if (audioOnly) 10f else 72f
+                            val span = if (audioOnly) 80f else 20f
+                            val pct = (received * 100f / total).coerceIn(0f, 100f)
+                            onProgress(base + pct * (span / 100f), "Audio ${pct.toInt()}%")
+                        }
+                    }
+                }
+            }
+        }
+
+        val aText = detectedPlaylistText
+        if (aText != null) {
+            var aMedia = parseHls(aText, targetUrl)
+            if (aMedia.isMaster && aMedia.variants.isNotEmpty()) {
+                val nextAUrl = aMedia.variants.firstOrNull()?.directUrl
+                if (nextAUrl != null) aMedia = parseHls(fetchText(nextAUrl, headers), nextAUrl)
+            }
+            if (aMedia.segments.isEmpty()) {
+                throw IllegalStateException("Audio HLS playlist had 0 segments")
+            }
+            val tmpAudio = File(workDir, if (aMedia.initUrl != null) "hls_audio.m4a" else "hls_audio.aac")
+            downloadSegmentsConcurrent(aMedia, headers, tmpAudio, cancelFlag) { pct, done, totalSegs ->
+                val base = if (audioOnly) 10f else 72f
+                val span = if (audioOnly) 80f else 20f
+                onProgress(base + pct * (span / 100f), "Audio segments $done/$totalSegs")
+            }
+            return renameByMagicHeader(tmpAudio, workDir, "hls_audio")
+        }
+
+        return renameByMagicHeader(directOut, workDir, "hls_audio")
+    }
+
+    private fun renameByMagicHeader(file: File, workDir: File, stem: String): File {
+        val ext = runCatching {
+            file.inputStream().use { inp ->
+                val buf = ByteArray(16)
+                val n = inp.read(buf)
+                if (n >= 4 && (buf[0].toInt() and 0xFF) == 0x47) "ts"
+                else if (n >= 8 && String(buf, 4, 4, Charsets.US_ASCII) in setOf("ftyp", "styp", "moof", "sidx")) "m4a"
+                else if (n >= 2 && (buf[0].toInt() and 0xFF) == 0xFF && (buf[1].toInt() and 0xF6) == 0xF0) "aac"
+                else null
+            }
+        }.getOrNull() ?: return file
+        if (file.extension.equals(ext, ignoreCase = true)) return file
+        val renamed = File(workDir, "$stem.$ext")
+        return if (file.renameTo(renamed)) renamed else file
+    }
+
+    /**
+     * Removes fake image/binary headers (e.g. PNG/GIF/JPEG/HTML bytes) prepended to HLS segments
+     * until valid MPEG-TS (0x47...0x47), fMP4 (ftyp/moof/styp/sidx), ID3, or ADTS sync bytes.
+     */
+    private fun stripFakeMediaPrefix(data: ByteArray): ByteArray {
+        if (data.size < 16) return data
+        val b0 = data[0].toInt() and 0xFF
+        val b1 = data[1].toInt() and 0xFF
+        if (b0 == 0x47) return data // already MPEG-TS
+        if (b0 == 0xFF && (b1 and 0xF6) == 0xF0) return data // already ADTS AAC
+        if (b0 == 0x49 && b1 == 0x44 && (data[2].toInt() and 0xFF) == 0x33) return data // ID3
+        val box4 = String(data, 4, 4, Charsets.US_ASCII)
+        if (box4 in setOf("ftyp", "styp", "moof", "sidx", "mdat")) return data
+
+        val scanLimit = minOf(data.size - 190, 4096)
+        for (i in 1..scanLimit) {
+            if ((data[i].toInt() and 0xFF) == 0x47 &&
+                (i + 188 < data.size && (data[i + 188].toInt() and 0xFF) == 0x47)
+            ) {
+                return data.copyOfRange(i, data.size)
+            }
+        }
+        val boxLimit = minOf(data.size - 8, 2048)
+        for (i in 5..boxLimit) {
+            val tag = String(data, i, 4, Charsets.US_ASCII)
+            if (tag == "ftyp" || tag == "styp" || tag == "moof") {
+                return data.copyOfRange(i - 4, data.size)
+            }
+        }
+        val audioScanLimit = minOf(data.size - 16, 4096)
+        for (i in 1..audioScanLimit) {
+            val x0 = data[i].toInt() and 0xFF
+            val x1 = data[i + 1].toInt() and 0xFF
+            // ID3 tag ahead of ADTS/MP3 audio
+            if (x0 == 0x49 && x1 == 0x44 && (data[i + 2].toInt() and 0xFF) == 0x33 && (data[i + 3].toInt() and 0xFF) in 2..4) {
+                return data.copyOfRange(i, data.size)
+            }
+            // Two back-to-back ADTS AAC frames
+            if (x0 == 0xFF && (x1 and 0xF6) == 0xF0) {
+                val frameLen = ((data[i + 3].toInt() and 0x03) shl 11) or
+                    ((data[i + 4].toInt() and 0xFF) shl 3) or
+                    ((data[i + 5].toInt() and 0xE0) ushr 5)
+                if (frameLen in 7..4096 && i + frameLen + 1 < data.size &&
+                    (data[i + frameLen].toInt() and 0xFF) == 0xFF &&
+                    (data[i + frameLen + 1].toInt() and 0xF6) == 0xF0
+                ) {
+                    return data.copyOfRange(i, data.size)
+                }
+            }
+        }
+        return data
     }
 
     fun downloadDirectToFile(
@@ -884,11 +1280,16 @@ class HlsDashEngine(
         headers: Map<String, String>
     ): Request.Builder {
         var hasUa = false
+        var hasAccept = false
         headers.forEach { (k, v) ->
             if (!k.equals("cookie", ignoreCase = true) && v.isNotBlank()) {
                 if (k.equals("user-agent", ignoreCase = true)) hasUa = true
+                if (k.equals("accept", ignoreCase = true)) hasAccept = true
                 builder.header(k, v)
             }
+        }
+        if (!hasAccept) {
+            builder.header("Accept", "*/*")
         }
         if (!hasUa) {
             builder.header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")

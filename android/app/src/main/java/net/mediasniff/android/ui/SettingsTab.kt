@@ -2,6 +2,8 @@ package net.mediasniff.android.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -29,15 +31,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import net.mediasniff.android.core.AppSettings
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsTab(
     settings: AppSettings,
+    blockedCount: Int,
     isUpdatingYtDlp: Boolean,
     onQualityChange: (String) -> Unit,
     onAudioFormatChange: (String) -> Unit,
     onCookiesToggle: (Boolean) -> Unit,
     onDirectHttpToggle: (Boolean) -> Unit,
     onInstagramYtDlpToggle: (Boolean) -> Unit,
+    onAdBlockToggle: (Boolean) -> Unit,
+    onSnifferToggle: (Boolean) -> Unit,
+    onBackgroundPlayToggle: (Boolean) -> Unit,
     onUpdateYtDlp: () -> Unit
 ) {
     Column(
@@ -55,7 +62,10 @@ fun SettingsTab(
 
         // Default video quality
         SettingsCard(title = "Default Video Quality") {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 listOf("2160" to "4K", "1080" to "1080p", "720" to "720p", "480" to "480p").forEach { (value, label) ->
                     FilterChip(
                         selected = settings.defaultQuality == value,
@@ -68,7 +78,10 @@ fun SettingsTab(
 
         // Default audio format
         SettingsCard(title = "Default Audio Format") {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 listOf("m4a", "mp3", "opus").forEach { fmt ->
                     FilterChip(
                         selected = settings.audioFormat == fmt,
@@ -98,6 +111,24 @@ fun SettingsTab(
                 subtitle = "Allows yt-dlp extraction & muxing for Instagram links when on-device extraction is login-blocked.",
                 checked = settings.useYtDlpForInstagram,
                 onCheckedChange = onInstagramYtDlpToggle
+            )
+            ToggleRow(
+                title = "Ad & Tracker Blocker (Brave Shields)",
+                subtitle = "Blocks ad networks, YouTube ads, trackers, popups, and banners ($blockedCount blocked this session).",
+                checked = settings.adBlockEnabled,
+                onCheckedChange = onAdBlockToggle
+            )
+            ToggleRow(
+                title = "Stream Sniffer Mode",
+                subtitle = "Detects downloadable video/audio streams and shows the movable Sniff button. Turn off to browse as a normal browser.",
+                checked = settings.snifferEnabled,
+                onCheckedChange = onSnifferToggle
+            )
+            ToggleRow(
+                title = "Background Media Playback",
+                subtitle = "Keeps YouTube & web audio playing when switching apps or locking your screen.",
+                checked = settings.backgroundPlayEnabled,
+                onCheckedChange = onBackgroundPlayToggle
             )
         }
 

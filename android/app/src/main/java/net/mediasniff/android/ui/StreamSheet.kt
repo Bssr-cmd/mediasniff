@@ -1,11 +1,14 @@
 package net.mediasniff.android.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -52,12 +55,15 @@ import net.mediasniff.android.core.AudioOption
 import net.mediasniff.android.core.DetectedStream
 import net.mediasniff.android.core.DownloadActionMode
 import net.mediasniff.android.core.FormatOption
+import net.mediasniff.android.core.StreamFilters
+import net.mediasniff.android.core.StreamType
 import net.mediasniff.android.core.SubtitleOption
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun StreamSheet(
     stream: DetectedStream,
+    tabStreams: List<DetectedStream> = emptyList(),
     defaultQuality: String,
     isFetching: Boolean,
     onDismiss: () -> Unit,
@@ -83,9 +89,48 @@ fun StreamSheet(
             .firstOrNull()
             ?: availableFormats.first()
     }
+    val audioChoices = remember(stream.id, stream.audioRenditions, stream.directAudioUrls, stream.audioUrl, tabStreams) {
+        buildList {
+            addAll(stream.audioRenditions)
+            if (isEmpty() && stream.directAudioUrls.isNotEmpty()) {
+                stream.directAudioUrls.forEach { (k, u) ->
+                    val label = when {
+                        k.equals("mp4", ignoreCase = true) -> "AAC / M4A Audio"
+                        k.equals("webm", ignoreCase = true) -> "Opus / WebM Audio"
+                        else -> "Audio ($k)"
+                    }
+                    add(AudioOption("direct_aud_$k", label, u))
+                }
+            }
+            if (isEmpty() && !stream.audioUrl.isNullOrBlank() && stream.audioUrl != stream.url) {
+                add(AudioOption("default_aud", "Detected Audio Track", stream.audioUrl))
+            }
+            // Include any separate audio / companion streams detected on the same page
+            val selfBase = StreamFilters.getBaseUrl(stream.url)
+            tabStreams.forEach { other ->
+                if (other.id == stream.id || other.type == StreamType.YOUTUBE || other.type == StreamType.INSTAGRAM || other.isDrm) return@forEach
+                val candUrl = other.audioUrl ?: other.url
+                if (StreamFilters.getBaseUrl(candUrl) == selfBase) return@forEach
+                val isOtherAudio = other.formats.all { it.isAudioOnly } ||
+                    other.audioUrl != null ||
+                    Regex("""\.(m4a|mp3|aac|opus|ogg|wav|flac)(\?|#|$)|mime=audio|/audio|_audio""", RegexOption.IGNORE_CASE).containsMatchIn(candUrl)
+                if (isOtherAudio) {
+                    add(
+                        AudioOption(
+                            id = "page_aud_${other.id}",
+                            label = "Page Audio: ${other.title}".take(38),
+                            url = candUrl,
+                            isDash = ".m3u8" in candUrl.lowercase() || ".mpd" in candUrl.lowercase()
+                        )
+                    )
+                }
+            }
+        }.distinctBy { "${it.id}|${it.url}|${it.language.orEmpty()}" }
+    }
+
     var selectedFormat by remember(stream.id, availableFormats) { mutableStateOf(initialFormat) }
-    var selectedAudio by remember(stream.id, stream.audioRenditions) {
-        mutableStateOf(stream.audioRenditions.firstOrNull())
+    var selectedAudio by remember(stream.id, audioChoices) {
+        mutableStateOf(audioChoices.firstOrNull())
     }
 
     ModalBottomSheet(
@@ -106,17 +151,30 @@ fun StreamSheet(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (!stream.thumbnailUrl.isNullOrBlank()) {
-                    AsyncImage(
-                        model = stream.thumbnailUrl,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(width = 96.dp, height = 56.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                    )
-                    Spacer(Modifier.width(12.dp))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(width = 104.dp, height = 60.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    if (!stream.thumbnailUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = stream.thumbnailUrl,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.VideoFile,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
                 }
+                Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Surface(
@@ -242,8 +300,8 @@ fun StreamSheet(
                 }
             }
 
-            // Audio tracks if present (HLS / DASH / YouTube)
-            if (stream.audioRenditions.size > 1 && !selectedFormat.isAudioOnly) {
+            // Audio track picker whenever any external/selectable audio stream is present
+            if (audioChoices.isNotEmpty() && !selectedFormat.isAudioOnly) {
                 Text(
                     text = "Audio Track",
                     style = MaterialTheme.typography.titleSmall,
@@ -251,15 +309,24 @@ fun StreamSheet(
                 )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    stream.audioRenditions.forEach { audio ->
+                    audioChoices.forEach { audio ->
                         FilterChip(
                             selected = selectedAudio?.id == audio.id,
                             onClick = { selectedAudio = audio },
-                            label = { Text(audio.label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            label = { Text(audio.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            leadingIcon = {
+                                Icon(Icons.Default.AudioFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                            }
                         )
                     }
+                    FilterChip(
+                        selected = selectedAudio?.url == "__NONE__",
+                        onClick = { selectedAudio = AudioOption("no_audio", "No Audio", "__NONE__") },
+                        label = { Text("No Audio (Mute)") }
+                    )
                 }
             }
 
@@ -331,7 +398,7 @@ fun StreamSheet(
     }
 }
 
-private fun formatDuration(sec: Long): String {
+fun formatDuration(sec: Long): String {
     val h = sec / 3600
     val m = (sec % 3600) / 60
     val s = sec % 60

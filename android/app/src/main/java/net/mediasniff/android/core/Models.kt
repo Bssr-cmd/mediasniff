@@ -124,6 +124,7 @@ data class DownloadTask(
     val errorType: ErrorType? = null,
     val canOfferYtDlpFallback: Boolean = false,
     val thumbnailUrl: String? = null,
+    val durationSec: Long = 0L,
     val fileSizeBytes: Long = 0L,
     val createdAt: Long = System.currentTimeMillis(),
     val completedAt: Long? = null
@@ -136,5 +137,8 @@ data class AppSettings(
     val preferDirectHttp: Boolean = true,
     val desktopUserAgent: Boolean = false,
     val useYtDlpForInstagram: Boolean = true,
+    val adBlockEnabled: Boolean = true,
+    val snifferEnabled: Boolean = true,
+    val backgroundPlayEnabled: Boolean = true,
     val ytDlpVersion: String = "bundled"
 )

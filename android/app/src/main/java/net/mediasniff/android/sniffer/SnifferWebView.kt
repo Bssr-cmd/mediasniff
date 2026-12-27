@@ -3,15 +3,20 @@ package net.mediasniff.android.sniffer
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.view.View
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.UserAgentMetadata
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import net.mediasniff.android.core.AdBlocker
 import net.mediasniff.android.core.DetectedStream
 import net.mediasniff.android.core.FormatOption
 import net.mediasniff.android.core.Protocol
@@ -34,14 +39,95 @@ object SnifferWebViewFactory {
     private const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-    class Holder(val webView: WebView, private val defaultMobileUa: String) {
+    class Holder(
+        val webView: WebView,
+        private val defaultMobileUa: String,
+        initialDesktopMode: Boolean,
+        initialAdBlockEnabled: Boolean,
+        initialSnifferEnabled: Boolean,
+        initialBackgroundPlayEnabled: Boolean
+    ) {
+        @Volatile var isDesktopMode: Boolean = initialDesktopMode
+            private set
+        @Volatile var isAdBlockEnabled: Boolean = initialAdBlockEnabled
+            private set
+        @Volatile var isSnifferEnabled: Boolean = initialSnifferEnabled
+            private set
+        @Volatile var isBackgroundPlayEnabled: Boolean = initialBackgroundPlayEnabled
+            private set
+
         fun setDesktopMode(enabled: Boolean) {
-            webView.settings.userAgentString = if (enabled) DESKTOP_UA else defaultMobileUa
+            isDesktopMode = enabled
+            val desktopUa = buildDesktopUa(defaultMobileUa)
+            webView.settings.userAgentString = if (enabled) desktopUa else defaultMobileUa
+            applyUserAgentMetadata(webView.settings, defaultMobileUa, enabled)
             webView.settings.useWideViewPort = true
             webView.settings.loadWithOverviewMode = true
-            webView.settings.layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
+            webView.settings.layoutAlgorithm = if (enabled) {
+                WebSettings.LayoutAlgorithm.NORMAL
+            } else {
+                WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
+            }
             webView.settings.textZoom = 100
-            webView.setInitialScale(0) // Fit wide desktop pages inside the screen width
+            webView.setInitialScale(0)
+            val screenDp = calcScreenDp(webView)
+            webView.evaluateJavascript(
+                "window.__msScreenDp=$screenDp;window.__msDesktopMode=$enabled;if(window.__msFitDesktopViewport){window.__msFitDesktopViewport($enabled);}",
+                null
+            )
+        }
+
+        fun setAdBlockEnabled(enabled: Boolean) {
+            isAdBlockEnabled = enabled
+            webView.evaluateJavascript(
+                "window.__msAdBlockEnabled = $enabled; if (window.__msApplyCosmeticAdBlock) { window.__msApplyCosmeticAdBlock(); }",
+                null
+            )
+        }
+
+        fun setSnifferEnabled(enabled: Boolean) {
+            isSnifferEnabled = enabled
+            webView.evaluateJavascript("window.__msSnifferEnabled = $enabled;", null)
+        }
+
+        fun setBackgroundPlayEnabled(enabled: Boolean) {
+            isBackgroundPlayEnabled = enabled
+            webView.evaluateJavascript("window.__msBackgroundPlayEnabled = $enabled;", null)
+        }
+
+        fun setPipMode(enabled: Boolean) {
+            webView.evaluateJavascript(
+                "if (window.__msSetPipMode) { window.__msSetPipMode($enabled); }",
+                null
+            )
+        }
+
+        fun setZoomToFill(enabled: Boolean) {
+            webView.evaluateJavascript(
+                "if (window.__msSetZoomToFill) { window.__msSetZoomToFill($enabled); }",
+                null
+            )
+        }
+
+        fun pauseMedia() {
+            webView.evaluateJavascript(
+                "document.querySelectorAll('video,audio').forEach(m=>{try{m.pause()}catch(_){}});",
+                null
+            )
+        }
+    }
+
+    private class MediaSniffWebView(
+        context: Context,
+        private val keepPlayingInBackground: () -> Boolean
+    ) : WebView(context) {
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            // Keep Chromium's C++ media renderer alive when minimized or entering PiP
+            if (keepPlayingInBackground() && visibility != View.VISIBLE) {
+                super.onWindowVisibilityChanged(View.VISIBLE)
+            } else {
+                super.onWindowVisibilityChanged(visibility)
+            }
         }
     }
 
@@ -49,45 +135,77 @@ object SnifferWebViewFactory {
     fun create(
         context: Context,
         registry: MediaRegistry,
+        tabId: String = "tab_1",
         initialDesktopMode: Boolean,
+        initialAdBlockEnabled: Boolean = true,
+        initialSnifferEnabled: Boolean = true,
+        initialBackgroundPlayEnabled: Boolean = true,
         onPageChanged: (url: String, title: String) -> Unit,
-        onLoadingProgress: (Int) -> Unit
+        onLoadingProgress: (Int) -> Unit,
+        onEnterFullscreen: (View, WebChromeClient.CustomViewCallback) -> Unit = { _, _ -> },
+        onExitFullscreen: () -> Unit = {}
     ): Holder {
-        val injectScript = runCatching {
+        val rawInjectScript = runCatching {
             context.assets.open("inject.js").bufferedReader().use { it.readText() }
         }.getOrNull().orEmpty()
+        val dm0 = context.resources.displayMetrics
+        val initScreenDp = kotlin.math.max(320, (dm0.widthPixels / dm0.density).toInt())
+        val injectScript = if (rawInjectScript.isNotBlank()) {
+            "window.__msScreenDp=$initScreenDp;window.__msAdBlockEnabled=$initialAdBlockEnabled;window.__msSnifferEnabled=$initialSnifferEnabled;window.__msBackgroundPlayEnabled=$initialBackgroundPlayEnabled;window.__msDesktopMode=$initialDesktopMode;\n$rawInjectScript"
+        } else {
+            ""
+        }
 
         // Main-thread updated volatile snapshots so IO-thread shouldInterceptRequest never throws CalledFromWrongThreadException
         var cachedUrl: String? = null
         var cachedTitle: String? = null
         var defaultMobileUa = ""
         var cachedUa = ""
+        var holderRef: Holder? = null
 
-        val webView = WebView(context).apply {
+        val webView = MediaSniffWebView(
+            context = context,
+            keepPlayingInBackground = { holderRef?.isBackgroundPlayEnabled ?: initialBackgroundPlayEnabled }
+        ).apply {
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 
             defaultMobileUa = settings.userAgentString.replace("; wv", "")
+            val desktopUa = buildDesktopUa(defaultMobileUa)
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
+                @Suppress("DEPRECATION")
+                databaseEnabled = true
                 mediaPlaybackRequiresUserGesture = false
                 loadWithOverviewMode = true
                 useWideViewPort = true
+                setSupportMultipleWindows(false)
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 setSupportZoom(true)
                 builtInZoomControls = true
                 displayZoomControls = false
                 cacheMode = WebSettings.LOAD_DEFAULT
-                layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
+                layoutAlgorithm = if (initialDesktopMode) {
+                    WebSettings.LayoutAlgorithm.NORMAL
+                } else {
+                    WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
+                }
                 textZoom = 100
-                userAgentString = if (initialDesktopMode) DESKTOP_UA else defaultMobileUa
+                userAgentString = if (initialDesktopMode) desktopUa else defaultMobileUa
                 cachedUa = userAgentString
+                // Hide Android WebView X-Requested-With header so OTT players (e.g. JioHotstar) accept browser playback
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                    runCatching { WebSettingsCompat.setRequestedWithHeaderOriginAllowList(this, emptySet()) }
+                }
+                applyUserAgentMetadata(this, defaultMobileUa, initialDesktopMode)
             }
             setInitialScale(0)
 
             val bridge = MediaSniffBridge(
                 registry = registry,
+                tabId = tabId,
                 currentPageUrl = { cachedUrl },
                 currentPageTitle = { cachedTitle }
             )
@@ -107,25 +225,94 @@ object SnifferWebViewFactory {
                 override fun onReceivedTitle(view: WebView?, title: String?) {
                     if (!title.isNullOrBlank()) {
                         cachedTitle = title
-                        registry.onPageTitleReceived(cachedUrl, title)
+                        registry.onPageTitleReceived(cachedUrl, title, tabId = tabId)
                     }
                     val u = view?.url ?: return
                     cachedUrl = u
                     onPageChanged(u, cachedTitle.orEmpty())
                 }
+
+                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    val v = view ?: return
+                    val cb = callback ?: return
+                    v.keepScreenOn = true
+                    onEnterFullscreen(v, cb)
+                }
+
+                override fun onHideCustomView() {
+                    onExitFullscreen()
+                }
+
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    val req = request ?: return
+                    val origin = req.origin?.toString().orEmpty()
+                    val resources = req.resources ?: emptyArray()
+                    // Grant Widevine EME / Protected Media ID on HTTPS origins so JioHotstar & OTT players work
+                    if (origin.startsWith("https://", ignoreCase = true) &&
+                        PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID in resources
+                    ) {
+                        req.grant(arrayOf(PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID))
+                    } else {
+                        req.deny()
+                    }
+                }
             }
 
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val reqUri = request?.url ?: return false
+                    val urlStr = reqUri.toString()
+                    val scheme = reqUri.scheme?.lowercase(Locale.US).orEmpty()
+                    if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "javascript") {
+                        if ((scheme == "http" || scheme == "https") && (holderRef?.isAdBlockEnabled ?: initialAdBlockEnabled)) {
+                            val host = reqUri.host.orEmpty()
+                            if (AdBlocker.isPopupAdUrl(urlStr) || AdBlocker.isAdOrTrackerHost(host)) {
+                                registry.incrementBlockedCount()
+                                return true
+                            }
+                        }
+                        return false
+                    }
+                    if (scheme == "intent") {
+                        val fallbackUrl = runCatching {
+                            val parsedIntent = android.content.Intent.parseUri(urlStr, android.content.Intent.URI_INTENT_SCHEME)
+                            parsedIntent.getStringExtra("browser_fallback_url")
+                        }.getOrNull()
+                        val curPath = runCatching { android.net.Uri.parse(cachedUrl.orEmpty()).path.orEmpty() }.getOrNull().orEmpty()
+                        val fbPath = fallbackUrl?.let { runCatching { android.net.Uri.parse(it).path.orEmpty() }.getOrNull().orEmpty() }.orEmpty()
+                        if (!fallbackUrl.isNullOrBlank() &&
+                            fallbackUrl.startsWith("http", ignoreCase = true) &&
+                            (cachedUrl.isNullOrBlank() || (fbPath.isNotBlank() && fbPath != curPath))
+                        ) {
+                            view?.loadUrl(fallbackUrl)
+                        }
+                        return true
+                    }
+                    // Block custom app schemes (instagram://, fb://, vnd.youtube://, market://, etc.)
+                    return true
+                }
+
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     if (!url.isNullOrBlank()) {
                         cachedUrl = url
                         cachedTitle = null // Never leak previous site's title into the new page
-                        registry.onPageNavigated(url, isFullPageLoad = true)
+                        registry.onPageNavigated(url, isFullPageLoad = true, tabId = tabId)
                         onPageChanged(url, "")
                     }
+                    val adEnabledNow = holderRef?.isAdBlockEnabled ?: initialAdBlockEnabled
+                    val sniffEnabledNow = holderRef?.isSnifferEnabled ?: initialSnifferEnabled
+                    val bgEnabledNow = holderRef?.isBackgroundPlayEnabled ?: initialBackgroundPlayEnabled
+                    val deskEnabledNow = holderRef?.isDesktopMode ?: initialDesktopMode
+                    val screenDpNow = view?.let { calcScreenDp(it) } ?: initScreenDp
+                    val runtimeFlags = "window.__msScreenDp=$screenDpNow;window.__msAdBlockEnabled=$adEnabledNow;window.__msSnifferEnabled=$sniffEnabledNow;window.__msBackgroundPlayEnabled=$bgEnabledNow;window.__msDesktopMode=$deskEnabledNow;"
                     if (!hasDocStartScript && injectScript.isNotBlank()) {
-                        view?.evaluateJavascript(injectScript, null)
+                        view?.evaluateJavascript(runtimeFlags + injectScript, null)
+                    } else {
+                        view?.evaluateJavascript(runtimeFlags, null)
                     }
                 }
 
@@ -133,11 +320,11 @@ object SnifferWebViewFactory {
                     super.doUpdateVisitedHistory(view, url, isReload)
                     if (!url.isNullOrBlank() && !isReload) {
                         cachedUrl = url
-                        registry.onPageNavigated(url, isFullPageLoad = false)
+                        registry.onPageNavigated(url, isFullPageLoad = false, tabId = tabId)
                         val t = view?.title?.takeIf { it.isNotBlank() }
                         if (t != null) {
                             cachedTitle = t
-                            registry.onPageTitleReceived(url, t)
+                            registry.onPageTitleReceived(url, t, tabId = tabId)
                         }
                         onPageChanged(url, cachedTitle.orEmpty())
                     }
@@ -150,16 +337,31 @@ object SnifferWebViewFactory {
                         val t = view?.title?.takeIf { it.isNotBlank() }
                         if (t != null) {
                             cachedTitle = t
-                            registry.onPageTitleReceived(url, t)
+                            registry.onPageTitleReceived(url, t, tabId = tabId)
                         }
                         onPageChanged(url, cachedTitle.orEmpty())
                     }
+                    val adEnabled = holderRef?.isAdBlockEnabled ?: initialAdBlockEnabled
+                    val sniffEnabled = holderRef?.isSnifferEnabled ?: initialSnifferEnabled
+                    val bgEnabled = holderRef?.isBackgroundPlayEnabled ?: initialBackgroundPlayEnabled
+                    val deskEnabled = (view?.settings?.userAgentString?.contains("Windows NT") == true) ||
+                        (holderRef?.isDesktopMode ?: initialDesktopMode)
+                    val screenDpNow = view?.let { calcScreenDp(it) } ?: initScreenDp
+                    val flagScript = "window.__msScreenDp=$screenDpNow;window.__msAdBlockEnabled=$adEnabled;window.__msSnifferEnabled=$sniffEnabled;window.__msBackgroundPlayEnabled=$bgEnabled;window.__msDesktopMode=$deskEnabled;"
                     if (injectScript.isNotBlank()) {
-                        view?.evaluateJavascript(injectScript, null)
+                        view?.evaluateJavascript(flagScript + injectScript, null)
+                    } else {
+                        view?.evaluateJavascript(flagScript, null)
                     }
-                    if (view?.settings?.userAgentString == DESKTOP_UA) {
-                        view.evaluateJavascript(
-                            "if (window.__msFitDesktopViewport) { window.__msFitDesktopViewport(); }",
+                    if (deskEnabled) {
+                        view?.evaluateJavascript(
+                            "if (window.__msFitDesktopViewport) { window.__msFitDesktopViewport(true); }",
+                            null
+                        )
+                    }
+                    if (adEnabled) {
+                        view?.evaluateJavascript(
+                            "if (window.__msApplyCosmeticAdBlock) { window.__msApplyCosmeticAdBlock(); }",
                             null
                         )
                     }
@@ -171,9 +373,19 @@ object SnifferWebViewFactory {
                 ): WebResourceResponse? {
                     val req = request ?: return null
                     val reqUrl = req.url?.toString().orEmpty()
-                    if (!StreamFilters.shouldIgnoreUrl(reqUrl)) {
+                    if (holderRef?.isAdBlockEnabled ?: initialAdBlockEnabled) {
+                        val pageHost = cachedUrl?.let {
+                            runCatching { android.net.Uri.parse(it).host }.getOrNull()
+                        }
+                        if (AdBlocker.shouldBlockRequest(reqUrl, pageHost, req.isForMainFrame)) {
+                            registry.incrementBlockedCount()
+                            return AdBlocker.emptyResponse()
+                        }
+                    }
+                    if ((holderRef?.isSnifferEnabled ?: initialSnifferEnabled) && !StreamFilters.shouldIgnoreUrl(reqUrl)) {
                         inspectRequestUrl(
                             registry = registry,
+                            tabId = tabId,
                             requestUrl = reqUrl,
                             headers = req.requestHeaders.orEmpty(),
                             pageUrl = cachedUrl,
@@ -186,7 +398,16 @@ object SnifferWebViewFactory {
             }
         }
 
-        return Holder(webView, defaultMobileUa)
+        val created = Holder(
+            webView = webView,
+            defaultMobileUa = defaultMobileUa,
+            initialDesktopMode = initialDesktopMode,
+            initialAdBlockEnabled = initialAdBlockEnabled,
+            initialSnifferEnabled = initialSnifferEnabled,
+            initialBackgroundPlayEnabled = initialBackgroundPlayEnabled
+        )
+        holderRef = created
+        return created
     }
 
     fun triggerRescan(webView: WebView?) {
@@ -196,8 +417,43 @@ object SnifferWebViewFactory {
         )
     }
 
+    private fun calcScreenDp(webView: WebView): Int {
+        val dm = webView.resources.displayMetrics
+        val px = if (webView.width > 100) webView.width else dm.widthPixels
+        return kotlin.math.max(320, (px / dm.density).toInt())
+    }
+
+    private fun buildDesktopUa(mobileUa: String): String {
+        val chromeMatch = Regex("""Chrome/(\S+)""").find(mobileUa)?.value ?: "Chrome/131.0.0.0"
+        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) $chromeMatch Safari/537.36"
+    }
+
+    private fun applyUserAgentMetadata(settings: WebSettings, mobileUa: String, desktopMode: Boolean) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) return
+        runCatching {
+            val major = Regex("""Chrome/(\d+)""").find(mobileUa)?.groupValues?.getOrNull(1) ?: "131"
+            val fullVer = Regex("""Chrome/([\d.]+)""").find(mobileUa)?.groupValues?.getOrNull(1) ?: "$major.0.0.0"
+            val brands = listOf(
+                UserAgentMetadata.BrandVersion.Builder().setBrand("Chromium").setMajorVersion(major).setFullVersion(fullVer).build(),
+                UserAgentMetadata.BrandVersion.Builder().setBrand("Google Chrome").setMajorVersion(major).setFullVersion(fullVer).build(),
+                UserAgentMetadata.BrandVersion.Builder().setBrand("Not/A)Brand").setMajorVersion("24").setFullVersion("24.0.0.0").build()
+            )
+            val meta = UserAgentMetadata.Builder()
+                .setBrandVersionList(brands)
+                .setFullVersion(fullVer)
+                .setPlatform(if (desktopMode) "Windows" else "Android")
+                .setPlatformVersion(if (desktopMode) "10.0.0" else "14.0.0")
+                .setArchitecture(if (desktopMode) "x86" else "")
+                .setBitness(if (desktopMode) 64 else 0)
+                .setMobile(!desktopMode)
+                .build()
+            WebSettingsCompat.setUserAgentMetadata(settings, meta)
+        }
+    }
+
     private fun inspectRequestUrl(
         registry: MediaRegistry,
+        tabId: String,
         requestUrl: String,
         headers: Map<String, String>,
         pageUrl: String?,
@@ -244,14 +500,15 @@ object SnifferWebViewFactory {
                 key = key,
                 cleanUrl = cleanGvUrl,
                 pageUrl = pageUrl,
-                titleHint = cleanTitle
+                titleHint = cleanTitle,
+                tabId = tabId
             )
             return
         }
 
         // 2. Upgrade Vimeo adaptive chunks (vod-adaptive*.vimeocdn.com) to master.json / master.m3u8
         if (StreamFilters.isVimeoAdaptiveChunk(requestUrl)) {
-            registry.tryUpgradeVimeoChunk(requestUrl, enrichedBaseHeaders, pageUrl, pageTitle)
+            registry.tryUpgradeVimeoChunk(requestUrl, enrichedBaseHeaders, pageUrl, pageTitle, tabId = tabId)
             return
         }
 
@@ -261,7 +518,8 @@ object SnifferWebViewFactory {
                 isAudio = isAudio,
                 cleanUrl = cleanIgUrl,
                 pageUrl = pageUrl,
-                pageTitle = pageTitle
+                pageTitle = pageTitle,
+                tabId = tabId
             )
             return
         }
@@ -280,6 +538,12 @@ object SnifferWebViewFactory {
 
         val finalUrl = if (type == StreamType.DIRECT) StreamFilters.canonicalDirectUrl(requestUrl) else requestUrl
         val ext = SmartName.inferExtension(finalUrl, type).removePrefix(".")
+        val looksDirectAudio = type == StreamType.DIRECT && (
+            ext.lowercase(Locale.US) in setOf("mp3", "m4a", "aac", "opus", "ogg", "wav", "flac") ||
+                "mime=audio" in lower ||
+                "type=audio" in lower ||
+                Regex("""(/|_|-)(audio|aud)(/|_|-|\.|=|\?)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+            )
 
         registry.upsertStream(
             DetectedStream(
@@ -289,14 +553,18 @@ object SnifferWebViewFactory {
                 title = cleanTitle,
                 type = type,
                 headers = enrichedBaseHeaders,
-                qualityLabel = when (type) {
-                    StreamType.HLS -> "HLS"
-                    StreamType.DASH -> "DASH"
-                    StreamType.VIMEO -> "Vimeo"
+                qualityLabel = when {
+                    looksDirectAudio -> "Audio (${ext.uppercase(Locale.US)})"
+                    type == StreamType.HLS -> "HLS"
+                    type == StreamType.DASH -> "DASH"
+                    type == StreamType.VIMEO -> "Vimeo"
                     else -> ext.uppercase(Locale.US)
                 },
-                formats = when (type) {
-                    StreamType.DIRECT -> listOf(
+                formats = when {
+                    looksDirectAudio -> listOf(
+                        FormatOption("audio_$ext", "Audio Only (${ext.uppercase(Locale.US)})", "bestaudio/best", ext = ext, isAudioOnly = true, directUrl = finalUrl)
+                    )
+                    type == StreamType.DIRECT -> listOf(
                         FormatOption("direct", "Direct File ($ext)", "best", ext = ext, isDirect = true, directUrl = finalUrl)
                     )
                     else -> listOf(
@@ -306,8 +574,11 @@ object SnifferWebViewFactory {
                         FormatOption("audio_m4a", "Audio Only (M4A)", "bestaudio/best", ext = "m4a", isAudioOnly = true)
                     )
                 },
+                audioRenditions = if (looksDirectAudio) listOf(net.mediasniff.android.core.AudioOption("net_aud", cleanTitle, finalUrl)) else emptyList(),
+                audioUrl = if (looksDirectAudio) finalUrl else null,
                 parsed = (type == StreamType.DIRECT)
-            )
+            ),
+            tabId = tabId
         )
     }
 }

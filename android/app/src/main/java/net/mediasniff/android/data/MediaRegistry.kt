@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import net.mediasniff.android.core.AudioOption
 import net.mediasniff.android.core.DetectedStream
 import net.mediasniff.android.core.DownloadStatus
 import net.mediasniff.android.core.DownloadTask
@@ -34,8 +35,27 @@ class MediaRegistry(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val _detectedStreamsByTab = MutableStateFlow<Map<String, List<DetectedStream>>>(emptyMap())
+    val detectedStreamsByTab: StateFlow<Map<String, List<DetectedStream>>> = _detectedStreamsByTab.asStateFlow()
+
     private val _detectedStreams = MutableStateFlow<List<DetectedStream>>(emptyList())
     val detectedStreams: StateFlow<List<DetectedStream>> = _detectedStreams.asStateFlow()
+
+    private val _blockedCount = MutableStateFlow(0)
+    val blockedCount: StateFlow<Int> = _blockedCount.asStateFlow()
+
+    private val _isMediaPlaying = MutableStateFlow(false)
+    val isMediaPlaying: StateFlow<Boolean> = _isMediaPlaying.asStateFlow()
+
+    private val _playingTitle = MutableStateFlow<String?>(null)
+    val playingTitle: StateFlow<String?> = _playingTitle.asStateFlow()
+
+    fun updateMediaPlayState(playing: Boolean, title: String?) {
+        _isMediaPlaying.value = playing
+        if (!title.isNullOrBlank()) {
+            _playingTitle.value = title
+        }
+    }
 
     private val _downloads = MutableStateFlow<List<DownloadTask>>(emptyList())
     val downloads: StateFlow<List<DownloadTask>> = _downloads.asStateFlow()
@@ -46,18 +66,76 @@ class MediaRegistry(
     private val _engineError = MutableStateFlow<String?>(null)
     val engineError: StateFlow<String?> = _engineError.asStateFlow()
 
+    private class TabSnifferState {
+        val parsedManifestUrls = ConcurrentHashMap.newKeySet<String>()
+        val probedVimeoChunks = ConcurrentHashMap.newKeySet<String>()
+        val probedMasterPlaylists = ConcurrentHashMap.newKeySet<String>()
+        val pendingYtVideo = ConcurrentHashMap<String, MutableMap<String, String>>()
+        val pendingYtAudio = ConcurrentHashMap<String, MutableMap<String, String>>()
+        val pendingIgCdnVideo = ConcurrentHashMap<String, String>()
+        val pendingIgCdnAudio = ConcurrentHashMap<String, String>()
+        @Volatile var activePageHostAndPath: String? = null
+        @Volatile var activeYouTubeVideoId: String? = null
+        @Volatile var activePageThumbnail: String? = null
+
+        fun reset() {
+            parsedManifestUrls.clear()
+            probedVimeoChunks.clear()
+            probedMasterPlaylists.clear()
+            pendingYtVideo.clear()
+            pendingYtAudio.clear()
+            pendingIgCdnVideo.clear()
+            pendingIgCdnAudio.clear()
+            activePageThumbnail = null
+        }
+    }
+
     private val pendingTaskSpecs = ConcurrentHashMap<String, DownloadTask>()
-    private val parsedManifestUrls = ConcurrentHashMap.newKeySet<String>()
-    private val probedVimeoChunks = ConcurrentHashMap.newKeySet<String>()
-    private val pendingYtVideo = ConcurrentHashMap<String, MutableMap<String, String>>()
-    private val pendingYtAudio = ConcurrentHashMap<String, MutableMap<String, String>>()
-    private val pendingIgCdnVideo = ConcurrentHashMap<String, String>()
-    private val pendingIgCdnAudio = ConcurrentHashMap<String, String>()
+    private val tabStates = ConcurrentHashMap<String, TabSnifferState>()
+    private val tabLock = Any()
 
     @Volatile
-    private var activePageHostAndPath: String? = null
-    @Volatile
-    private var activeYouTubeVideoId: String? = null
+    private var activeBrowserTabId: String = "tab_1"
+
+    private fun stateFor(tabId: String): TabSnifferState =
+        tabStates.getOrPut(tabId) { TabSnifferState() }
+
+    private fun getTabStreams(tabId: String): List<DetectedStream> =
+        _detectedStreamsByTab.value[tabId].orEmpty()
+
+    private fun updateTabStreams(tabId: String, transform: (List<DetectedStream>) -> List<DetectedStream>) {
+        synchronized(tabLock) {
+            val currentMap = _detectedStreamsByTab.value
+            val updatedList = transform(currentMap[tabId].orEmpty())
+            val nextMap = currentMap.toMutableMap().apply { put(tabId, updatedList) }
+            _detectedStreamsByTab.value = nextMap
+            if (tabId == activeBrowserTabId) {
+                _detectedStreams.value = updatedList
+            }
+        }
+    }
+
+    fun setActiveTab(tabId: String) {
+        activeBrowserTabId = tabId
+        synchronized(tabLock) {
+            _detectedStreams.value = _detectedStreamsByTab.value[tabId].orEmpty()
+        }
+    }
+
+    fun removeTab(tabId: String) {
+        tabStates.remove(tabId)
+        synchronized(tabLock) {
+            val nextMap = _detectedStreamsByTab.value - tabId
+            _detectedStreamsByTab.value = nextMap
+            if (activeBrowserTabId == tabId) {
+                _detectedStreams.value = emptyList()
+            }
+        }
+    }
+
+    fun incrementBlockedCount() {
+        _blockedCount.update { it + 1 }
+    }
 
     init {
         scope.launch {
@@ -80,7 +158,8 @@ class MediaRegistry(
      * Clears detected streams on full page loads or host/video changes,
      * WITHOUT wiping Instagram / generic SPA items on query-param or replaceState updates.
      */
-    fun onPageNavigated(newUrl: String, isFullPageLoad: Boolean = false) {
+    fun onPageNavigated(newUrl: String, isFullPageLoad: Boolean = false, tabId: String = activeBrowserTabId) {
+        val st = stateFor(tabId)
         val parsed = runCatching { Uri.parse(newUrl) }.getOrNull()
         val host = parsed?.host.orEmpty().lowercase(Locale.US)
         val path = parsed?.path.orEmpty()
@@ -89,11 +168,11 @@ class MediaRegistry(
         if (StreamFilters.isYouTubeUrl(newUrl)) {
             val ytId = Regex("""(?:v=|youtu\.be/|/shorts/|/live/|/embed/)([a-zA-Z0-9_-]{11})""")
                 .find(newUrl)?.groupValues?.getOrNull(1)
-            if (ytId != null && ytId == activeYouTubeVideoId) return
-            if (ytId == null && !isFullPageLoad && host == activePageHostAndPath?.substringBefore('/')) return
-            activeYouTubeVideoId = ytId
-            activePageHostAndPath = hostAndPath
-            resetPageDetectedState()
+            if (ytId != null && ytId == st.activeYouTubeVideoId) return
+            if (ytId == null && !isFullPageLoad && host == st.activePageHostAndPath?.substringBefore('/')) return
+            st.activeYouTubeVideoId = ytId
+            st.activePageHostAndPath = hostAndPath
+            resetPageDetectedState(tabId)
             return
         }
 
@@ -101,16 +180,16 @@ class MediaRegistry(
         // only clear when navigating to a completely different host or explicitly switching to another shortcode
         if ("instagram.com" in host) {
             val newSc = Regex("""/(?:reel|reels|p)/([a-zA-Z0-9_-]+)""").find(path)?.groupValues?.getOrNull(1)
-            val prevHost = activePageHostAndPath?.substringBefore('/')
+            val prevHost = st.activePageHostAndPath?.substringBefore('/')
             if (prevHost != null && "instagram.com" !in prevHost) {
-                activePageHostAndPath = hostAndPath
-                activeYouTubeVideoId = null
-                resetPageDetectedState()
+                st.activePageHostAndPath = hostAndPath
+                st.activeYouTubeVideoId = null
+                resetPageDetectedState(tabId)
             } else {
-                activePageHostAndPath = hostAndPath
+                st.activePageHostAndPath = hostAndPath
                 if (newSc != null) {
                     // Move matching shortcode to top if already captured; don't wipe!
-                    _detectedStreams.update { list ->
+                    updateTabStreams(tabId) { list ->
                         val match = list.firstOrNull { it.shortcode == newSc }
                         if (match != null) listOf(match) + list.filterNot { it.id == match.id } else list
                     }
@@ -119,20 +198,25 @@ class MediaRegistry(
             return
         }
 
-        if (!isFullPageLoad && hostAndPath == activePageHostAndPath) return
-        activeYouTubeVideoId = null
-        activePageHostAndPath = hostAndPath
-        resetPageDetectedState()
+        if (!isFullPageLoad && hostAndPath == st.activePageHostAndPath) return
+        st.activeYouTubeVideoId = null
+        st.activePageHostAndPath = hostAndPath
+        resetPageDetectedState(tabId)
     }
 
-    private fun resetPageDetectedState() {
-        parsedManifestUrls.clear()
-        probedVimeoChunks.clear()
-        pendingYtVideo.clear()
-        pendingYtAudio.clear()
-        pendingIgCdnVideo.clear()
-        pendingIgCdnAudio.clear()
-        _detectedStreams.value = emptyList()
+    private fun resetPageDetectedState(tabId: String) {
+        stateFor(tabId).reset()
+        updateTabStreams(tabId) { emptyList() }
+    }
+
+    fun onPageThumbnailReceived(thumbUrl: String?, tabId: String = activeBrowserTabId) {
+        val clean = thumbUrl?.takeIf { it.startsWith("http", ignoreCase = true) } ?: return
+        stateFor(tabId).activePageThumbnail = clean
+        updateTabStreams(tabId) { list ->
+            list.map { item ->
+                if (item.thumbnailUrl.isNullOrBlank()) item.copy(thumbnailUrl = clean) else item
+            }
+        }
     }
 
     /**
@@ -143,17 +227,19 @@ class MediaRegistry(
         isAudio: Boolean,
         cleanUrl: String,
         pageUrl: String?,
-        pageTitle: String?
+        pageTitle: String?,
+        tabId: String = activeBrowserTabId
     ) {
+        val st = stateFor(tabId)
         val sc = Regex("""/(?:reel|reels|p)/([a-zA-Z0-9_-]+)""").find(pageUrl.orEmpty())?.groupValues?.getOrNull(1)
             ?: "active_ig"
         if (isAudio) {
-            pendingIgCdnAudio[sc] = cleanUrl
+            st.pendingIgCdnAudio[sc] = cleanUrl
         } else {
-            pendingIgCdnVideo[sc] = cleanUrl
+            st.pendingIgCdnVideo[sc] = cleanUrl
         }
 
-        val existing = _detectedStreams.value.firstOrNull {
+        val existing = getTabStreams(tabId).firstOrNull {
             it.type == StreamType.INSTAGRAM && (it.shortcode == sc || sc == "active_ig")
         }
         // Never overwrite rich GraphQL/SSR formats if already extracted with real resolutions
@@ -161,8 +247,8 @@ class MediaRegistry(
             return
         }
 
-        val vUrl = pendingIgCdnVideo[sc] ?: existing?.url?.takeIf { !it.contains("instagram.com/") }
-        val aUrl = pendingIgCdnAudio[sc] ?: existing?.audioUrl
+        val vUrl = st.pendingIgCdnVideo[sc] ?: existing?.url?.takeIf { !it.contains("instagram.com/") }
+        val aUrl = st.pendingIgCdnAudio[sc] ?: existing?.audioUrl
         if (vUrl.isNullOrBlank()) return
 
         val reelPageUrl = if (sc != "active_ig") "https://www.instagram.com/reel/$sc/" else (pageUrl ?: vUrl)
@@ -202,26 +288,27 @@ class MediaRegistry(
                 pageUrl = reelPageUrl,
                 title = title,
                 type = StreamType.INSTAGRAM,
-                headers = mapOf("Referer" to "https://www.instagram.com/"),
+                headers = mapOf("Referer" to "https://www.instagram.com/", "Origin" to "https://www.instagram.com"),
                 formats = formats,
                 audioUrl = aUrl,
                 shortcode = sc.takeIf { it != "active_ig" },
                 qualityLabel = if (aUrl != null) "HD Mux" else "MP4",
                 parsed = false
-            )
+            ),
+            tabId = tabId
         )
     }
 
     /**
      * Retroactively updates generic/placeholder stream titles when WebChromeClient receives the real page title.
      */
-    fun onPageTitleReceived(pageUrl: String?, rawTitle: String?) {
+    fun onPageTitleReceived(pageUrl: String?, rawTitle: String?, tabId: String = activeBrowserTabId) {
         val cleaned = SmartName.cleanTitle(rawTitle)
         if (SmartName.isGenericTitle(cleaned)) return
-        _detectedStreams.update { list ->
+        updateTabStreams(tabId) { list ->
             list.map { item ->
-                if (item.type == StreamType.YOUTUBE || item.type == StreamType.INSTAGRAM) return@map item
-                if (SmartName.isGenericTitle(item.title) || item.title.endsWith(" Video")) {
+                if (item.type == StreamType.YOUTUBE) return@map item
+                if (SmartName.isGenericTitle(item.title) || item.title.endsWith(" Video") || item.title.startsWith("Instagram Reel ")) {
                     item.copy(title = cleaned)
                 } else {
                     item
@@ -230,9 +317,17 @@ class MediaRegistry(
         }
     }
 
-    fun tryUpgradeVimeoChunk(chunkUrl: String, headers: Map<String, String>, pageUrl: String?, pageTitle: String?) {
-        val dirKey = chunkUrl.substringBefore("?").substringBeforeLast('/')
-        if (!probedVimeoChunks.add(dirKey)) return
+    fun tryUpgradeVimeoChunk(
+        chunkUrl: String,
+        headers: Map<String, String>,
+        pageUrl: String?,
+        pageTitle: String?,
+        tabId: String = activeBrowserTabId
+    ) {
+        val st = stateFor(tabId)
+        val rootKey = StreamFilters.extractVimeoRootKey(chunkUrl)
+            ?: chunkUrl.substringBefore("?").substringBeforeLast('/')
+        if (!st.probedVimeoChunks.add(rootKey)) return
         val candidates = StreamFilters.buildVimeoMasterCandidates(chunkUrl)
         if (candidates.isEmpty()) return
 
@@ -247,34 +342,109 @@ class MediaRegistry(
                     )
                 }.getOrNull()
                 if (parsed != null && parsed.formats.isNotEmpty()) {
-                    upsertStream(parsed.copy(type = StreamType.VIMEO))
+                    val hasVimeoAudio = parsed.audioRenditions.isNotEmpty() || !parsed.audioUrl.isNullOrBlank()
+                    if (cand.contains(".m3u8") && !hasVimeoAudio && candidates.any { it.contains("master.json") }) {
+                        // Prefer master.json or full master if playlist.m3u8 had no separate/master variants
+                        if (parsed.cachedManifestContent.isNullOrBlank()) continue
+                    }
+                    upsertStream(parsed.copy(type = StreamType.VIMEO), tabId = tabId)
                     return@launch
                 }
             }
         }
     }
 
-    fun upsertStream(stream: DetectedStream, preloadedManifest: String? = null) {
-        if (StreamFilters.isSegmentOrCdnChunk(stream.url)) return
+    private fun tryUpgradeToMasterPlaylist(childStream: DetectedStream, tabId: String) {
+        val st = stateFor(tabId)
+        val baseKey = StreamFilters.getBaseUrl(childStream.url)
+        if (!st.probedMasterPlaylists.add(baseKey)) return
+        val candidates = StreamFilters.buildGenericMasterCandidates(childStream.url)
+        if (candidates.isEmpty()) return
+
+        scope.launch {
+            for (cand in candidates) {
+                val parsed = runCatching {
+                    hlsDashEngine.parseManifestToStream(
+                        manifestUrl = cand,
+                        headers = childStream.headers,
+                        pageUrl = childStream.pageUrl,
+                        titleHint = childStream.title
+                    )
+                }.getOrNull() ?: continue
+
+                val isRicherMaster = !parsed.cachedManifestContent.isNullOrBlank() ||
+                    parsed.audioRenditions.isNotEmpty() ||
+                    parsed.formats.count { !it.isAudioOnly } > 1
+                val childFile = childStream.url.substringBefore("?").substringAfterLast('/')
+                val childBase = StreamFilters.getBaseUrl(childStream.url)
+                val referencesChild = parsed.formats.any { f ->
+                    val fu = f.directUrl ?: return@any false
+                    fu == childStream.url || StreamFilters.getBaseUrl(fu) == childBase
+                } || (childFile.isNotBlank() && parsed.cachedManifestContent?.contains(childFile) == true)
+                if (isRicherMaster && referencesChild) {
+                    upsertStream(
+                        parsed.copy(
+                            id = childStream.id,
+                            thumbnailUrl = parsed.thumbnailUrl ?: childStream.thumbnailUrl,
+                            durationSec = if (parsed.durationSec > 0L) parsed.durationSec else childStream.durationSec
+                        ),
+                        tabId = tabId
+                    )
+                    return@launch
+                }
+            }
+        }
+    }
+
+    fun upsertStream(stream: DetectedStream, preloadedManifest: String? = null, tabId: String = activeBrowserTabId) {
+        val st = stateFor(tabId)
+        if (stream.type != StreamType.INSTAGRAM && StreamFilters.isSegmentOrCdnChunk(stream.url)) return
 
         val canonicalUrl = if (stream.type == StreamType.DIRECT) {
             StreamFilters.canonicalDirectUrl(stream.url)
         } else {
             stream.url
         }
+        val incomingBase = StreamFilters.getBaseUrl(canonicalUrl)
+        val incomingVimeoRoot = StreamFilters.extractVimeoRootKey(canonicalUrl)
 
         val resolvedTitle = if (stream.type == StreamType.YOUTUBE || stream.type == StreamType.INSTAGRAM) {
             stream.title.ifBlank { SmartName.bestDisplayTitle(null, canonicalUrl, stream.pageUrl) }
         } else {
             SmartName.bestDisplayTitle(stream.title, canonicalUrl, stream.pageUrl)
         }
+        val resolvedThumb = stream.thumbnailUrl?.takeIf { it.isNotBlank() }
+            ?: if (stream.type == StreamType.YOUTUBE && !stream.youtubeId.isNullOrBlank()) {
+                "https://i.ytimg.com/vi/${stream.youtubeId}/hqdefault.jpg"
+            } else {
+                st.activePageThumbnail
+            }
 
-        val normalizedStream = stream.copy(url = canonicalUrl, title = resolvedTitle)
+        val normalizedStream = stream.copy(url = canonicalUrl, title = resolvedTitle, thumbnailUrl = resolvedThumb)
 
-        _detectedStreams.update { list ->
+        // Do not spawn standalone cards for child variant/audio playlists that already belong to an existing master stream
+        if (!normalizedStream.parsed && normalizedStream.type != StreamType.YOUTUBE && normalizedStream.type != StreamType.INSTAGRAM) {
+            val isAlreadyChild = getTabStreams(tabId).any { existing ->
+                existing.id != normalizedStream.id &&
+                    existing.url != canonicalUrl &&
+                    StreamFilters.getBaseUrl(existing.url) != incomingBase &&
+                    (existing.formats.any { f ->
+                        val fu = f.directUrl ?: return@any false
+                        fu == canonicalUrl || StreamFilters.getBaseUrl(fu) == incomingBase
+                    } || existing.audioRenditions.any { a ->
+                        a.url == canonicalUrl || StreamFilters.getBaseUrl(a.url) == incomingBase
+                    })
+            }
+            if (isAlreadyChild) return
+        }
+
+        updateTabStreams(tabId) { list ->
             val existingIdx = list.indexOfFirst { existing ->
                 existing.id == normalizedStream.id ||
                     existing.url == normalizedStream.url ||
+                    (normalizedStream.type != StreamType.YOUTUBE &&
+                        existing.type != StreamType.YOUTUBE &&
+                        StreamFilters.getBaseUrl(existing.url) == incomingBase) ||
                     (normalizedStream.type == StreamType.YOUTUBE &&
                         existing.type == StreamType.YOUTUBE &&
                         (existing.youtubeId == normalizedStream.youtubeId || existing.youtubeId == null)) ||
@@ -282,16 +452,16 @@ class MediaRegistry(
                         existing.type == StreamType.INSTAGRAM &&
                         !normalizedStream.shortcode.isNullOrBlank() &&
                         existing.shortcode == normalizedStream.shortcode) ||
-                    (normalizedStream.type == StreamType.VIMEO &&
-                        existing.type == StreamType.VIMEO &&
+                    ((normalizedStream.type == StreamType.VIMEO || incomingVimeoRoot != null) &&
+                        (existing.type == StreamType.VIMEO || StreamFilters.extractVimeoRootKey(existing.url) != null) &&
                         ((!normalizedStream.vimeoId.isNullOrBlank() && existing.vimeoId == normalizedStream.vimeoId) ||
-                            existing.url.substringBefore("?") == normalizedStream.url.substringBefore("?")))
+                            (incomingVimeoRoot != null && StreamFilters.extractVimeoRootKey(existing.url) == incomingVimeoRoot)))
             }
 
             if (existingIdx >= 0) {
                 val existing = list[existingIdx]
-                val pAudio = normalizedStream.youtubeId?.let { pendingYtAudio[it] }.orEmpty()
-                val pVideo = normalizedStream.youtubeId?.let { pendingYtVideo[it] }.orEmpty()
+                val pAudio = normalizedStream.youtubeId?.let { st.pendingYtAudio[it] }.orEmpty()
+                val pVideo = normalizedStream.youtubeId?.let { st.pendingYtVideo[it] }.orEmpty()
                 val mergedVideoMap = existing.directVideoUrls + pVideo + normalizedStream.directVideoUrls
                 val mergedAudioMap = existing.directAudioUrls + pAudio + normalizedStream.directAudioUrls
                 val mergedFormats = when {
@@ -300,26 +470,33 @@ class MediaRegistry(
                     normalizedStream.formats.size > existing.formats.size -> normalizedStream.formats
                     else -> existing.formats
                 }
+                val mergedAudios = (existing.audioRenditions + normalizedStream.audioRenditions)
+                    .distinctBy { StreamFilters.getBaseUrl(it.url) }
                 val nextTitle = when {
                     !SmartName.isGenericTitle(normalizedStream.title) && !normalizedStream.title.endsWith(" Video") -> normalizedStream.title
                     !SmartName.isGenericTitle(existing.title) -> existing.title
                     else -> normalizedStream.title
                 }
-
+                val nextType = if (existing.type == StreamType.VIMEO || normalizedStream.type == StreamType.VIMEO) {
+                    StreamType.VIMEO
+                } else {
+                    existing.type
+                }
                 val merged = existing.copy(
                     url = if (normalizedStream.parsed || existing.url.isBlank()) normalizedStream.url else existing.url,
                     pageUrl = normalizedStream.pageUrl ?: existing.pageUrl,
                     title = nextTitle,
+                    type = nextType,
                     thumbnailUrl = normalizedStream.thumbnailUrl ?: existing.thumbnailUrl,
                     durationSec = if (normalizedStream.durationSec > 0) normalizedStream.durationSec else existing.durationSec,
                     uploader = normalizedStream.uploader ?: existing.uploader,
                     headers = existing.headers + normalizedStream.headers,
                     formats = mergedFormats,
-                    audioRenditions = if (normalizedStream.audioRenditions.isNotEmpty()) normalizedStream.audioRenditions else existing.audioRenditions,
+                    audioRenditions = mergedAudios,
                     subtitles = if (normalizedStream.subtitles.isNotEmpty()) normalizedStream.subtitles else existing.subtitles,
                     directVideoUrls = mergedVideoMap,
                     directAudioUrls = mergedAudioMap,
-                    audioUrl = normalizedStream.audioUrl ?: existing.audioUrl ?: mergedAudioMap["mp4"] ?: mergedAudioMap["default"],
+                    audioUrl = normalizedStream.audioUrl ?: existing.audioUrl ?: mergedAudioMap["mp4"] ?: mergedAudioMap["default"] ?: mergedAudios.firstOrNull()?.url,
                     visitorData = normalizedStream.visitorData ?: existing.visitorData,
                     cachedManifestContent = preloadedManifest ?: normalizedStream.cachedManifestContent ?: existing.cachedManifestContent,
                     youtubeId = normalizedStream.youtubeId ?: existing.youtubeId,
@@ -331,10 +508,11 @@ class MediaRegistry(
                     parsed = existing.parsed || normalizedStream.parsed,
                     detectedAt = System.currentTimeMillis()
                 )
-                list.toMutableList().apply { set(existingIdx, merged) }
+                val updated = list.toMutableList().apply { set(existingIdx, merged) }
+                pairTabAudioWithVideos(pruneChildStreams(updated, merged))
             } else {
-                val pAudio = normalizedStream.youtubeId?.let { pendingYtAudio[it] }.orEmpty()
-                val pVideo = normalizedStream.youtubeId?.let { pendingYtVideo[it] }.orEmpty()
+                val pAudio = normalizedStream.youtubeId?.let { st.pendingYtAudio[it] }.orEmpty()
+                val pVideo = normalizedStream.youtubeId?.let { st.pendingYtVideo[it] }.orEmpty()
                 val enriched = normalizedStream.copy(
                     directVideoUrls = pVideo + normalizedStream.directVideoUrls,
                     directAudioUrls = pAudio + normalizedStream.directAudioUrls,
@@ -342,16 +520,20 @@ class MediaRegistry(
                     cachedManifestContent = preloadedManifest ?: normalizedStream.cachedManifestContent
                 )
                 val cleaned = if (enriched.type == StreamType.INSTAGRAM) {
-                    list.filterNot { it.type == StreamType.DIRECT && StreamFilters.isInstagramCdn(it.url) }
+                    list.filterNot {
+                        (it.type == StreamType.DIRECT && StreamFilters.isInstagramCdn(it.url)) ||
+                            (it.type == StreamType.INSTAGRAM && it.shortcode == null && !enriched.shortcode.isNullOrBlank())
+                    }
                 } else {
                     list
                 }
-                (listOf(enriched) + cleaned).take(40)
+                pairTabAudioWithVideos(pruneChildStreams(listOf(enriched) + cleaned, enriched).take(40))
             }
         }
 
-        val shouldParseNow = (!normalizedStream.parsed && parsedManifestUrls.add(normalizedStream.url)) ||
-            (!preloadedManifest.isNullOrBlank() && parsedManifestUrls.add("${normalizedStream.url}#preloaded"))
+        val parseKey = incomingBase
+        val shouldParseNow = (!normalizedStream.parsed && st.parsedManifestUrls.add(parseKey)) ||
+            (!preloadedManifest.isNullOrBlank() && st.parsedManifestUrls.add("$parseKey#preloaded"))
 
         if (shouldParseNow &&
             (normalizedStream.type == StreamType.HLS ||
@@ -366,9 +548,97 @@ class MediaRegistry(
                     pageUrl = normalizedStream.pageUrl,
                     titleHint = normalizedStream.title,
                     preloadedContent = preloadedManifest
-                ) ?: return@launch
-                upsertStream(parsed.copy(id = normalizedStream.id, type = normalizedStream.type, cachedManifestContent = preloadedManifest))
+                )
+                if (parsed == null) {
+                    st.parsedManifestUrls.remove(parseKey)
+                    return@launch
+                }
+                val keepType = if (normalizedStream.type == StreamType.VIMEO) StreamType.VIMEO else parsed.type
+                val finalParsed = parsed.copy(
+                    id = normalizedStream.id,
+                    type = keepType,
+                    vimeoId = parsed.vimeoId ?: normalizedStream.vimeoId,
+                    thumbnailUrl = parsed.thumbnailUrl ?: normalizedStream.thumbnailUrl,
+                    cachedManifestContent = parsed.cachedManifestContent ?: preloadedManifest
+                )
+                upsertStream(finalParsed, tabId = tabId)
+                if (finalParsed.type == StreamType.HLS &&
+                    finalParsed.cachedManifestContent.isNullOrBlank() &&
+                    finalParsed.audioRenditions.isEmpty() &&
+                    finalParsed.formats.count { !it.isAudioOnly } <= 1
+                ) {
+                    tryUpgradeToMasterPlaylist(finalParsed, tabId)
+                }
             }
+        }
+    }
+
+    private fun isAudioOnlyStream(stream: DetectedStream): Boolean {
+        val low = stream.url.lowercase(Locale.US)
+        if (Regex("""\.(m4a|mp3|aac|opus|ogg|wav|flac)(\?|#|$)""", RegexOption.IGNORE_CASE).containsMatchIn(low)) {
+            return true
+        }
+        val nonAudioFmts = stream.formats.filterNot { it.isAudioOnly }
+        if (nonAudioFmts.isEmpty() && stream.formats.isNotEmpty()) return true
+        if (stream.type != StreamType.YOUTUBE && stream.type != StreamType.INSTAGRAM &&
+            nonAudioFmts.none { it.height > 0 } &&
+            (Regex("""(?:mime=audio|type=audio|audio_only|audioonly|heaac|mp4a|(/|_|-|\.|=|\b)(?:audio|aud)(/|_|-|\.|=|\?|$))""", RegexOption.IGNORE_CASE).containsMatchIn(low) ||
+                stream.qualityLabel.orEmpty().contains("audio", ignoreCase = true))
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Links page-level audio-only streams (e.g., separate .m4a / audio.m3u8) onto video streams
+     * on the same tab so downloading the video automatically muxes audio and exposes audio selection.
+     */
+    private fun pairTabAudioWithVideos(list: List<DetectedStream>): List<DetectedStream> {
+        val audioStreams = list.filter { it.type != StreamType.YOUTUBE && it.type != StreamType.INSTAGRAM && isAudioOnlyStream(it) }
+        if (audioStreams.isEmpty()) return list
+        val extraAudioOptions = audioStreams.map { a ->
+            val ext = SmartName.inferExtension(a.url, a.type).removePrefix(".").uppercase(Locale.US)
+            val baseLabel = SmartName.cleanTitle(a.title).takeIf { !SmartName.isGenericTitle(it) } ?: "Page Audio"
+            AudioOption(
+                id = "tab_aud_${a.id}",
+                label = "$baseLabel ($ext)",
+                url = a.url,
+                bitrate = a.formats.firstOrNull()?.bitrate ?: 0L,
+                isDash = ".m3u8" in a.url.lowercase(Locale.US) || ".mpd" in a.url.lowercase(Locale.US)
+            )
+        }
+        return list.map { item ->
+            if (item.type == StreamType.YOUTUBE || item.type == StreamType.INSTAGRAM || isAudioOnlyStream(item)) {
+                return@map item
+            }
+            val itemBase = StreamFilters.getBaseUrl(item.url)
+            val newOptions = (item.audioRenditions + extraAudioOptions.filter { StreamFilters.getBaseUrl(it.url) != itemBase })
+                .distinctBy { StreamFilters.getBaseUrl(it.url) }
+            if (newOptions == item.audioRenditions && item.audioUrl != null) return@map item
+            val fallbackAudioUrl = item.audioUrl ?: newOptions.firstOrNull()?.url
+            val updatedFormats = item.formats.map { fmt ->
+                if (!fmt.isAudioOnly && fmt.audioUrl == null && fallbackAudioUrl != null && fmt.directUrl != fallbackAudioUrl) {
+                    fmt.copy(audioUrl = fallbackAudioUrl)
+                } else {
+                    fmt
+                }
+            }
+            item.copy(
+                audioRenditions = newOptions,
+                audioUrl = fallbackAudioUrl,
+                formats = updatedFormats
+            )
+        }
+    }
+
+    private fun pruneChildStreams(list: List<DetectedStream>, master: DetectedStream): List<DetectedStream> {
+        val childUrls = (master.formats.mapNotNull { it.directUrl } + master.audioRenditions.map { it.url })
+            .filter { it != master.url && StreamFilters.getBaseUrl(it) != StreamFilters.getBaseUrl(master.url) }
+        if (childUrls.isEmpty()) return list
+        val childBaseSet = childUrls.flatMap { listOf(it, StreamFilters.getBaseUrl(it)) }.toHashSet()
+        return list.filter { item ->
+            item.id == master.id || (item.url !in childBaseSet && StreamFilters.getBaseUrl(item.url) !in childBaseSet)
         }
     }
 
@@ -378,19 +648,21 @@ class MediaRegistry(
         key: String,
         cleanUrl: String,
         pageUrl: String?,
-        titleHint: String?
+        titleHint: String?,
+        tabId: String = activeBrowserTabId
     ) {
+        val st = stateFor(tabId)
         if (isAudio) {
-            val map = pendingYtAudio.getOrPut(videoId) { ConcurrentHashMap() }
+            val map = st.pendingYtAudio.getOrPut(videoId) { ConcurrentHashMap() }
             map[key] = cleanUrl
             if (key == "mp4" || !map.containsKey("default")) map["default"] = cleanUrl
         } else {
-            val map = pendingYtVideo.getOrPut(videoId) { ConcurrentHashMap() }
+            val map = st.pendingYtVideo.getOrPut(videoId) { ConcurrentHashMap() }
             map[key] = cleanUrl
             map["default"] = cleanUrl
         }
 
-        val existingYt = _detectedStreams.value.firstOrNull {
+        val existingYt = getTabStreams(tabId).firstOrNull {
             it.type == StreamType.YOUTUBE && (it.youtubeId == videoId || it.youtubeId == null)
         }
         if (existingYt != null) {
@@ -400,7 +672,8 @@ class MediaRegistry(
                     directVideoUrls = if (!isAudio) mapOf(key to cleanUrl, "default" to cleanUrl) else emptyMap(),
                     directAudioUrls = if (isAudio) mapOf(key to cleanUrl, "default" to cleanUrl) else emptyMap(),
                     audioUrl = if (isAudio) cleanUrl else existingYt.audioUrl
-                )
+                ),
+                tabId = tabId
             )
         } else if (!isAudio) {
             val watchUrl = "https://www.youtube.com/watch?v=$videoId"
@@ -414,17 +687,20 @@ class MediaRegistry(
                     thumbnailUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
                     youtubeId = videoId,
                     directVideoUrls = mapOf(key to cleanUrl, "default" to cleanUrl),
-                    directAudioUrls = pendingYtAudio[videoId].orEmpty(),
-                    audioUrl = pendingYtAudio[videoId]?.get("mp4") ?: pendingYtAudio[videoId]?.get("default")
-                )
+                    directAudioUrls = st.pendingYtAudio[videoId].orEmpty(),
+                    audioUrl = st.pendingYtAudio[videoId]?.get("mp4") ?: st.pendingYtAudio[videoId]?.get("default")
+                ),
+                tabId = tabId
             )
         }
     }
 
-    fun clearDetectedStreams() {
-        parsedManifestUrls.clear()
-        probedVimeoChunks.clear()
-        _detectedStreams.value = emptyList()
+    fun clearDetectedStreams(tabId: String = activeBrowserTabId) {
+        val st = stateFor(tabId)
+        st.parsedManifestUrls.clear()
+        st.probedVimeoChunks.clear()
+        st.probedMasterPlaylists.clear()
+        updateTabStreams(tabId) { emptyList() }
     }
 
     fun enqueueTask(task: DownloadTask) {

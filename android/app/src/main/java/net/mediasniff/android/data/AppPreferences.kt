@@ -21,6 +21,9 @@ class AppPreferences(private val context: Context) {
         val PREFER_DIRECT_HTTP = booleanPreferencesKey("prefer_direct_http")
         val DESKTOP_USER_AGENT = booleanPreferencesKey("desktop_user_agent")
         val USE_YTDLP_FOR_INSTAGRAM = booleanPreferencesKey("use_ytdlp_for_instagram")
+        val AD_BLOCK_ENABLED = booleanPreferencesKey("ad_block_enabled")
+        val SNIFFER_ENABLED = booleanPreferencesKey("sniffer_enabled")
+        val BACKGROUND_PLAY_ENABLED = booleanPreferencesKey("background_play_enabled")
         val YTDLP_VERSION = stringPreferencesKey("ytdlp_version")
     }
 
@@ -32,6 +35,9 @@ class AppPreferences(private val context: Context) {
             preferDirectHttp = prefs[Keys.PREFER_DIRECT_HTTP] ?: true,
             desktopUserAgent = prefs[Keys.DESKTOP_USER_AGENT] ?: false,
             useYtDlpForInstagram = prefs[Keys.USE_YTDLP_FOR_INSTAGRAM] ?: true,
+            adBlockEnabled = prefs[Keys.AD_BLOCK_ENABLED] ?: true,
+            snifferEnabled = prefs[Keys.SNIFFER_ENABLED] ?: true,
+            backgroundPlayEnabled = prefs[Keys.BACKGROUND_PLAY_ENABLED] ?: true,
             ytDlpVersion = prefs[Keys.YTDLP_VERSION] ?: "bundled"
         )
     }
@@ -58,6 +64,18 @@ class AppPreferences(private val context: Context) {
 
     suspend fun setUseYtDlpForInstagram(enabled: Boolean) {
         context.dataStore.edit { it[Keys.USE_YTDLP_FOR_INSTAGRAM] = enabled }
+    }
+
+    suspend fun setAdBlockEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AD_BLOCK_ENABLED] = enabled }
+    }
+
+    suspend fun setSnifferEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SNIFFER_ENABLED] = enabled }
+    }
+
+    suspend fun setBackgroundPlayEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.BACKGROUND_PLAY_ENABLED] = enabled }
     }
 
     suspend fun setYtDlpVersion(version: String) {

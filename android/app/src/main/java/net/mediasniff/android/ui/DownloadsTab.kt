@@ -1,7 +1,13 @@
 package net.mediasniff.android.ui
 
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
@@ -26,6 +33,7 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -39,14 +47,23 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import net.mediasniff.android.core.DownloadStatus
 import net.mediasniff.android.core.DownloadTask
 
@@ -205,15 +222,86 @@ private fun DownloadCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val context = LocalContext.current
+                val mediaMeta by produceState<Pair<Bitmap?, Long>>(initialValue = null to task.durationSec, task.outputUri, task.thumbnailUrl, task.durationSec, task.status) {
+                    val needThumb = task.thumbnailUrl.isNullOrBlank() && !task.isAudioOnly
+                    val needDur = task.durationSec <= 0L
+                    if ((needThumb || needDur) && task.status == DownloadStatus.COMPLETED && !task.outputUri.isNullOrBlank()) {
+                        value = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val mmr = MediaMetadataRetriever()
+                                mmr.setDataSource(context, Uri.parse(task.outputUri))
+                                val bmp = if (needThumb) {
+                                    mmr.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                        ?: mmr.frameAtTime
+                                } else null
+                                val dur = if (needDur) {
+                                    (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) / 1000L
+                                } else task.durationSec
+                                mmr.release()
+                                bmp to dur
+                            }.getOrElse { null to task.durationSec }
+                        }
+                    }
+                }
+                val localFrame = mediaMeta.first
+                val effectiveDurationSec = if (task.durationSec > 0L) task.durationSec else mediaMeta.second
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(width = 78.dp, height = 48.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    if (!task.thumbnailUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = task.thumbnailUrl,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else if (localFrame != null) {
+                        Image(
+                            bitmap = localFrame.asImageBitmap(),
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (task.isAudioOnly) Icons.Default.AudioFile else Icons.Default.VideoFile,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                    if (effectiveDurationSec > 0) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(3.dp)
+                                .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                        ) {
+                            Text(
+                                text = formatDuration(effectiveDurationSec),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
+                    val displayTitle = task.title.ifBlank { task.filename.substringBeforeLast('.') }
                     Text(
-                        text = task.title.ifBlank { task.filename },
+                        text = displayTitle,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (task.title.isNotBlank() && task.title != task.filename) {
+                    if (task.filename.substringBeforeLast('.') != displayTitle) {
                         Text(
                             text = task.filename,
                             style = MaterialTheme.typography.labelSmall,
@@ -225,8 +313,9 @@ private fun DownloadCard(
                     Spacer(Modifier.height(2.dp))
                     val detail = when (task.status) {
                         DownloadStatus.COMPLETED -> {
+                            val dur = if (effectiveDurationSec > 0) " • ${formatDuration(effectiveDurationSec)}" else ""
                             val size = if (task.fileSizeBytes > 0) " • ${formatFileSize(task.fileSizeBytes)}" else ""
-                            "Completed$size • ${task.outputPathLabel ?: "Downloads/MediaSniff"}"
+                            "Completed$dur$size • ${task.outputPathLabel ?: "Downloads/MediaSniff"}"
                         }
                         else -> task.statusLine
                     }

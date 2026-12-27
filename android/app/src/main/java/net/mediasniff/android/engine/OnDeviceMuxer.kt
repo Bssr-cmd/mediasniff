@@ -5,118 +5,246 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import com.yausername.ffmpeg.FFmpeg
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * On-device lossless container muxer / transmuxer replacing desktop WASMMuxer.
  * Primary: runs bundled libffmpeg.so with proper AAC ADTS-to-ASC bitstream filter (-bsf:a aac_adtstoasc)
- * so MPEG-TS / ADTS HLS streams never lose audio when remuxed to MP4.
+ * and generous timeout/buffering for large (>1 GB) HLS/DASH videos.
  * Fallback: uses Android MediaExtractor + MediaMuxer for ISO BMFF MP4 + M4A tracks.
  */
 class OnDeviceMuxer(private val context: Context) {
+    @Volatile
+    private var lastFfmpegStderr: String = ""
 
     fun muxVideoAndAudio(
         videoFile: File,
         audioFile: File?,
         outputFile: File,
         audioOnly: Boolean = false,
-        audioExt: String = "m4a"
+        audioExt: String = "m4a",
+        cancelFlag: AtomicBoolean? = null
     ): File {
         if (audioOnly) {
             val targetAudio = audioFile ?: videoFile
-            return extractAudio(targetAudio, outputFile, audioExt)
+            return extractAudio(targetAudio, outputFile, audioExt, cancelFlag).also {
+                cleanupTempInputs(videoFile, audioFile, it)
+            }
+        }
+
+        val totalInputBytes = videoFile.length() + (audioFile?.length() ?: 0L)
+        val fastStartFlags = if (totalInputBytes <= 150L * 1024L * 1024L) {
+            listOf("-movflags", "+faststart")
+        } else {
+            emptyList()
         }
 
         if (audioFile == null) {
-            val isTsOrAac = videoFile.extension.equals("ts", ignoreCase = true) ||
-                videoFile.extension.equals("aac", ignoreCase = true)
-
-            if (isTsOrAac) {
-                // 1a. MPEG-TS with ADTS AAC -> MP4 needs aac_adtstoasc so audio isn't dropped
-                if (runFfmpeg(
-                        listOf(
-                            "-y", "-i", videoFile.absolutePath,
-                            "-c", "copy", "-bsf:a", "aac_adtstoasc",
-                            "-movflags", "+faststart", outputFile.absolutePath
-                        )
-                    ) && outputFile.exists() && outputFile.length() > 1024L
-                ) {
-                    return outputFile
-                }
-                // 1b. Re-encode audio to AAC if TS audio was MP3/AC3/unexpected
-                if (runFfmpeg(
-                        listOf(
-                            "-y", "-i", videoFile.absolutePath,
-                            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                            "-movflags", "+faststart", outputFile.absolutePath
-                        )
-                    ) && outputFile.exists() && outputFile.length() > 1024L
-                ) {
-                    return outputFile
-                }
+            return remuxSingleInput(videoFile, outputFile, fastStartFlags, cancelFlag).also {
+                cleanupTempInputs(videoFile, null, it)
             }
-
-            // Standard MP4 / single-stream remux
-            if (runFfmpeg(
-                    listOf(
-                        "-y", "-i", videoFile.absolutePath,
-                        "-c", "copy", "-movflags", "+faststart", outputFile.absolutePath
-                    )
-                ) && outputFile.exists() && outputFile.length() > 1024L
-            ) {
-                return outputFile
-            }
-            if (videoFile.extension.equals("mp4", ignoreCase = true)) {
-                videoFile.copyTo(outputFile, overwrite = true)
-                return outputFile
-            }
-            throw IllegalStateException("Failed to convert ${videoFile.extension} stream to MP4")
         }
 
-        // 1. Primary: FFmpeg lossless mux (with aac_adtstoasc if audio is TS/ADTS)
-        val audioNeedsAdts = audioFile.extension.equals("aac", ignoreCase = true) ||
-            audioFile.extension.equals("ts", ignoreCase = true)
-        val ffmpegArgs = buildList {
-            addAll(listOf("-y", "-i", videoFile.absolutePath, "-i", audioFile.absolutePath))
-            addAll(listOf("-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "copy"))
-            if (audioNeedsAdts) {
-                addAll(listOf("-bsf:a", "aac_adtstoasc"))
-            }
-            addAll(listOf("-shortest", "-movflags", "+faststart", outputFile.absolutePath))
-        }
-        if (runFfmpeg(ffmpegArgs) && outputFile.exists() && outputFile.length() > 1024L) {
-            return outputFile
-        }
+        // 1a. Primary: FFmpeg lossless mux (with aac_adtstoasc ONLY when audio is genuinely ADTS/MPEG-TS, never fMP4)
+        val audioHeaderKind = detectContainerHeader(audioFile)
+        val audioNeedsAdts = audioHeaderKind == ContainerKind.ADTS ||
+            audioHeaderKind == ContainerKind.MPEG_TS ||
+            (audioHeaderKind == ContainerKind.UNKNOWN &&
+                (audioFile.extension.equals("aac", ignoreCase = true) ||
+                    audioFile.extension.equals("ts", ignoreCase = true)))
 
-        // 2. Fallback: FFmpeg re-encode audio to AAC if codec/container mismatch
-        val fallbackFfmpegArgs = listOf(
+        val baseInputArgs = listOf(
             "-y",
+            "-probesize", "50M",
+            "-analyzeduration", "50M",
+            "-fflags", "+genpts+discardcorrupt",
+            "-err_detect", "ignore_err",
+            "-ignore_unknown",
             "-i", videoFile.absolutePath,
             "-i", audioFile.absolutePath,
             "-map", "0:v:0",
-            "-map", "1:a:0",
+            "-map", "1:a:0"
+        )
+        val tailMuxArgs = listOf("-max_muxing_queue_size", "4096", "-avoid_negative_ts", "make_zero") +
+            fastStartFlags + listOf(outputFile.absolutePath)
+
+        val ffmpegArgs = buildList {
+            addAll(baseInputArgs)
+            addAll(listOf("-c:v", "copy", "-c:a", "copy"))
+            if (audioNeedsAdts) {
+                addAll(listOf("-bsf:a", "aac_adtstoasc"))
+            }
+            addAll(tailMuxArgs)
+        }
+        runCatching { outputFile.delete() }
+        if (runFfmpeg(ffmpegArgs, cancelFlag) && outputFile.exists() && outputFile.length() > 1024L) {
+            cleanupTempInputs(videoFile, audioFile, outputFile)
+            return outputFile
+        }
+
+        // 1b. Retry lossless copy without ADTS BSF
+        if (audioNeedsAdts) {
+            runCatching { outputFile.delete() }
+            val noBsfArgs = baseInputArgs + listOf("-c:v", "copy", "-c:a", "copy") + tailMuxArgs
+            if (runFfmpeg(noBsfArgs, cancelFlag) && outputFile.exists() && outputFile.length() > 1024L) {
+                cleanupTempInputs(videoFile, audioFile, outputFile)
+                return outputFile
+            }
+        }
+
+        // 2. Fallback: FFmpeg re-encode audio to AAC (handling optional stream indexes via 0:v:0? / 1:a:0?)
+        runCatching { outputFile.delete() }
+        val fallbackFfmpegArgs = baseInputArgs + listOf("-c:v", "copy", "-c:a", "aac", "-b:a", "192k") + tailMuxArgs
+        if (runFfmpeg(fallbackFfmpegArgs, cancelFlag) && outputFile.exists() && outputFile.length() > 1024L) {
+            cleanupTempInputs(videoFile, audioFile, outputFile)
+            return outputFile
+        }
+
+        // 2b. Fallback: Flexible stream mapping + error resilience for unusual/mixed audio codecs
+        runCatching { outputFile.delete() }
+        val flexMapArgs = listOf(
+            "-y",
+            "-probesize", "50M",
+            "-analyzeduration", "50M",
+            "-fflags", "+genpts+discardcorrupt",
+            "-err_detect", "ignore_err",
+            "-ignore_unknown",
+            "-i", videoFile.absolutePath,
+            "-i", audioFile.absolutePath,
+            "-map", "0:v",
+            "-map", "1:a",
             "-c:v", "copy",
             "-c:a", "aac",
             "-b:a", "192k",
-            "-shortest",
-            "-movflags", "+faststart",
-            outputFile.absolutePath
-        )
-        if (runFfmpeg(fallbackFfmpegArgs) && outputFile.exists() && outputFile.length() > 1024L) {
+            "-shortest"
+        ) + tailMuxArgs
+        if (runFfmpeg(flexMapArgs, cancelFlag) && outputFile.exists() && outputFile.length() > 1024L) {
+            cleanupTempInputs(videoFile, audioFile, outputFile)
             return outputFile
         }
 
         // 3. Fallback: Native Android MediaExtractor + MediaMuxer
+        runCatching { outputFile.delete() }
         if (muxWithAndroidMediaMuxer(videoFile, audioFile, outputFile)) {
+            cleanupTempInputs(videoFile, audioFile, outputFile)
             return outputFile
         }
 
-        throw IllegalStateException("On-device muxer failed to combine video and audio streams")
+        // 4. Fallback: Only remux videoFile alone if videoFile ITSELF already contains an embedded audio track
+        if (hasEmbeddedAudioTrack(videoFile)) {
+            runCatching {
+                remuxSingleInput(videoFile, outputFile, fastStartFlags, cancelFlag)
+            }.getOrNull()?.let { res ->
+                cleanupTempInputs(videoFile, audioFile, res)
+                return res
+            }
+        }
+
+        val errNote = lastFfmpegStderr.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+        throw IllegalStateException("On-device muxer failed to combine video and audio streams$errNote")
     }
 
-    private fun extractAudio(source: File, outputFile: File, audioExt: String): File {
+    private enum class ContainerKind { MPEG_TS, ISOBMFF, ADTS, UNKNOWN }
+
+    private fun detectContainerHeader(file: File): ContainerKind {
+        return runCatching {
+            file.inputStream().use { inp ->
+                val buf = ByteArray(16)
+                val n = inp.read(buf)
+                if (n < 4) return ContainerKind.UNKNOWN
+                if ((buf[0].toInt() and 0xFF) == 0x47) return ContainerKind.MPEG_TS
+                if (n >= 8) {
+                    val box = String(buf, 4, 4, Charsets.US_ASCII)
+                    if (box == "ftyp" || box == "styp" || box == "moof" || box == "sidx") {
+                        return ContainerKind.ISOBMFF
+                    }
+                }
+                if ((buf[0].toInt() and 0xFF) == 0xFF && (buf[1].toInt() and 0xF6) == 0xF0) {
+                    return ContainerKind.ADTS
+                }
+                ContainerKind.UNKNOWN
+            }
+        }.getOrDefault(ContainerKind.UNKNOWN)
+    }
+
+    private fun hasEmbeddedAudioTrack(file: File): Boolean {
+        val ext = MediaExtractor()
+        return try {
+            ext.setDataSource(file.absolutePath)
+            (0 until ext.trackCount).any { idx ->
+                ext.getTrackFormat(idx).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+            }
+        } catch (_: Exception) {
+            false
+        } finally {
+            runCatching { ext.release() }
+        }
+    }
+
+    private fun remuxSingleInput(
+        videoFile: File,
+        outputFile: File,
+        fastStartFlags: List<String>,
+        cancelFlag: AtomicBoolean?
+    ): File {
+        val isTsOrAac = videoFile.extension.equals("ts", ignoreCase = true) ||
+            videoFile.extension.equals("aac", ignoreCase = true)
+        val preFlags = listOf(
+            "-y", "-probesize", "50M", "-analyzeduration", "50M",
+            "-fflags", "+genpts+discardcorrupt", "-err_detect", "ignore_err", "-ignore_unknown",
+            "-i", videoFile.absolutePath
+        )
+        val postFlags = listOf("-max_muxing_queue_size", "4096", "-avoid_negative_ts", "make_zero") +
+            fastStartFlags + listOf(outputFile.absolutePath)
+
+        if (isTsOrAac) {
+            runCatching { outputFile.delete() }
+            if (runFfmpeg(preFlags + listOf("-c", "copy", "-bsf:a", "aac_adtstoasc") + postFlags, cancelFlag) &&
+                outputFile.exists() && outputFile.length() > 1024L
+            ) {
+                return outputFile
+            }
+            runCatching { outputFile.delete() }
+            if (runFfmpeg(preFlags + listOf("-c:v", "copy", "-c:a", "aac", "-b:a", "192k") + postFlags, cancelFlag) &&
+                outputFile.exists() && outputFile.length() > 1024L
+            ) {
+                return outputFile
+            }
+        }
+
+        runCatching { outputFile.delete() }
+        if (runFfmpeg(preFlags + listOf("-c", "copy") + postFlags, cancelFlag) &&
+            outputFile.exists() && outputFile.length() > 1024L
+        ) {
+            return outputFile
+        }
+        if (videoFile.extension.equals("mp4", ignoreCase = true)) {
+            videoFile.copyTo(outputFile, overwrite = true)
+            return outputFile
+        }
+        val errNote = lastFfmpegStderr.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+        throw IllegalStateException("Failed to convert ${videoFile.extension} stream to MP4$errNote")
+    }
+
+    private fun cleanupTempInputs(videoFile: File, audioFile: File?, outputFile: File) {
+        if (videoFile.absolutePath != outputFile.absolutePath) {
+            runCatching { videoFile.delete() }
+        }
+        if (audioFile != null && audioFile.absolutePath != outputFile.absolutePath) {
+            runCatching { audioFile.delete() }
+        }
+    }
+
+    private fun extractAudio(
+        source: File,
+        outputFile: File,
+        audioExt: String,
+        cancelFlag: AtomicBoolean? = null
+    ): File {
         val ext = audioExt.lowercase()
         val args = when (ext) {
             "mp3" -> listOf("-y", "-i", source.absolutePath, "-vn", "-c:a", "libmp3lame", "-q:a", "2", outputFile.absolutePath)
@@ -129,44 +257,87 @@ class OnDeviceMuxer(private val context: Context) {
                 add(outputFile.absolutePath)
             }
         }
-        if (runFfmpeg(args) && outputFile.exists() && outputFile.length() > 512L) {
+        runCatching { outputFile.delete() }
+        if (runFfmpeg(args, cancelFlag) && outputFile.exists() && outputFile.length() > 512L) {
             return outputFile
         }
+        runCatching { outputFile.delete() }
         val aacReencode = listOf("-y", "-i", source.absolutePath, "-vn", "-c:a", "aac", "-b:a", "192k", outputFile.absolutePath)
-        if (runFfmpeg(aacReencode) && outputFile.exists() && outputFile.length() > 512L) {
+        if (runFfmpeg(aacReencode, cancelFlag) && outputFile.exists() && outputFile.length() > 512L) {
             return outputFile
         }
         source.copyTo(outputFile, overwrite = true)
         return outputFile
     }
 
-    private fun runFfmpeg(args: List<String>): Boolean {
+    private fun runFfmpeg(args: List<String>, cancelFlag: AtomicBoolean? = null): Boolean {
         val nativeLibDir = context.applicationInfo.nativeLibraryDir
         val ffmpegBin = File(nativeLibDir, "libffmpeg.so")
-        if (!ffmpegBin.exists()) return false
+        if (!ffmpegBin.exists()) {
+            lastFfmpegStderr = "libffmpeg.so missing"
+            return false
+        }
 
         val noBackupBase = File(context.noBackupFilesDir, "youtubedl-android/packages")
+        val ffmpegLibDir = File(noBackupBase, "ffmpeg/usr/lib")
+        if (!ffmpegLibDir.exists()) {
+            // Ensure FFmpeg shared libraries are unpacked even if download starts immediately on app launch
+            runCatching { FFmpeg.getInstance().init(context) }
+        }
         val libPaths = listOf(
             nativeLibDir,
-            File(noBackupBase, "ffmpeg/usr/lib").absolutePath,
+            ffmpegLibDir.absolutePath,
             File(noBackupBase, "python/usr/lib").absolutePath
         ).filter { File(it).exists() }.joinToString(":")
 
-        return try {
+        val tailLines = ArrayDeque<String>(6)
+        try {
             val pb = ProcessBuilder(listOf(ffmpegBin.absolutePath) + args)
             pb.redirectErrorStream(true)
             pb.environment()["LD_LIBRARY_PATH"] = libPaths
+            pb.environment()["TMPDIR"] = context.cacheDir.absolutePath
             val proc = pb.start()
-            proc.inputStream.bufferedReader().use { it.readText() }
-            val finished = proc.waitFor(120, TimeUnit.SECONDS)
-            if (!finished) {
-                proc.destroyForcibly()
-                false
-            } else {
-                proc.exitValue() == 0
+            val drainThread = Thread {
+                runCatching {
+                    proc.inputStream.bufferedReader().use { r ->
+                        while (true) {
+                            val line = r.readLine() ?: break
+                            if (line.isNotBlank()) {
+                                synchronized(tailLines) {
+                                    if (tailLines.size >= 5) tailLines.removeFirst()
+                                    tailLines.addLast(line.trim())
+                                }
+                            }
+                        }
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            val deadlineMs = System.currentTimeMillis() + 20 * 60 * 1000L
+            while (true) {
+                if (cancelFlag?.get() == true) {
+                    proc.destroyForcibly()
+                    return false
+                }
+                if (proc.waitFor(250, TimeUnit.MILLISECONDS)) {
+                    drainThread.join(1000)
+                    val ok = proc.exitValue() == 0
+                    if (!ok) {
+                        synchronized(tailLines) {
+                            lastFfmpegStderr = tailLines.joinToString(" | ").take(200)
+                        }
+                    }
+                    return ok
+                }
+                if (System.currentTimeMillis() > deadlineMs) {
+                    proc.destroyForcibly()
+                    lastFfmpegStderr = "ffmpeg timeout after 20m"
+                    return false
+                }
             }
-        } catch (_: Exception) {
-            false
+        } catch (e: Exception) {
+            lastFfmpegStderr = e.message?.take(120) ?: "exec error"
+            return false
         }
     }
 

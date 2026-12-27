@@ -34,7 +34,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as MediaSniffApp
 
     val detectedStreams: StateFlow<List<DetectedStream>> = app.registry.detectedStreams
+    val detectedStreamsByTab: StateFlow<Map<String, List<DetectedStream>>> = app.registry.detectedStreamsByTab
+    val blockedCount: StateFlow<Int> = app.registry.blockedCount
+    val isMediaPlaying: StateFlow<Boolean> = app.registry.isMediaPlaying
+    val playingTitle: StateFlow<String?> = app.registry.playingTitle
     val downloads: StateFlow<List<DownloadTask>> = app.registry.downloads
+
+    private val _isFullscreenActive = MutableStateFlow(false)
+    val isFullscreenActive: StateFlow<Boolean> = _isFullscreenActive.asStateFlow()
+
+    private val _isSiteFullscreen = MutableStateFlow(false)
+    val isSiteFullscreen: StateFlow<Boolean> = _isSiteFullscreen.asStateFlow()
+
+    private val _zoomToFill = MutableStateFlow(false)
+    val zoomToFill: StateFlow<Boolean> = _zoomToFill.asStateFlow()
+
+    private val _pauseMediaTrigger = MutableStateFlow(0)
+    val pauseMediaTrigger: StateFlow<Int> = _pauseMediaTrigger.asStateFlow()
+
+    fun setFullscreenActive(active: Boolean) {
+        _isFullscreenActive.value = active
+        if (!active) _zoomToFill.value = false
+    }
+
+    fun setSiteFullscreen(enabled: Boolean) {
+        _isSiteFullscreen.value = enabled
+    }
+
+    fun setZoomToFill(enabled: Boolean) {
+        _zoomToFill.value = enabled
+    }
+
+    fun requestPauseAllMedia() {
+        _pauseMediaTrigger.value += 1
+        app.registry.updateMediaPlayState(false, null)
+    }
     val engineReady: StateFlow<Boolean> = app.registry.engineReady
     val engineError: StateFlow<String?> = app.registry.engineError
 
@@ -56,7 +90,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     data class PendingYtDlpInspect(
         val url: String,
         val headers: Map<String, String>,
-        val reason: String
+        val reason: String,
+        val isInstagram: Boolean = false
     )
 
     private val _pendingYtDlpInspect = MutableStateFlow<PendingYtDlpInspect?>(null)
@@ -65,6 +100,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingYtDlpRetryTask = MutableStateFlow<DownloadTask?>(null)
     val pendingYtDlpRetryTask: StateFlow<DownloadTask?> = _pendingYtDlpRetryTask.asStateFlow()
 
+    private val _clipboardPromptUrl = MutableStateFlow<String?>(null)
+    val clipboardPromptUrl: StateFlow<String?> = _clipboardPromptUrl.asStateFlow()
+
+    private val _snifferNavigateUrl = MutableStateFlow<String?>(null)
+    val snifferNavigateUrl: StateFlow<String?> = _snifferNavigateUrl.asStateFlow()
+
+    private val _autoOpenStreamOnDetect = MutableStateFlow(false)
+    val autoOpenStreamOnDetect: StateFlow<Boolean> = _autoOpenStreamOnDetect.asStateFlow()
+
+    private var lastSeenClipboardUrl: String? = null
     private val promptedFailedTaskIds = mutableSetOf<String>()
 
     init {
@@ -81,6 +126,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        viewModelScope.launch {
+            detectedStreams.collect { list ->
+                val cur = _selectedStream.value ?: return@collect
+                val updated = list.firstOrNull { it.id == cur.id } ?: return@collect
+                if (updated != cur) {
+                    _selectedStream.value = updated
+                }
+            }
+        }
     }
 
     fun dismissYtDlpInspectPrompt() {
@@ -89,6 +143,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissYtDlpRetryPrompt() {
         _pendingYtDlpRetryTask.value = null
+    }
+
+    fun onClipboardUrlDetected(url: String) {
+        val clean = url.trim()
+        if (!clean.startsWith("http", ignoreCase = true)) return
+        if (clean == lastSeenClipboardUrl) return
+        lastSeenClipboardUrl = clean
+        _clipboardPromptUrl.value = clean
+    }
+
+    fun markUrlHandledFromShare(url: String) {
+        lastSeenClipboardUrl = url.trim()
+        _clipboardPromptUrl.value = null
+    }
+
+    fun dismissClipboardPrompt() {
+        _clipboardPromptUrl.value = null
+    }
+
+    fun openUrlInSniffer(url: String, autoOpenOnDetect: Boolean = false) {
+        _clipboardPromptUrl.value = null
+        _pendingYtDlpInspect.value = null
+        _selectedStream.value = null
+        _autoOpenStreamOnDetect.value = autoOpenOnDetect
+        _snifferNavigateUrl.value = url.trim()
+    }
+
+    fun confirmClipboardLink() {
+        val url = _clipboardPromptUrl.value ?: return
+        _clipboardPromptUrl.value = null
+        analyzeUrl(url, autoOpenSnifferOnFail = true)
+    }
+
+    fun consumeAutoOpenStream() {
+        _autoOpenStreamOnDetect.value = false
+    }
+
+    fun consumeSnifferNavigate() {
+        _snifferNavigateUrl.value = null
     }
 
     fun confirmYtDlpInspect() {
@@ -150,7 +243,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _selectedStream.value = null
     }
 
-    fun analyzeUrl(rawUrl: String, headers: Map<String, String> = emptyMap()) {
+    fun analyzeUrl(
+        rawUrl: String,
+        headers: Map<String, String> = emptyMap(),
+        autoOpenSnifferOnFail: Boolean = false
+    ) {
         val url = Protocol.extractFirstUrl(rawUrl) ?: rawUrl.trim().takeIf { it.startsWith("http") }
         if (url == null) {
             showToast("Enter a valid http/https video URL.")
@@ -168,10 +265,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 app.registry.upsertStream(info)
                 _selectedStream.value = info
+            } catch (e: net.mediasniff.android.engine.DownloadEngine.InstagramBlockedException) {
+                if (autoOpenSnifferOnFail) {
+                    showToast("Opening in Sniffer browser to capture stream...")
+                    openUrlInSniffer(e.resolvedUrl, autoOpenOnDetect = true)
+                } else {
+                    _pendingYtDlpInspect.value = PendingYtDlpInspect(e.resolvedUrl, headers, e.message ?: "Instagram blocked link.", isInstagram = true)
+                }
             } catch (e: Exception) {
                 val reason = e.message?.takeIf { it.isNotBlank() } ?: "On-device extractor could not parse this link."
-                if (!StreamFilters.isYouTubeUrl(url)) {
-                    _pendingYtDlpInspect.value = PendingYtDlpInspect(url, headers, reason)
+                val lowerUrl = url.lowercase()
+                val isIg = "instagram.com" in lowerUrl || "instagr.am" in lowerUrl
+                if (autoOpenSnifferOnFail) {
+                    showToast("Opening in Sniffer browser to capture stream...")
+                    openUrlInSniffer(url, autoOpenOnDetect = true)
+                } else if (isIg) {
+                    _pendingYtDlpInspect.value = PendingYtDlpInspect(url, headers, reason, isInstagram = true)
                 } else {
                     val classified = Protocol.classifyError(reason, e)
                     showToast("Could not inspect link: ${classified.message}")
@@ -208,9 +317,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?: 1080
 
         val effectiveVideoUrl = format.directUrl ?: stream.url
-        val effectiveAudioUrl = selectedAudio?.url ?: format.audioUrl ?: stream.audioUrl
-        val isWebPageOnlyUrl = ("instagram.com/" in effectiveVideoUrl.lowercase() ||
-            "instagr.am/" in effectiveVideoUrl.lowercase()) && !effectiveVideoUrl.contains(".mp4")
+        val lowerEffectiveVideo = effectiveVideoUrl.lowercase()
+        val isAdaptiveOrManifest = format.isDash ||
+            ".m3u8" in lowerEffectiveVideo ||
+            ".mpd" in lowerEffectiveVideo ||
+            "master.json" in lowerEffectiveVideo ||
+            stream.type == StreamType.HLS ||
+            stream.type == StreamType.DASH ||
+            stream.type == StreamType.VIMEO
+        val effectiveAudioUrl = if (selectedAudio?.url == "__NONE__") {
+            null
+        } else {
+            selectedAudio?.url
+                ?: format.audioUrl
+                ?: stream.audioUrl
+                ?: if (isAdaptiveOrManifest && !format.isDirect) stream.audioRenditions.firstOrNull()?.url else null
+        }
+        val isWebPageOnlyUrl = ("instagram.com/" in lowerEffectiveVideo ||
+            "instagr.am/" in lowerEffectiveVideo) && !effectiveVideoUrl.contains(".mp4")
 
         val engineMode = when (actionMode) {
             DownloadActionMode.YTDLP -> DownloadEngineMode.YTDLP
@@ -219,7 +343,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     DownloadEngineMode.ON_DEVICE_YOUTUBE
                 isWebPageOnlyUrl ->
                     if (currentSettings.useYtDlpForInstagram) DownloadEngineMode.YTDLP else DownloadEngineMode.ON_DEVICE_MUX
-                ".m3u8" in effectiveVideoUrl.lowercase() || ".mpd" in effectiveVideoUrl.lowercase() ||
+                ".m3u8" in lowerEffectiveVideo || ".mpd" in lowerEffectiveVideo || "master.json" in lowerEffectiveVideo ||
                     stream.type == StreamType.HLS || stream.type == StreamType.DASH ->
                     DownloadEngineMode.ON_DEVICE_HLS_DASH
                 else -> DownloadEngineMode.ON_DEVICE_MUX
@@ -228,18 +352,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 stream.type == StreamType.YOUTUBE || StreamFilters.isYouTubeUrl(stream.url) ->
                     DownloadEngineMode.ON_DEVICE_YOUTUBE
                 isWebPageOnlyUrl -> DownloadEngineMode.YTDLP
-                ".m3u8" in effectiveVideoUrl.lowercase() || ".mpd" in effectiveVideoUrl.lowercase() ||
+                ".m3u8" in lowerEffectiveVideo || ".mpd" in lowerEffectiveVideo || "master.json" in lowerEffectiveVideo ||
                     stream.type == StreamType.HLS || stream.type == StreamType.DASH ->
                     DownloadEngineMode.ON_DEVICE_HLS_DASH
                 format.isDash || (effectiveAudioUrl != null && effectiveAudioUrl != effectiveVideoUrl) ->
                     DownloadEngineMode.ON_DEVICE_MUX
                 stream.type == StreamType.DIRECT || format.isDirect ->
-                    if (currentSettings.preferDirectHttp && !format.isAudioOnly) DownloadEngineMode.DIRECT_HTTP else DownloadEngineMode.YTDLP
+                    DownloadEngineMode.DIRECT_HTTP
                 stream.type == StreamType.INSTAGRAM && format.directUrl != null ->
                     DownloadEngineMode.DIRECT_HTTP
                 stream.type == StreamType.VIMEO && format.directUrl != null ->
                     DownloadEngineMode.DIRECT_HTTP
-                else -> DownloadEngineMode.YTDLP
+                stream.type == StreamType.INSTAGRAM ->
+                    DownloadEngineMode.YTDLP
+                else -> DownloadEngineMode.DIRECT_HTTP
             }
         }
 
@@ -250,6 +376,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             stream.pageUrl
         } else {
             stream.url
+        }
+
+        val fallbackAudioWithVimeo = if (stream.type == StreamType.VIMEO && selectedAudio?.language?.isNotBlank() == true) {
+            stream.directAudioUrls + ("vimeo_aid" to selectedAudio.language)
+        } else {
+            stream.directAudioUrls
         }
 
         val task = DownloadTask(
@@ -266,13 +398,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             directVideoUrl = effectiveVideoUrl,
             directAudioUrl = effectiveAudioUrl,
             fallbackVideoUrls = stream.directVideoUrls,
-            fallbackAudioUrls = stream.directAudioUrls,
+            fallbackAudioUrls = fallbackAudioWithVimeo,
             visitorData = stream.visitorData,
             cachedManifestContent = stream.cachedManifestContent,
             headers = stream.headers,
             useCookies = currentSettings.useWebViewCookies,
             cookieDomainUrl = stream.pageUrl ?: stream.url,
-            thumbnailUrl = stream.thumbnailUrl
+            thumbnailUrl = stream.thumbnailUrl,
+            durationSec = stream.durationSec
         )
 
         DownloadService.enqueue(app, task)
@@ -311,6 +444,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun removeDownload(jobId: String) {
+        DownloadService.dismissNotification(app, jobId)
         app.registry.removeDownload(jobId)
     }
 
@@ -318,8 +452,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.registry.clearCompleted()
     }
 
-    fun clearDetectedStreams() {
-        app.registry.clearDetectedStreams()
+    fun clearDetectedStreams(tabId: String? = null) {
+        if (tabId != null) app.registry.clearDetectedStreams(tabId) else app.registry.clearDetectedStreams()
+    }
+
+    fun setActiveBrowserTab(tabId: String) {
+        app.registry.setActiveTab(tabId)
+    }
+
+    fun removeBrowserTab(tabId: String) {
+        app.registry.removeTab(tabId)
     }
 
     fun openDownloadedFile(context: Context, task: DownloadTask) {
@@ -365,4 +507,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setPreferDirectHttp(enabled: Boolean) = viewModelScope.launch { app.preferences.setPreferDirectHttp(enabled) }
     fun setDesktopUserAgent(enabled: Boolean) = viewModelScope.launch { app.preferences.setDesktopUserAgent(enabled) }
     fun setUseYtDlpForInstagram(enabled: Boolean) = viewModelScope.launch { app.preferences.setUseYtDlpForInstagram(enabled) }
+    fun setAdBlockEnabled(enabled: Boolean) = viewModelScope.launch { app.preferences.setAdBlockEnabled(enabled) }
+    fun setSnifferEnabled(enabled: Boolean) = viewModelScope.launch { app.preferences.setSnifferEnabled(enabled) }
+    fun setBackgroundPlayEnabled(enabled: Boolean) = viewModelScope.launch { app.preferences.setBackgroundPlayEnabled(enabled) }
 }

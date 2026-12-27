@@ -19,6 +19,7 @@ import java.util.Locale
  */
 class MediaSniffBridge(
     private val registry: MediaRegistry,
+    private val tabId: String = "tab_1",
     private val currentPageUrl: () -> String?,
     private val currentPageTitle: () -> String?
 ) {
@@ -28,18 +29,26 @@ class MediaSniffBridge(
             val payload = JSONObject(rawJson)
             val pageUrl = payload.optString("pageUrl").takeIf { it.isNotBlank() } ?: currentPageUrl()
             val rawTitle = payload.optString("pageTitle").takeIf { it.isNotBlank() } ?: currentPageTitle()
+            val pageThumb = payload.optString("pageThumbnail").takeIf { it.startsWith("http", ignoreCase = true) }
+            if (pageThumb != null) registry.onPageThumbnailReceived(pageThumb, tabId = tabId)
             val pageTitle = SmartName.bestDisplayTitle(rawTitle, null, pageUrl)
 
             when (payload.optString("type")) {
                 "MS_SPA_NAVIGATED" -> {
                     val navUrl = payload.optString("url").takeIf { it.isNotBlank() } ?: return
-                    registry.onPageNavigated(navUrl, isFullPageLoad = false)
+                    registry.onPageNavigated(navUrl, isFullPageLoad = false, tabId = tabId)
                 }
-                "MS_MANIFEST_DETECTED" -> handleManifest(payload, pageUrl, pageTitle)
+                "MS_PAGE_THUMBNAIL" -> Unit
+                "MS_BLOCKED_AD" -> registry.incrementBlockedCount()
+                "MS_MEDIA_PLAY_STATE" -> registry.updateMediaPlayState(
+                    playing = payload.optBoolean("playing", false),
+                    title = rawTitle ?: pageTitle
+                )
+                "MS_MANIFEST_DETECTED" -> handleManifest(payload, pageUrl, pageTitle, pageThumb)
                 "MS_YT_RESPONSE" -> handleYouTube(payload, pageUrl, pageTitle)
                 "MS_VIMEO_RESPONSE" -> handleVimeo(payload, pageUrl, pageTitle)
                 "MS_INSTAGRAM_RESPONSE" -> handleInstagram(payload, pageUrl, pageTitle)
-                "MS_DOM_MEDIA" -> handleDomMedia(payload, pageUrl, pageTitle)
+                "MS_DOM_MEDIA" -> handleDomMedia(payload, pageUrl, pageTitle, pageThumb)
                 "MS_DOM_EMBED" -> handleDomEmbed(payload, pageUrl)
                 "MS_GOOGLEVIDEO_URL" -> handleGoogleVideoUrl(payload.optString("url"), pageUrl, pageTitle)
             }
@@ -48,8 +57,9 @@ class MediaSniffBridge(
         }
     }
 
-    private fun handleManifest(payload: JSONObject, pageUrl: String?, pageTitle: String) {
-        val manifestUrl = payload.optString("url").takeIf { it.isNotBlank() } ?: return
+    private fun handleManifest(payload: JSONObject, pageUrl: String?, pageTitle: String, pageThumb: String?) {
+        val rawUrl = payload.optString("url").takeIf { it.isNotBlank() } ?: return
+        val manifestUrl = rawUrl.replace("\\u0026", "&").replace("\\/", "/")
         val content = payload.optString("content").takeIf { it.isNotBlank() && it != "null" }
         val isDash = payload.optString("manifestType").equals("dash", ignoreCase = true) ||
             manifestUrl.contains(".mpd", ignoreCase = true)
@@ -61,8 +71,15 @@ class MediaSniffBridge(
         } ?: false
 
         val type = if (isDash) StreamType.DASH else StreamType.HLS
+        val pageOrigin = pageUrl?.let {
+            runCatching {
+                val u = android.net.Uri.parse(it)
+                if (!u.scheme.isNullOrBlank() && !u.authority.isNullOrBlank()) "${u.scheme}://${u.authority}" else null
+            }.getOrNull()
+        }
         val headers = buildMap {
             if (!pageUrl.isNullOrBlank()) put("Referer", pageUrl)
+            if (!pageOrigin.isNullOrBlank()) put("Origin", pageOrigin)
             put("User-Agent", payload.optString("userAgent").ifBlank {
                 "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
             })
@@ -73,13 +90,15 @@ class MediaSniffBridge(
                 id = Protocol.generateMediaId(type.name.lowercase(Locale.US), manifestUrl),
                 url = manifestUrl,
                 pageUrl = pageUrl,
-                title = pageTitle,
+                title = SmartName.bestDisplayTitle(pageTitle, manifestUrl, pageUrl),
                 type = type,
+                thumbnailUrl = pageThumb,
                 headers = headers,
                 isDrm = isDrm,
                 formats = defaultManifestFormats(isDash)
             ),
-            preloadedManifest = content
+            preloadedManifest = content,
+            tabId = tabId
         )
     }
 
@@ -119,7 +138,8 @@ class MediaSniffBridge(
                 formats = formats,
                 isLive = videoDetails.optBoolean("isLive", false),
                 parsed = true
-            )
+            ),
+            tabId = tabId
         )
     }
 
@@ -140,7 +160,8 @@ class MediaSniffBridge(
             key = key,
             cleanUrl = cleanUrl,
             pageUrl = pageUrl,
-            titleHint = pageTitle
+            titleHint = pageTitle,
+            tabId = tabId
         )
     }
 
@@ -160,11 +181,11 @@ class MediaSniffBridge(
         if (hlsObj != null) {
             val defaultCdn = hlsObj.optString("default_cdn")
             val cdns = hlsObj.optJSONObject("cdns")
-            masterHlsUrl = cdns?.optJSONObject(defaultCdn)?.optString("url")
+            masterHlsUrl = (cdns?.optJSONObject(defaultCdn)?.optString("url")
                 ?.takeIf { it.isNotBlank() }
                 ?: cdns?.keys()?.asSequence()?.firstNotNullOfOrNull { k ->
                     cdns.optJSONObject(k)?.optString("url")?.takeIf { it.isNotBlank() }
-                }
+                })?.replace("\\u0026", "&")?.replace("\\/", "/")
         }
 
         val progArray = files?.optJSONArray("progressive")
@@ -172,7 +193,7 @@ class MediaSniffBridge(
         if (progArray != null) {
             for (i in 0 until progArray.length()) {
                 val p = progArray.optJSONObject(i) ?: continue
-                val u = p.optString("url").takeIf { it.isNotBlank() } ?: continue
+                val u = p.optString("url").takeIf { it.isNotBlank() }?.replace("\\u0026", "&")?.replace("\\/", "/") ?: continue
                 val h = p.optInt("height", 0)
                 val w = p.optInt("width", 0)
                 val label = p.optString("quality").ifBlank { if (h > 0) "${h}p" else "MP4" }
@@ -192,7 +213,10 @@ class MediaSniffBridge(
 
         val targetUrl = masterHlsUrl ?: progFormats.firstOrNull()?.directUrl ?: pageUrl ?: return
         val canonicalId = Protocol.generateMediaId("vimeo", videoId ?: targetUrl)
-        val headers = pageUrl?.let { mapOf("Referer" to it) } ?: emptyMap()
+        val headers = buildMap {
+            put("Referer", if (pageUrl?.contains("vimeo.com") == true) pageUrl else "https://player.vimeo.com/")
+            put("Origin", "https://player.vimeo.com")
+        }
 
         val formats = if (progFormats.isNotEmpty()) {
             progFormats + listOf(
@@ -216,7 +240,8 @@ class MediaSniffBridge(
                 qualityLabel = formats.firstOrNull()?.label ?: "Vimeo",
                 formats = formats,
                 parsed = masterHlsUrl == null && progFormats.isNotEmpty()
-            )
+            ),
+            tabId = tabId
         )
     }
 
@@ -300,31 +325,80 @@ class MediaSniffBridge(
                     shortcode = shortcode,
                     qualityLabel = bestFmt?.label ?: "HD",
                     parsed = finalFormats.isNotEmpty()
-                )
+                ),
+                tabId = tabId
             )
         }
     }
 
-    private fun handleDomMedia(payload: JSONObject, pageUrl: String?, pageTitle: String) {
+    private fun handleDomMedia(payload: JSONObject, pageUrl: String?, pageTitle: String, pageThumb: String?) {
         val mediaUrl = payload.optString("url").takeIf { it.isNotBlank() } ?: return
         if (StreamFilters.isSegmentOrCdnChunk(mediaUrl)) return
         val canonical = StreamFilters.canonicalDirectUrl(mediaUrl)
         val title = SmartName.bestDisplayTitle(payload.optString("title").ifBlank { pageTitle }, canonical, pageUrl)
         val ext = SmartName.inferExtension(canonical, StreamType.DIRECT).removePrefix(".")
+        val thumb = payload.optString("poster").takeIf { it.startsWith("http", ignoreCase = true) } ?: pageThumb
+        val durationSec = payload.optLong("duration", 0L).coerceAtLeast(0L)
+
+        val variantArr = payload.optJSONArray("variants")
+        val domFormats = mutableListOf<FormatOption>()
+        if (variantArr != null && variantArr.length() > 0) {
+            for (i in 0 until variantArr.length()) {
+                val v = variantArr.optJSONObject(i) ?: continue
+                val vu = v.optString("url").takeIf { it.startsWith("http", ignoreCase = true) } ?: continue
+                if (StreamFilters.isSegmentOrCdnChunk(vu)) continue
+                val cleanVu = StreamFilters.canonicalDirectUrl(vu)
+                val vExt = SmartName.inferExtension(cleanVu, StreamType.DIRECT).removePrefix(".")
+                val vh = v.optInt("height", 0)
+                val vLabel = v.optString("label").takeIf { it.isNotBlank() }
+                    ?: if (vh > 0) "${vh}p ($vExt)" else "Direct ($vExt)"
+                domFormats += FormatOption(
+                    id = "dom_${vh}_$i",
+                    label = vLabel,
+                    selector = "best",
+                    height = vh,
+                    ext = vExt,
+                    isDirect = true,
+                    directUrl = cleanVu
+                )
+            }
+        }
+        val isAudioPayload = payload.optBoolean("isAudio", false) ||
+            mediaUrl.contains("mime=audio", ignoreCase = true) ||
+            mediaUrl.contains("type=audio", ignoreCase = true) ||
+            Regex("""\.(m4a|mp3|aac|opus|ogg|wav|flac)(\?|#|$)""", RegexOption.IGNORE_CASE).containsMatchIn(mediaUrl) ||
+            Regex("""(/|_|-)(audio|aud)(/|_|-|\.|=|\?)""", RegexOption.IGNORE_CASE).containsMatchIn(mediaUrl)
+
+        val finalFormats = if (isAudioPayload) {
+            val aExt = if (ext in listOf("m4a", "mp3", "aac", "opus", "ogg", "wav", "flac")) ext else "m4a"
+            listOf(FormatOption("audio_$aExt", "Audio Only (${aExt.uppercase()})", "bestaudio/best", ext = aExt, isAudioOnly = true, directUrl = canonical))
+        } else {
+            domFormats
+                .distinctBy { StreamFilters.getBaseUrl(it.directUrl.orEmpty()) }
+                .sortedByDescending { it.height }
+                .ifEmpty {
+                    listOf(FormatOption("direct", "Direct File ($ext)", "best", ext = ext, isDirect = true, directUrl = canonical))
+                }
+        }
+
+        val targetUrl = finalFormats.first().directUrl ?: canonical
         registry.upsertStream(
             DetectedStream(
-                id = Protocol.generateMediaId("direct", canonical),
-                url = canonical,
+                id = Protocol.generateMediaId("direct", targetUrl),
+                url = targetUrl,
                 pageUrl = pageUrl,
                 title = title,
                 type = StreamType.DIRECT,
+                thumbnailUrl = thumb,
+                durationSec = durationSec,
                 headers = pageUrl?.let { mapOf("Referer" to it) } ?: emptyMap(),
-                qualityLabel = ext.uppercase(Locale.US),
-                formats = listOf(
-                    FormatOption("direct", "Direct File ($ext)", "best", ext = ext, isDirect = true, directUrl = canonical)
-                ),
+                qualityLabel = if (isAudioPayload) "Audio" else finalFormats.first().label,
+                formats = finalFormats,
+                audioRenditions = if (isAudioPayload) listOf(AudioOption("dom_aud", title, targetUrl)) else emptyList(),
+                audioUrl = if (isAudioPayload) targetUrl else null,
                 parsed = true
-            )
+            ),
+            tabId = tabId
         )
     }
 
@@ -343,7 +417,8 @@ class MediaSniffBridge(
                 thumbnailUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
                 youtubeId = videoId,
                 formats = defaultYouTubeFormats()
-            )
+            ),
+            tabId = tabId
         )
     }
 

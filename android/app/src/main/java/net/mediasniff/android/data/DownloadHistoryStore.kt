@@ -64,7 +64,9 @@ class DownloadHistoryStore(context: Context) {
         put("outputPathLabel", outputPathLabel ?: JSONObject.NULL)
         put("errorMessage", errorMessage ?: JSONObject.NULL)
         put("errorType", errorType?.name ?: JSONObject.NULL)
+        put("canOfferYtDlpFallback", canOfferYtDlpFallback)
         put("thumbnailUrl", thumbnailUrl ?: JSONObject.NULL)
+        put("durationSec", durationSec)
         put("fileSizeBytes", fileSizeBytes)
         put("createdAt", createdAt)
         put("completedAt", completedAt ?: JSONObject.NULL)
@@ -92,7 +94,9 @@ class DownloadHistoryStore(context: Context) {
             outputPathLabel = optString("outputPathLabel").takeIf { it.isNotBlank() && it != "null" },
             errorMessage = optString("errorMessage").takeIf { it.isNotBlank() && it != "null" },
             errorType = errTypeName?.let { runCatching { ErrorType.valueOf(it) }.getOrNull() },
+            canOfferYtDlpFallback = optBoolean("canOfferYtDlpFallback", false),
             thumbnailUrl = optString("thumbnailUrl").takeIf { it.isNotBlank() && it != "null" },
+            durationSec = optLong("durationSec", 0L),
             fileSizeBytes = optLong("fileSizeBytes", 0L),
             createdAt = optLong("createdAt", 0L),
             completedAt = if (isNull("completedAt")) null else optLong("completedAt")

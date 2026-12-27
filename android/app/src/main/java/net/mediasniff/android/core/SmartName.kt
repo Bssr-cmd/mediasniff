@@ -5,7 +5,7 @@ import java.net.URLDecoder
 import java.util.Locale
 
 /**
- * Port of lib/smartname.js + service-worker.js extractFilename() —
+ * Port of lib/smartname.js + popup.js getSmartName() —
  * produces clean, human-readable titles and valid Android filenames across all sites.
  */
 object SmartName {
@@ -17,26 +17,51 @@ object SmartName {
         RegexOption.IGNORE_CASE
     )
     private val WATCH_SUFFIX = Regex("""\s*[-–—|]\s*(Watch|Official).*$""", RegexOption.IGNORE_CASE)
-    private val GENERIC_TITLES = setOf("", "untitled", "video", "audio", "hls", "dash", "direct", "instagram", "reel", "reels")
+    private val GENERIC_STREAM_STEM = Regex(
+        """^(?:master|index|playlist|chunklist|manifest|video|audio|media|stream|videoplayback|\d+p|\d+k)(?:\.(?:m3u8|mpd|ts|mp4|webm|m4s|m4a))?$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val GENERIC_TITLES = setOf(
+        "", "untitled", "video", "audio", "hls", "dash", "direct",
+        "instagram", "reel", "reels", "live video stream", "hls video",
+        "dash video", "media", "download", "youtube", "vimeo"
+    )
     private val EXT_REGEX = Regex("""\.(mp4|webm|mkv|avi|mov|mp3|m4a|aac|ogg|flac)(\?|#|$)""", RegexOption.IGNORE_CASE)
 
     fun isGenericTitle(title: String?): Boolean {
-        val t = title?.trim()?.lowercase(Locale.US).orEmpty()
+        val raw = title?.trim().orEmpty()
+        val t = raw.lowercase(Locale.US)
         if (t in GENERIC_TITLES) return true
-        // Hostname-only titles like "openai.com" or "instagram.com"
-        if (Regex("""^[a-z0-9.-]+\.[a-z]{2,6}$""").matches(t)) return true
+        if (t.startsWith("http://") || t.startsWith("https://") || t.startsWith("about:")) return true
+        if (GENERIC_STREAM_STEM.matches(t)) return true
+        // Hostname-only titles like "openai.com" or "www.instagram.com/reel/..."
+        if (Regex("""^(?:www\.|m\.)?[a-z0-9.-]+\.[a-z]{2,6}(?:/.*)?$""").matches(t)) return true
+        // Placeholder "<host> Video"
+        if (t.endsWith(" video") && "." in t.substringBefore(" video")) return true
         return false
     }
 
     fun cleanTitle(title: String?): String {
         if (title.isNullOrBlank()) return ""
-        return title
+        val raw = title.trim()
+        // Reject raw URLs emitted by WebView before <title> parses
+        if (raw.startsWith("http://", ignoreCase = true) ||
+            raw.startsWith("https://", ignoreCase = true) ||
+            raw.startsWith("about:", ignoreCase = true)
+        ) {
+            return ""
+        }
+        return raw
             .replace("\r", " ")
             .replace("\n", " ")
-            .replace(Regex("""\s+"""), " ")
-            .replace(Regex("""^\(\d+\)\s*"""), "") // Strip notification counts like "(2) Video Title"
+            .replace(Regex("""^\(\d+\)\s*"""), "")
             .replace(SITE_SUFFIX, "")
             .replace(WATCH_SUFFIX, "")
+            // Strip leading domain prefix like "web.classplusapp.com/"
+            .replace(Regex("""^(?:https?://)?(?:[a-z0-9-]+\.)+[a-z]{2,6}(?:/|\s+|$)""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""[/\\_]+"""), " ")
+            .replace(INVALID_CHARS, "")
+            .replace(Regex("""\s+"""), " ")
             .trim()
             .take(120)
     }
@@ -45,22 +70,19 @@ object SmartName {
         if (url.isNullOrBlank()) return ""
         return try {
             val uri = Uri.parse(url)
-            val lastSeg = uri.lastPathSegment.orEmpty()
-            val decoded = runCatching { URLDecoder.decode(lastSeg, "UTF-8") }.getOrDefault(lastSeg)
-            val stem = decoded.substringBeforeLast('.').replace('_', ' ').replace('-', ' ').trim()
-            // Ignore opaque hashes/UUIDs/playlist names
-            if (stem.length in 3..80 &&
-                !stem.equals("playlist", ignoreCase = true) &&
-                !stem.equals("master", ignoreCase = true) &&
-                !stem.equals("index", ignoreCase = true) &&
-                !stem.equals("manifest", ignoreCase = true) &&
-                !stem.equals("videoplayback", ignoreCase = true) &&
-                !Regex("""^[a-f0-9-]{20,}$""", RegexOption.IGNORE_CASE).matches(stem)
-            ) {
-                stem
-            } else {
-                ""
+            val segments = uri.pathSegments.orEmpty()
+            for (seg in segments.asReversed()) {
+                val decoded = runCatching { URLDecoder.decode(seg, "UTF-8") }.getOrDefault(seg)
+                val stem = decoded.substringBeforeLast('.').replace('_', ' ').replace('-', ' ').trim()
+                if (stem.length in 3..80 &&
+                    !GENERIC_STREAM_STEM.matches(stem) &&
+                    !Regex("""^[a-f0-9-]{16,}$""", RegexOption.IGNORE_CASE).matches(stem) &&
+                    !Regex("""^\d+$""").matches(stem)
+                ) {
+                    return stem
+                }
             }
+            ""
         } catch (_: Exception) {
             ""
         }
@@ -74,7 +96,7 @@ object SmartName {
         val pagePathTitle = extractTitleFromUrl(pageUrl)
         if (pagePathTitle.isNotBlank()) return pagePathTitle
         val host = hostname(pageUrl ?: mediaUrl)
-        return if (host.isNotBlank()) "$host Video" else "Video"
+        return if (host.isNotBlank()) "${host.replaceFirstChar { it.uppercase() }} Video" else "Video"
     }
 
     fun inferExtension(url: String, streamType: StreamType, mimeType: String? = null, audioOnly: Boolean = false): String {
