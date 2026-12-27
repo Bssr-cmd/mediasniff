@@ -195,7 +195,8 @@ html, body {
 .badge.video { background: var(--bg-tertiary); color: var(--text-secondary); }
 .badge.audio { background: rgba(245,158,11,0.1); color: var(--warning); }
 .badge.subtitle { background: rgba(16,185,129,0.1); color: var(--success); }
-.badge.drm { background: rgba(239,68,68,0.1); color: var(--danger); }
+.badge.drm { background: rgba(239,68,68,0.12); color: var(--danger); }
+.badge.unknown { background: rgba(245,158,11,0.14); color: #b45309; }
 .badge.size, .badge.duration, .badge.segments { background: var(--bg-secondary); border: 1px solid var(--border); color: var(--text-secondary); }
 
 /* Buttons */
@@ -247,9 +248,11 @@ html, body {
 .footer { padding: 12px; text-align: center; border-top: 1px solid var(--border); font-size: 11px; color: var(--text-muted); background: var(--bg-secondary); }
 .toast {
   position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%) translateY(40px);
-  background: var(--text-primary); color: white; padding: 8px 16px; border-radius: 20px;
+  background: var(--text-primary); color: white; padding: 8px 14px; border-radius: 14px;
   font-size: 12px; font-weight: 500; opacity: 0; pointer-events: none; transition: 0.3s ease;
-  box-shadow: var(--shadow-md); z-index: 100; white-space: nowrap;
+  box-shadow: var(--shadow-md); z-index: 100;
+  max-width: calc(100% - 24px); white-space: normal; text-align: center; word-break: break-word;
+  line-height: 1.35;
 }
 .toast.visible { transform: translateX(-50%) translateY(0); opacity: 1; }
 

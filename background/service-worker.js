@@ -4,6 +4,7 @@
  */
 import { HLSParser } from '../lib/hls-parser.js';
 import { DASHParser } from '../lib/dash-parser.js';
+import { MediaEligibilityDetector } from '../lib/media-eligibility.js';
 import { MSG_TYPE, generateMediaId, ERROR_TYPE, classifyError } from '../shared/protocol.js';
 
 export const MEDIA_SNIFF_BUILD = 'YT-AUDIO-FIX-2026-09-14-01';
@@ -1334,13 +1335,16 @@ async function parseHLSManifest(item, content, url, tabId = null) {
       height: v.height,
       codecs: v.codecs,
       label: v.label,
+      audioGroup: v.audioGroup || null,
       segments: v.segments || null,
       initUrl: v.initSegment || null
     }));
     item.audioRenditions = (parsed.audioTracks || parsed.audioRenditions || []).map(a => ({
       url: a.uri || a.url,
+      groupId: a.groupId || null,
       name: a.name,
       language: a.language,
+      codecs: a.codecs || null,
       isDefault: a.isDefault,
       segments: a.segments || null,
       initUrl: a.initSegment || null
@@ -1352,7 +1356,11 @@ async function parseHLSManifest(item, content, url, tabId = null) {
     }));
     item.quality = item.variants.length > 0 ? item.variants[0].label : null;
     item.isLive = false;
+    item.isProtected = Boolean(item.isProtected || parsed.isProtected);
+    item.isEncrypted = Boolean(item.isEncrypted || parsed.isEncrypted || parsed.isProtected);
+    if (parsed.encryptionMethod) item.encryptionMethod = parsed.encryptionMethod;
     item.parsed = true;
+    item.eligibility = MediaEligibilityDetector.classify(item, parsed);
 
     // Deduplicate: If any standalone media cards already exist in this tab that are child variants of this master playlist, remove them!
     if (tabId) {
@@ -1371,11 +1379,14 @@ async function parseHLSManifest(item, content, url, tabId = null) {
     item.segmentCount = parsed.segmentCount;
     item.totalDuration = parsed.totalDuration;
     item.isLive = parsed.isLive;
-    item.isEncrypted = parsed.isEncrypted;
+    item.isProtected = Boolean(item.isProtected || parsed.isProtected);
+    item.isEncrypted = Boolean(parsed.isEncrypted || parsed.isProtected);
+    if (parsed.encryptionMethod) item.encryptionMethod = parsed.encryptionMethod;
     item.quality = `${parsed.segmentCount} segments · ${formatDuration(parsed.totalDuration)}`;
     item.segments = parsed.segments;
     item.initUrl = parsed.initSegment || null;
     item.parsed = true;
+    item.eligibility = MediaEligibilityDetector.classify(item, parsed);
 
     // Deduplicate token refreshes: if another media item in this tab already has the identical segment count & duration
     if (tabId && item.totalDuration > 0 && item.segmentCount > 0) {
@@ -1496,8 +1507,13 @@ async function parseDASHManifest(item, content, url) {
 
   item.totalDuration = parsed.totalDuration;
   item.isLive = parsed.isLive;
+  item.isProtected = Boolean(item.isProtected || parsed.isProtected);
+  item.isEncrypted = Boolean(item.isEncrypted || parsed.isProtected);
   if (parsed.periods && parsed.periods.length > 0) {
-    const period = parsed.periods[0];
+    // Prefer the longest non-empty Period (avoids selecting a short pre-roll ad Period on multi-period DASH MPDs)
+    const period = parsed.periods.length === 1
+      ? parsed.periods[0]
+      : [...parsed.periods].sort((a, b) => (b.duration || 0) - (a.duration || 0))[0];
     // Video variants
     if (period.videoSets && period.videoSets.length > 0) {
       for (const vs of period.videoSets) {
@@ -1521,6 +1537,7 @@ async function parseDASHManifest(item, content, url) {
     // Audio renditions
     if (period.audioSets && period.audioSets.length > 0) {
       for (const as of period.audioSets) {
+        item.isEncrypted = item.isEncrypted || as.isEncrypted;
         for (const rep of as.representations) {
           item.audioRenditions.push({
             url: rep.baseUrl,
@@ -1551,6 +1568,8 @@ async function parseDASHManifest(item, content, url) {
     }
     item.quality = item.variants.length > 0 ? item.variants[0].label : `DASH · ${formatDuration(item.totalDuration)}`;
   }
+  item.parsed = true;
+  item.eligibility = MediaEligibilityDetector.classify(item, parsed);
 }
 // ─── Content Script Messages ────────────────────────────────────────
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -1564,6 +1583,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             tabMedia = await restoreTabMedia(tabId);
           }
           let items = tabMedia ? Array.from(tabMedia.values()) : [];
+          for (const it of items) {
+            if (it && !it.eligibility) {
+              it.eligibility = MediaEligibilityDetector.classify(it);
+            }
+          }
           try {
             const tab = await chrome.tabs.get(tabId);
             const activeYtId = tab?.url ? getActiveYouTubeVideoId(tab.url) : null;
@@ -2350,6 +2374,116 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     })();
     return true;
   }
+  if (message.type === 'CLEAR_DOWNLOAD_HEADERS') {
+    (async () => {
+      await clearDownloadHeadersRule();
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+  // Prepare Stream-to-Disk download: sync mediaRegistry item, set DNR headers, pre-fetch missing playlists
+  if (message.type === 'PREPARE_STREAM_TO_DISK') {
+    const { itemId, tabId, qualityIndex = 0, audioIndex = 0 } = message;
+    (async () => {
+      try {
+        let item = null;
+        if (tabId && mediaRegistry.has(tabId)) {
+          item = mediaRegistry.get(tabId).get(itemId) || null;
+        }
+        if (!item) {
+          for (const tabMedia of mediaRegistry.values()) {
+            if (tabMedia.has(itemId)) {
+              item = tabMedia.get(itemId);
+              break;
+            }
+          }
+        }
+        if (!item) {
+          sendResponse({ success: false, error: 'Media item not found' });
+          return;
+        }
+
+        // Clone so we don't mutate registry objects unexpectedly
+        item = JSON.parse(JSON.stringify(item));
+        const referer = item.referer || null;
+        const selectedVariant = item.variants?.[qualityIndex] || item.variants?.[0] || null;
+        const selectedAudio = item.audioRenditions?.[audioIndex] || item.audioRenditions?.[0] || null;
+        const involvedUrls = [item.url, selectedVariant?.url || selectedVariant?.uri, selectedAudio?.url || selectedAudio?.uri].filter(Boolean);
+
+        if (referer) {
+          await setDownloadHeadersRule(item.url || selectedVariant?.url, referer, involvedUrls);
+        }
+
+        if (selectedVariant && (!selectedVariant.segments || selectedVariant.segments.length === 0)) {
+          for (const mediaMap of mediaRegistry.values()) {
+            for (const existingItem of mediaMap.values()) {
+              if (existingItem.segments?.length > 0) {
+                const vUrl = selectedVariant.url || selectedVariant.uri;
+                const urlMatches = existingItem.url === vUrl ||
+                  getBaseUrl(existingItem.url) === getBaseUrl(vUrl) ||
+                  (vUrl && existingItem.url.includes(vUrl.split('?')[0]));
+                if (urlMatches) {
+                  selectedVariant.segments = existingItem.segments;
+                  selectedVariant.initUrl = existingItem.initUrl;
+                  break;
+                }
+              }
+            }
+            if (selectedVariant.segments?.length > 0) break;
+          }
+        }
+
+        const vTarget = selectedVariant?.url || selectedVariant?.uri;
+        if (selectedVariant && (!selectedVariant.segments || selectedVariant.segments.length === 0) && vTarget) {
+          try {
+            const vContent = await fetchManifest(vTarget, referer);
+            const vParsed = HLSParser.parse(vContent, vTarget);
+            if (vParsed.segments?.length > 0) {
+              selectedVariant.segments = vParsed.segments;
+              selectedVariant.initUrl = vParsed.initSegment || null;
+            } else if (vParsed.variants?.length > 0) {
+              const vSubUrl = vParsed.variants[0].url || vParsed.variants[0].uri;
+              const vSubContent = await fetchManifest(vSubUrl, referer);
+              const vSubParsed = HLSParser.parse(vSubContent, vSubUrl);
+              if (vSubParsed.segments?.length > 0) {
+                selectedVariant.segments = vSubParsed.segments;
+                selectedVariant.initUrl = vSubParsed.initSegment || null;
+              }
+            }
+          } catch (e) {
+            console.warn('[MediaSniff] Failed pre-fetching video variant for Stream-to-Disk:', e.message);
+          }
+        }
+
+        const aTarget = selectedAudio?.url || selectedAudio?.uri;
+        if (selectedAudio && aTarget && (!selectedAudio.segments || selectedAudio.segments.length === 0 || !selectedAudio.initUrl)) {
+          try {
+            const aContent = await fetchManifest(aTarget, referer);
+            const aParsed = HLSParser.parse(aContent, aTarget);
+            if (aParsed.segments?.length > 0) {
+              selectedAudio.segments = aParsed.segments;
+              selectedAudio.initUrl = aParsed.initSegment || null;
+            } else if (aParsed.variants?.length > 0) {
+              const aSubUrl = aParsed.variants[0].url || aParsed.variants[0].uri;
+              const aSubContent = await fetchManifest(aSubUrl, referer);
+              const aSubParsed = HLSParser.parse(aSubContent, aSubUrl);
+              if (aSubParsed.segments?.length > 0) {
+                selectedAudio.segments = aSubParsed.segments;
+                selectedAudio.initUrl = aSubParsed.initSegment || null;
+              }
+            }
+          } catch (e) {
+            console.warn('[MediaSniff] Failed pre-fetching audio rendition for Stream-to-Disk:', e.message);
+          }
+        }
+
+        sendResponse({ success: true, item, referer });
+      } catch (err) {
+        sendResponse({ success: false, error: err.message });
+      }
+    })();
+    return true;
+  }
   // Start background download (opens offscreen document and delegates task)
   if (message.type === 'START_DOWNLOAD') {
     let { itemId, item, downloadType, options } = message;
@@ -2598,7 +2732,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       //    ├─ Native available → native yt-dlp
       //    └─ Native unavailable → existing browser pipeline
       const isInstagram = item.source === 'instagram' || (item.url && (item.url.includes('instagram.com') || item.url.includes('cdninstagram.com')));
-      const isYouTube = downloadType !== 'mux' && (downloadType === 'youtube' || (downloadType === 'ytdlp' && !isInstagram) || item.source === 'youtube' || (item.url && (item.url.includes('youtube.com') || item.url.includes('googlevideo.com'))));
+      const isYouTubeItem = item.source === 'youtube' || (item.url && (item.url.includes('youtube.com') || item.url.includes('googlevideo.com')));
+      const isYouTube = downloadType !== 'mux' && (downloadType === 'youtube' || isYouTubeItem);
       const isYtDlp = downloadType === 'ytdlp';
 
       // 2. Authenticated / Native-Required HLS / DASH:
@@ -2611,11 +2746,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         item.requiresNative
       );
 
-      if ((isYouTube && !options?.forceMux) || isAuthStream || (isInstagram && isYtDlp)) {
+      if ((isYouTube && !options?.forceMux) || isAuthStream || isYtDlp) {
         const isNativeAvailable = await nativeBridge.connect();
 
         if (isNativeAvailable) {
-          let targetUrl = item.streamType === 'direct' ? item.url : (item.masterUrl || item.pageUrl || item.url);
+          let targetUrl = item.streamType === 'direct' ? item.url : (item.masterUrl || item.url || item.pageUrl);
           if (isInstagram) {
             targetUrl = item.pageUrl || (item.shortcode ? `https://www.instagram.com/reel/${item.shortcode}/` : item.url);
           } else if (isYouTube) {

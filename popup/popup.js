@@ -392,8 +392,9 @@ function createMediaCard(item) {
   const iconClass = item.type === 'audio' ? 'audio' : item.type === 'subtitle' ? 'subtitle' : '';
   const iconSvg = ICONS[item.type] || ICONS.video;
 
-  const isDrm = !!(item.isEncrypted || item.isProtected);
-  const lockIcon = isDrm ? '🔒 ' : '';
+  const eligibility = getItemEligibility(item);
+  const isDrm = eligibility.state === 'DRM_PROTECTED';
+  const isUnknown = eligibility.state === 'UNKNOWN';
 
   const thumbUrl = item.thumbnail || (item.source === 'youtube' && item.youtubeId ? `https://i.ytimg.com/vi/${item.youtubeId}/hqdefault.jpg` : pageThumbnail);
 
@@ -419,7 +420,8 @@ function createMediaCard(item) {
       ${item.sizeLabel && item.sizeLabel !== 'Unknown' && item.sizeLabel.toUpperCase() !== item.streamType?.toUpperCase() && item.sizeLabel.toUpperCase() !== item.type?.toUpperCase() && item.sizeLabel.toUpperCase() !== item.source?.toUpperCase() ? `<span class="badge size">${item.sizeLabel}</span>` : ''}
       ${item.totalDuration ? `<span class="badge duration">${formatDuration(item.totalDuration)}</span>` : ''}
       ${item.segmentCount > 0 ? `<span class="badge segments">${item.segmentCount} segs</span>` : ''}
-      ${isDrm ? `<span class="badge drm">${lockIcon}DRM</span>` : ''}
+      ${isDrm ? `<span class="badge drm" title="${escHtml(eligibility.warning || 'DRM-protected stream')}">⚠️ DRM</span>` : ''}
+      ${isUnknown ? `<span class="badge unknown" title="${escHtml(eligibility.warning || 'Unknown protection status')}">⚠️ UNKNOWN</span>` : ''}
       ${item.subtitleTracks?.length > 0 ? `<span class="badge subtitle">CC</span>` : ''}
       ${item.isLive ? `<span class="badge live">● LIVE</span>` : ''}
     </div>`;
@@ -620,9 +622,14 @@ function createMediaCard(item) {
   const streamToDiskBtn = card.querySelector(`#streamToDisk-${item.id}`);
   if (streamToDiskBtn) {
     streamToDiskBtn.addEventListener('click', () => {
+      const eligibility = getItemEligibility(item);
+      if (eligibility.showWarning) {
+        showToast(`⚠️ ${eligibility.warning}`);
+      }
       const filename = getSmartName(item);
       const qualityIdx = document.getElementById(`quality-${item.id}`)?.value || '0';
-      const url = chrome.runtime.getURL(`downloader.html?itemId=${item.id}&tabId=${currentTabId}&filename=${encodeURIComponent(filename)}&qualityIndex=${qualityIdx}`);
+      const audioIdx = document.getElementById(`audio-${item.id}`)?.value || '0';
+      const url = chrome.runtime.getURL(`downloader.html?itemId=${item.id}&tabId=${currentTabId}&filename=${encodeURIComponent(filename)}&qualityIndex=${qualityIdx}&audioIndex=${audioIdx}`);
       chrome.tabs.create({ url });
     });
   }
@@ -841,10 +848,45 @@ function setCardDownloadStarting(itemId, label = 'Starting download...') {
   if (statusEl) statusEl.textContent = label;
 }
 
+function getItemEligibility(item) {
+  if (item?.eligibility && item.eligibility.state) {
+    return item.eligibility;
+  }
+  const method = String(item?.encryptionMethod || '').toUpperCase();
+  const isDrm = Boolean(
+    item?.isProtected ||
+    method.includes('SAMPLE-AES') ||
+    method.includes('CENC') ||
+    method.includes('WIDEVINE') ||
+    method.includes('PLAYREADY') ||
+    method.includes('FAIRPLAY')
+  );
+  if (isDrm) {
+    return {
+      state: 'DRM_PROTECTED',
+      allowDownload: true,
+      showWarning: true,
+      warning: 'DRM-protected stream — download allowed with caution; output may be encrypted.'
+    };
+  }
+  const isStream = item?.streamType === 'hls' || item?.streamType === 'dash' || item?.streamType === 'mux';
+  if (item?.isEncrypted || (isStream && !item?.parsed)) {
+    return {
+      state: 'UNKNOWN',
+      allowDownload: true,
+      showWarning: true,
+      warning: item?.isEncrypted
+        ? 'Encrypted stream (key/protection unverified) — download allowed with caution.'
+        : 'Protection status unverified — download allowed with caution.'
+    };
+  }
+  return { state: 'CLEAR', allowDownload: true, showWarning: false, warning: null };
+}
+
 async function handleDownload(item) {
-  if (item.isEncrypted) {
-    showToast('Cannot download DRM-protected content');
-    return;
+  const eligibility = getItemEligibility(item);
+  if (eligibility.showWarning) {
+    showToast(`⚠️ ${eligibility.warning}`);
   }
 
   // YouTube videos — use dedicated background YouTube pipeline
@@ -979,9 +1021,9 @@ async function handleYouTubeMux(item) {
 }
 
 async function handleMuxDownload(item) {
-  if (item.isEncrypted) {
-    showToast('Cannot download DRM-protected content');
-    return;
+  const eligibility = getItemEligibility(item);
+  if (eligibility.showWarning) {
+    showToast(`⚠️ ${eligibility.warning}`);
   }
 
   // YouTube items — route through dedicated YouTube muxing pipeline

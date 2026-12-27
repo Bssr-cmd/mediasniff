@@ -3,6 +3,7 @@ import { Transmuxer } from '../lib/transmuxer.js';
 import { WASMMuxer } from '../lib/muxer.js';
 import { TSToMP4Converter } from '../lib/ts-converter.js';
 import { YouTubeDownloader } from '../lib/youtube-downloader.js';
+import { MediaEligibilityDetector, StreamValidator } from '../lib/media-eligibility.js';
 
 export const MEDIA_SNIFF_BUILD = 'YT-AUDIO-FIX-2026-09-14-01';
 console.log('[MediaSniff Offscreen] Build:', MEDIA_SNIFF_BUILD);
@@ -134,7 +135,13 @@ class DownloadTask {
         this.reportStatus('cancelled', 'Cancelled');
       } else {
         console.error('[MediaSniff Offscreen] Download error:', err);
-        this.reportStatus('failed', 'Error: ' + err.message);
+        let msg = err?.message || String(err);
+        if (err?.name === 'NotReadableError' || /could not be read.*permission problems/i.test(msg)) {
+          msg = 'Browser Blob read failed (stream may exceed in-browser Blob/memory limits). Try "yt-dlp" or "Stream to Disk".';
+        } else if (err instanceof RangeError || /array buffer allocation failed|out of memory/i.test(msg)) {
+          msg = 'Stream is too large for in-browser memory muxing. Try "yt-dlp" or "Stream to Disk".';
+        }
+        this.reportStatus('failed', 'Error: ' + msg);
       }
     } finally {
       activeDownloads.delete(this.itemId);
@@ -258,14 +265,14 @@ class DownloadTask {
       // through WASMMuxer for correct box-level assembly.
       this.reportProgress(92, 'Building MP4 container...', '');
       try {
-        const rawBlob = Transmuxer.merge(result.init, result.segments);
-        const rawBuffer = await rawBlob.arrayBuffer();
+        let rawBuffer = Transmuxer.mergeToArrayBuffer(result.init, result.segments);
         // Route through WASMMuxer which handles fMP4 box-level assembly
         // properly (moov merging, track IDs, fragment ordering)
         finalBlob = await WASMMuxer.mux(rawBuffer, null, (progress) => {
           const overall = Math.round(92 + progress * 0.06);
           this.reportProgress(overall, 'Building MP4 container...', '');
         });
+        rawBuffer = null;
       } catch (muxErr) {
         console.warn('[MediaSniff Offscreen] WASMMuxer failed, using direct merge:', muxErr.message);
         // Fallback: direct concatenation (init + segments) should still
@@ -300,7 +307,7 @@ class DownloadTask {
       this.reportProgress(10, 'Downloading video track...', '');
       const respV = await fetch(videoUrl, { signal: this.abortController?.signal });
       if (!respV.ok) throw new Error(`Failed to download video track: ${respV.status}`);
-      const videoBuffer = await respV.arrayBuffer();
+      let videoBuffer = await respV.arrayBuffer();
 
       // Content sniffing: verify videoBuffer is not an HLS playlist starting with #EXTM3U
       const headerStr = new TextDecoder('utf-8').decode(new Uint8Array(videoBuffer.slice(0, 15)));
@@ -326,12 +333,13 @@ class DownloadTask {
         }
 
         this.reportProgress(80, 'Muxing tracks (WASM)...', '');
-        const muxedBlob = await WASMMuxer.mux(videoBuffer, audioBuffer, (progress) => {
+        const muxedBuf = await WASMMuxer.muxToArrayBuffer(videoBuffer, audioBuffer, (progress) => {
           const overall = Math.round(80 + progress * 0.15);
           this.reportProgress(overall, 'Muxing tracks (WASM)...', '');
         });
+        videoBuffer = null;
+        audioBuffer = null;
 
-        const muxedBuf = await muxedBlob.arrayBuffer();
         const val = WASMMuxer.validateMP4(new Uint8Array(muxedBuf), !!audioRendition);
         if (!val.valid) {
           throw new Error(`Generated MP4 validation failed: ${val.error}`);
@@ -376,8 +384,30 @@ class DownloadTask {
     });
     videoDownloader.abortController = this.abortController;
     let videoResult = await videoDownloader.downloadAll(videoSegments, videoInitUrl);
-    const videoBuffer = await Transmuxer.merge(videoResult.init, videoResult.segments).arrayBuffer();
-    videoResult = null;
+    const vFragCheck = StreamValidator.validateFragments(videoSegments, videoResult.segments, 'video');
+    if (!vFragCheck.valid) {
+      throw new Error(vFragCheck.error);
+    }
+    let drmDetected = false;
+    if (videoResult.init) {
+      const vInitCheck = StreamValidator.validateInitSegment(videoResult.init);
+      if (!vInitCheck.valid) {
+        console.warn('[MediaSniff Offscreen] Video init segment warning:', vInitCheck.error);
+      } else if (vInitCheck.protectionBoxes.length > 0) {
+        drmDetected = true;
+        console.warn('[MediaSniff Offscreen] DRM protection boxes detected in video init:', vInitCheck.protectionBoxes);
+      }
+    }
+    const codecCheck = StreamValidator.validateCodecCompatibility(videoVariant?.codecs || '', audioRendition?.codecs || '', 'mp4');
+    if (codecCheck.warnings.length > 0) {
+      console.warn('[MediaSniff Offscreen] Track codec warning:', codecCheck.warnings.join(' '));
+    }
+    const videoDetectedFmt = Transmuxer.detectFormat(videoResult.init, videoResult.segments[0]);
+    let videoBuffer = null;
+    if (videoDetectedFmt !== 'ts') {
+      videoBuffer = Transmuxer.mergeToArrayBuffer(videoResult.init, videoResult.segments);
+      videoResult = null;
+    }
     // 2. Download audio
     this.reportProgress(40, 'Downloading audio...', '');
     let audioSegments = audioRendition?.segments;
@@ -486,20 +516,71 @@ class DownloadTask {
       throw new Error('Audio initialization segment URL (EXT-X-MAP) is required but missing from fMP4/CMAF audio playlist.');
     }
 
+    let audioResult = null;
     let audioBuffer = null;
     if (audioSegments && audioSegments.length > 0) {
-      let audioResult = await audioDownloader.downloadAll(audioSegments, isFmp4 ? audioInitUrl : null, preloadedFirstSegment);
+      audioResult = await audioDownloader.downloadAll(audioSegments, isFmp4 ? audioInitUrl : null, preloadedFirstSegment);
+      const aFragCheck = StreamValidator.validateFragments(audioSegments, audioResult.segments, 'audio');
+      if (!aFragCheck.valid) {
+        throw new Error(aFragCheck.error);
+      }
+      if (audioResult.init) {
+        const aInitCheck = StreamValidator.validateInitSegment(audioResult.init);
+        if (!aInitCheck.valid) {
+          console.warn('[MediaSniff Offscreen] Audio init segment warning:', aInitCheck.error);
+        } else if (aInitCheck.protectionBoxes.length > 0) {
+          drmDetected = true;
+          console.warn('[MediaSniff Offscreen] DRM protection boxes detected in audio init:', aInitCheck.protectionBoxes);
+        }
+      }
 
       // For fMP4/CMAF audio, require audioResult.init
       if (audioRendition && isFmp4 && (!audioResult || !audioResult.init || audioResult.init.byteLength === 0)) {
         throw new Error('Audio initialization segment download failed: audioResult.init is missing or empty for fMP4/CMAF audio.');
       }
 
+      if (videoDetectedFmt === 'ts' && (isTs || !audioRendition)) {
+        // Fast low-memory TS+TS path: avoid contiguous videoBuffer, audioBuffer, and muxedBuffer allocations
+        const vSegs = videoResult.segments;
+        const aSegs = audioResult ? audioResult.segments : null;
+        videoResult = null;
+        audioResult = null;
+        if (audioRendition && (!aSegs || aSegs.length === 0)) {
+          throw new Error('Audio download failed: merged TS audio buffer is empty.');
+        }
+        this.reportProgress(75, 'Muxing TS tracks to MP4...', '');
+        const muxedBlob = TSToMP4Converter.convertMux(vSegs, aSegs, (progress) => {
+          const overall = Math.round(75 + progress * 0.20);
+          this.reportProgress(overall, 'Muxing TS tracks to MP4...', '');
+        });
+        vSegs.length = 0;
+        if (aSegs) aSegs.length = 0;
+
+        if (this.options.embedSub && this.item.subtitles?.length > 0) {
+          this.reportProgress(96, 'Downloading subtitle...', '');
+          const subUrl = this.item.subtitles[0].url;
+          const subResp = await fetch(subUrl, { signal: this.abortController.signal });
+          const subBlob = await subResp.blob();
+          const subName = this.options.filename.replace(/\.[^.]+$/, '') + '.' + (this.item.subtitles[0].format || 'vtt');
+          await this.triggerSave(subBlob, subName);
+        }
+
+        this.reportProgress(98, 'Saving video...', '');
+        const muxFilename = (this.options.filename || 'download.mp4').replace(/\.[^.]+$/, '') + '.mp4';
+        await this.triggerSave(muxedBlob, muxFilename);
+        this.reportStatus('complete', 'Complete!');
+        return;
+      }
+
       if (audioResult && audioResult.segments && audioResult.segments.length > 0) {
-        const mergeFormat = isTs ? 'ts' : (isFmp4 ? 'mp4' : 'auto');
-        audioBuffer = await Transmuxer.merge(audioResult.init, audioResult.segments, mergeFormat).arrayBuffer();
+        audioBuffer = Transmuxer.mergeToArrayBuffer(audioResult.init, audioResult.segments);
       }
       audioResult = null;
+    }
+
+    if (!videoBuffer && videoResult) {
+      videoBuffer = Transmuxer.mergeToArrayBuffer(videoResult.init, videoResult.segments);
+      videoResult = null;
     }
 
     // For fMP4/CMAF audio, retain the existing merged-buffer moov/moof/mdat validation
@@ -543,10 +624,12 @@ class DownloadTask {
       audioFormat: audioBuffer ? WASMMuxer.detectFormat(audioBuffer) : null
     });
     this.reportProgress(75, 'Muxing tracks (WASM)...', '');
-    const muxedBlob = await WASMMuxer.mux(videoBuffer, audioBuffer, (progress) => {
+    let muxedBuffer = await WASMMuxer.muxToArrayBuffer(videoBuffer, audioBuffer, (progress) => {
       const overall = Math.round(75 + progress * 0.20);
       this.reportProgress(overall, 'Muxing tracks (WASM)...', '');
     });
+    videoBuffer = null;
+    audioBuffer = null;
     // 4. Subtitle auto-embed if requested
     if (this.options.embedSub && this.item.subtitles?.length > 0) {
       this.reportProgress(96, 'Downloading subtitle...', '');
@@ -559,7 +642,6 @@ class DownloadTask {
     // 5. Save video — detect actual output format and fix extension
     this.reportProgress(98, 'Saving video...', '');
     let muxFilename = this.options.filename;
-    let muxedBuffer = await muxedBlob.arrayBuffer();
     let outputFormat = WASMMuxer.detectFormat(muxedBuffer);
     if (outputFormat === 'ts') {
       try {
@@ -578,7 +660,11 @@ class DownloadTask {
 
     muxFilename = muxFilename.replace(/\.[^.]+$/, '') + '.mp4';
     await this.triggerSave(new Blob([muxedBuffer], { type: 'video/mp4' }), muxFilename);
-    this.reportStatus('complete', 'Complete!');
+    if (drmDetected || val.encrypted) {
+      this.reportStatus('complete', 'Saved (DRM-encrypted stream — unplayable without DRM license)');
+    } else {
+      this.reportStatus('complete', 'Complete!');
+    }
   }
 
   getBestDirectVideoUrl(requestedQuality) {
@@ -920,13 +1006,13 @@ class DownloadTask {
 
         try {
           console.log(`[MediaSniff YouTube] Trying candidate ${idx + 1}/${candidates.length} (${cand.source})`);
-          let finalBlob;
+          let finalBuffer;
 
           if (cand.isHlsManifest) {
-            finalBlob = await this._downloadYouTubeHlsCandidate(cand, targetHeight);
+            finalBuffer = await this._downloadYouTubeHlsCandidate(cand, targetHeight);
           } else if (cand.isCombined) {
             this.reportProgress(20, idx > 0 ? `Fallback (${cand.source}): downloading...` : 'Downloading from YouTube...', '');
-            finalBlob = await YouTubeDownloader.downloadStream(
+            finalBuffer = await YouTubeDownloader.downloadStreamBuffer(
               cand.videoUrl,
               (p) => {
                 const overall = Math.round(20 + p.percent * 0.75);
@@ -937,7 +1023,7 @@ class DownloadTask {
             );
           } else {
             this.reportProgress(20, idx > 0 ? `Fallback (${cand.source}): downloading video...` : 'Downloading video stream...', '');
-            const videoBlob = await YouTubeDownloader.downloadStream(
+            let videoBuffer = await YouTubeDownloader.downloadStreamBuffer(
               cand.videoUrl,
               (p) => {
                 const overall = Math.round(20 + p.percent * 0.30);
@@ -948,7 +1034,7 @@ class DownloadTask {
             );
 
             this.reportProgress(50, 'Downloading audio stream...', '');
-            const audioBlob = await YouTubeDownloader.downloadStream(
+            let audioBuffer = await YouTubeDownloader.downloadStreamBuffer(
               cand.audioUrl,
               (p) => {
                 const overall = Math.round(50 + p.percent * 0.30);
@@ -958,13 +1044,11 @@ class DownloadTask {
               cand.fetchOptions
             );
 
-            if (!audioBlob || audioBlob.size === 0) {
+            if (!audioBuffer || audioBuffer.byteLength === 0) {
               throw new Error('YouTube audio download failed (empty buffer).');
             }
 
             this.reportProgress(80, 'Muxing tracks...', '');
-            const videoBuffer = await videoBlob.arrayBuffer();
-            const audioBuffer = await audioBlob.arrayBuffer();
 
             const videoFormat = WASMMuxer.detectFormat(videoBuffer);
             const audioFormat = WASMMuxer.detectFormat(audioBuffer);
@@ -1001,15 +1085,16 @@ class DownloadTask {
 
             // In-browser WASM Mux (82% to 95%)
             this.reportProgress(82, 'Remuxing tracks (WASM)...', '');
-            finalBlob = await WASMMuxer.mux(videoBuffer, audioBuffer, (progress) => {
+            finalBuffer = await WASMMuxer.muxToArrayBuffer(videoBuffer, audioBuffer, (progress) => {
               const overall = Math.round(82 + progress * 0.13);
               this.reportProgress(overall, 'Remuxing tracks (WASM)...', '');
             });
+            videoBuffer = null;
+            audioBuffer = null;
           }
 
           // ─── 95% Validating output MP4 ───
           this.reportProgress(95, 'Validating output MP4...', '');
-          const finalBuffer = await finalBlob.arrayBuffer();
           const finalFormat = WASMMuxer.detectFormat(finalBuffer);
           if (finalFormat === 'mp4') {
             const val = WASMMuxer.validateMP4(new Uint8Array(finalBuffer), !cand.isCombined);
@@ -1020,7 +1105,9 @@ class DownloadTask {
 
           // ─── 100% Saving ───
           this.reportProgress(98, 'Saving video...', '');
-          await this.triggerSave(finalBlob, resultFilename);
+          const finalMime = finalFormat === 'webm' ? 'video/webm' : 'video/mp4';
+          await this.triggerSave(new Blob([finalBuffer], { type: finalMime }), resultFilename);
+          finalBuffer = null;
           this.reportStatus('complete', 'Complete!');
           return;
         } catch (candErr) {
@@ -1094,10 +1181,13 @@ class DownloadTask {
       }
     });
     vDownloader.abortController = this.abortController;
-    const vResult = await vDownloader.downloadAll(parsedVideo.segments, parsedVideo.initSegment || null);
+    let vResult = await vDownloader.downloadAll(parsedVideo.segments, parsedVideo.initSegment || null);
     const vFmt = Transmuxer.detectFormat(vResult.init, vResult.segments[0]);
-    const videoBlob = Transmuxer.merge(vResult.init, vResult.segments);
-    const videoBuffer = await videoBlob.arrayBuffer();
+    let videoBuffer = null;
+    if (audioPlaylistUrl || vFmt !== 'ts') {
+      videoBuffer = Transmuxer.mergeToArrayBuffer(vResult.init, vResult.segments);
+      vResult = null;
+    }
 
     let audioBuffer = null;
     if (audioPlaylistUrl) {
@@ -1116,20 +1206,21 @@ class DownloadTask {
           }
         });
         aDownloader.abortController = this.abortController;
-        const aResult = await aDownloader.downloadAll(parsedAudio.segments, parsedAudio.initSegment || null);
-        audioBuffer = await Transmuxer.merge(aResult.init, aResult.segments).arrayBuffer();
+        let aResult = await aDownloader.downloadAll(parsedAudio.segments, parsedAudio.initSegment || null);
+        audioBuffer = Transmuxer.mergeToArrayBuffer(aResult.init, aResult.segments);
+        aResult = null;
       }
     }
 
     if (!audioBuffer && vFmt === 'ts') {
       this.reportProgress(90, 'Converting MPEG-TS to MP4...', '');
-      return TSToMP4Converter.convert(vResult.segments, (progress) => {
+      return TSToMP4Converter.convertToArrayBuffer(vResult.segments, (progress) => {
         this.reportProgress(Math.round(90 + progress * 0.06), 'Converting MPEG-TS to MP4...', '');
       });
     }
 
     this.reportProgress(82, 'Remuxing HLS tracks (WASM)...', '');
-    return await WASMMuxer.mux(videoBuffer, audioBuffer, (progress) => {
+    return await WASMMuxer.muxToArrayBuffer(videoBuffer, audioBuffer, (progress) => {
       this.reportProgress(Math.round(82 + progress * 0.13), 'Remuxing HLS tracks (WASM)...', '');
     });
   }

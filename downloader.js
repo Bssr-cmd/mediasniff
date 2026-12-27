@@ -1,14 +1,157 @@
 import { TSToMP4Converter } from "./lib/ts-converter.js";
+import { FMP4ToMP4Converter } from "./lib/fmp4-converter.js";
+import { Transmuxer } from "./lib/transmuxer.js";
+import { WASMMuxer } from "./lib/muxer.js";
+import { SegmentDownloader } from "./lib/segment-downloader.js";
 import { HLSParser } from "./lib/hls-parser.js";
+import { DASHParser } from "./lib/dash-parser.js";
+import { MediaEligibilityDetector, StreamValidator } from "./lib/media-eligibility.js";
 
 const urlParams = new URLSearchParams(window.location.search);
 const itemId = urlParams.get("itemId");
 const tabId = parseInt(urlParams.get("tabId"));
 const qualityIndex = parseInt(urlParams.get("qualityIndex") || "0");
+const audioIndex = parseInt(urlParams.get("audioIndex") || "0");
 let filename = urlParams.get("filename") || "download.mp4";
 
 if (!/\.mp4$/i.test(filename) && !/\.m4a$/i.test(filename)) {
   filename = filename.replace(/\.[^.]+$/, '') + '.mp4';
+}
+
+async function fetchPlaylist(url, referer) {
+  try {
+    const response = await new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: 'FETCH_MANIFEST', url, referer }, (resp) => {
+        if (chrome.runtime.lastError) resolve(null);
+        else resolve(resp);
+      });
+    });
+    if (response && response.success && response.text) {
+      return response.text;
+    }
+  } catch (_) {}
+
+  const resp = await fetch(url, { credentials: 'include' });
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch playlist (${resp.status} ${resp.statusText || 'Error'})`);
+  }
+  return await resp.text();
+}
+
+async function resolvePlaylistSegments(targetUrl, referer, variantIndex = 0) {
+  const text = await fetchPlaylist(targetUrl, referer);
+  let parsed;
+  if (text.trim().startsWith('#EXTM3U')) {
+    parsed = HLSParser.parse(text, targetUrl);
+  } else if (text.trim().startsWith('<') && text.includes('<MPD')) {
+    parsed = DASHParser.parse(text, targetUrl);
+  } else {
+    throw new Error('Unknown manifest format');
+  }
+
+  if (parsed.segments && parsed.segments.length > 0) {
+    return {
+      segments: parsed.segments,
+      initUrl: parsed.initSegment || null,
+      audioRenditions: parsed.audioRenditions || null,
+      variants: parsed.variants || null
+    };
+  }
+  if (parsed.variants && parsed.variants.length > 0) {
+    const subVar = parsed.variants[variantIndex] || parsed.variants[0];
+    const subUrl = subVar.url || subVar.uri;
+    const subText = await fetchPlaylist(subUrl, referer);
+    const subParsed = HLSParser.parse(subText, subUrl);
+    return {
+      segments: subParsed.segments || [],
+      initUrl: subParsed.initSegment || null,
+      audioRenditions: parsed.audioRenditions || null,
+      variants: parsed.variants || null
+    };
+  }
+  return { segments: [], initUrl: null, audioRenditions: parsed.audioRenditions || null, variants: parsed.variants || null };
+}
+
+async function writeBufferInBatches(buffer, writable, onProgress = () => {}) {
+  const data = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const CHUNK = 4 * 1024 * 1024;
+  for (let offset = 0; offset < data.length; offset += CHUNK) {
+    const end = Math.min(offset + CHUNK, data.length);
+    await writable.write(data.subarray(offset, end));
+    onProgress(end / data.length);
+  }
+}
+
+async function writeSegmentsToWritable(initBuffer, segments, writable, onProgress = () => {}) {
+  const BATCH_LIMIT = 4 * 1024 * 1024;
+  let totalBytes = initBuffer ? initBuffer.byteLength : 0;
+  for (let i = 0; i < segments.length; i++) {
+    if (segments[i]) totalBytes += segments[i].byteLength;
+  }
+
+  let batch = [];
+  let batchBytes = 0;
+  let written = 0;
+
+  const flush = async () => {
+    if (batchBytes === 0) return;
+    const out = new Uint8Array(batchBytes);
+    let off = 0;
+    for (let i = 0; i < batch.length; i++) {
+      out.set(batch[i], off);
+      off += batch[i].length;
+    }
+    await writable.write(out);
+    written += batchBytes;
+    batch = [];
+    batchBytes = 0;
+    if (totalBytes > 0) onProgress(Math.min(1, written / totalBytes));
+  };
+
+  const pushPart = async (part) => {
+    if (!part || part.byteLength === 0) return;
+    const u8 = part instanceof Uint8Array ? part : new Uint8Array(part);
+    if (u8.length >= BATCH_LIMIT) {
+      await flush();
+      await writable.write(u8);
+      written += u8.length;
+      if (totalBytes > 0) onProgress(Math.min(1, written / totalBytes));
+      return;
+    }
+    if (batchBytes + u8.length > BATCH_LIMIT) {
+      await flush();
+    }
+    batch.push(u8);
+    batchBytes += u8.length;
+  };
+
+  if (initBuffer) await pushPart(initBuffer);
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    segments[i] = null;
+    await pushPart(seg);
+  }
+  await flush();
+  onProgress(1);
+}
+
+function waitForAudioSaveClick(audioFilename, statusEl) {
+  return new Promise((resolve) => {
+    const card = document.querySelector(".card");
+    const btn = document.createElement("button");
+    btn.textContent = `Save Separate Audio (${audioFilename})`;
+    btn.style.padding = "10px 18px";
+    btn.style.marginTop = "14px";
+    btn.style.cursor = "pointer";
+    btn.onclick = () => {
+      btn.disabled = true;
+      btn.textContent = "Selecting file...";
+      resolve(btn);
+    };
+    card.appendChild(btn);
+    statusEl.textContent = `DRM video saved (unmuxed). Click below to save audio separately.`;
+    statusEl.style.color = "#f59e0b";
+  });
 }
 
 async function startDownload() {
@@ -20,113 +163,331 @@ async function startDownload() {
     statusEl.textContent = "Please select where to save the file...";
     const handle = await window.showSaveFilePicker({ suggestedName: filename });
     writable = await handle.createWritable();
-    
-    // Request item data from background
-    const msg = { type: "GET_MEDIA" };
-    if (tabId && !isNaN(tabId)) msg.tabId = tabId;
-    const response = await new Promise(r => chrome.runtime.sendMessage(msg, r));
-    const allMedia = response?.media || [];
-    const item = allMedia.find(m => m.id === itemId);
-    if (!item) throw new Error("Media item not found");
-    
-    // Resolve segments: check selected variant, first variant, then item-level segments
-    let segments = null;
-    let initUrl = null;
+
+    statusEl.textContent = "Preparing stream metadata...";
+    const prepResp = await new Promise((resolve) => {
+      chrome.runtime.sendMessage({
+        type: "PREPARE_STREAM_TO_DISK",
+        itemId,
+        tabId: !isNaN(tabId) ? tabId : null,
+        qualityIndex,
+        audioIndex
+      }, (resp) => {
+        if (chrome.runtime.lastError) resolve({ success: false, error: chrome.runtime.lastError.message });
+        else resolve(resp);
+      });
+    });
+
+    let item = prepResp?.success ? prepResp.item : null;
+    if (!item) {
+      const msg = { type: "GET_MEDIA" };
+      if (tabId && !isNaN(tabId)) msg.tabId = tabId;
+      const response = await new Promise(r => chrome.runtime.sendMessage(msg, r));
+      const allMedia = response?.media || [];
+      item = allMedia.find(m => m.id === itemId);
+    }
+    if (!item) throw new Error(prepResp?.error || "Media item not found");
+
+    const referer = prepResp?.referer || item.referer || null;
+    const selectedVariant = item.variants?.[qualityIndex] || item.variants?.[0] || null;
+    const initialElig = item.eligibility || MediaEligibilityDetector.classify(item);
+    if (initialElig.showWarning) {
+      statusEl.textContent = `⚠️ ${initialElig.warning}`;
+    }
+
+    // Resolve video segments (exact parity with offscreen downloadMux/downloadStream)
+    let videoSegments = null;
+    let videoInitUrl = null;
     let targetUrl = item.url;
 
     if (item.variants && item.variants.length > 0) {
-      const v = item.variants[qualityIndex] || item.variants[0];
-      targetUrl = v.url || item.url;
-      segments = v.segments;
-      initUrl = v.initUrl || null;
+      const v = selectedVariant;
+      targetUrl = v.url || v.uri || item.url;
+      videoSegments = v.segments;
+      videoInitUrl = v.initUrl || null;
     } else if (item.segments && item.segments.length > 0) {
-      segments = item.segments;
-      initUrl = item.initUrl || null;
+      videoSegments = item.segments;
+      videoInitUrl = item.initUrl || null;
     }
 
-    // Fallback: If segments are not yet parsed, fetch the playlist manifest
-    if (!segments || segments.length === 0) {
-      statusEl.textContent = "Fetching playlist manifest...";
-      const res = await fetch(targetUrl);
-      if (!res.ok) throw new Error(`Failed to fetch playlist (${res.status})`);
-      const playlistText = await res.text();
-      const parsed = HLSParser.parse(playlistText, targetUrl);
-      
-      if (parsed.segments && parsed.segments.length > 0) {
-        segments = parsed.segments;
-        initUrl = parsed.initSegment || null;
-      } else if (parsed.variants && parsed.variants.length > 0) {
-        const subVar = parsed.variants[qualityIndex] || parsed.variants[0];
-        const subRes = await fetch(subVar.url);
-        if (!subRes.ok) throw new Error(`Failed to fetch variant playlist (${subRes.status})`);
-        const subText = await subRes.text();
-        const subParsed = HLSParser.parse(subText, subVar.url);
-        segments = subParsed.segments;
-        initUrl = subParsed.initSegment || null;
+    if (!videoSegments || videoSegments.length === 0) {
+      statusEl.textContent = "Fetching video playlist...";
+      const resolved = await resolvePlaylistSegments(targetUrl, referer, qualityIndex);
+      videoSegments = resolved.segments;
+      videoInitUrl = resolved.initUrl;
+      if (!item.audioRenditions?.length && resolved.audioRenditions?.length) {
+        item.audioRenditions = resolved.audioRenditions;
       }
     }
 
-    if (!segments || segments.length === 0) {
-      throw new Error("No media segments found in stream.");
+    if (!videoSegments || videoSegments.length === 0) {
+      throw new Error("No video segments found in stream.");
     }
 
-    statusEl.textContent = `Downloading ${segments.length} segments...`;
-    
-    // Fetch and write initialization segment first (required for fMP4)
-    if (initUrl) {
-      statusEl.textContent = "Downloading init segment...";
-      const initRes = await fetch(initUrl);
-      if (initRes.ok) {
-        const initBuffer = await initRes.arrayBuffer();
-        await writable.write(initBuffer);
+    // Resolve optional separate audio rendition
+    const audioRendition = item.audioRenditions?.[audioIndex] || item.audioRenditions?.[0] || null;
+    let audioSegments = audioRendition?.segments || null;
+    let audioInitUrl = audioRendition?.initUrl || null;
+    const audioUrl = audioRendition?.url || audioRendition?.uri || null;
+    if (audioRendition && (!audioSegments || audioSegments.length === 0 || !audioInitUrl) && audioUrl) {
+      statusEl.textContent = "Fetching audio playlist...";
+      const resolvedA = await resolvePlaylistSegments(audioUrl, referer, 0);
+      audioSegments = resolvedA.segments;
+      audioInitUrl = resolvedA.initUrl;
+    }
+    if (audioRendition && (!audioSegments || audioSegments.length === 0)) {
+      throw new Error("Audio download failed: no audio segments found in playlist for required audio rendition.");
+    }
+    const hasSeparateAudio = Boolean(audioSegments && audioSegments.length > 0);
+
+    // Download video segments via SegmentDownloader (handles byteRange, init objects, credentials, DNR referer, retries)
+    const videoPctEnd = hasSeparateAudio ? 50 : 85;
+    const videoDownloader = new SegmentDownloader({
+      concurrency: 8,
+      referer,
+      onProgress: (p) => {
+        const pct = Math.round((p.percent / 100) * videoPctEnd);
+        fillEl.style.width = pct + "%";
+        statusEl.textContent = `Downloading video: ${p.completed}/${p.total} (${pct}%)${p.speedLabel ? ' · ' + p.speedLabel : ''}`;
+      }
+    });
+    let videoResult = await videoDownloader.downloadAll(videoSegments, videoInitUrl);
+    const vFragCheck = StreamValidator.validateFragments(videoSegments, videoResult.segments, 'video');
+    if (!vFragCheck.valid) {
+      throw new Error(vFragCheck.error);
+    }
+    let drmDetected = initialElig.state === 'DRM_PROTECTED';
+    if (videoResult.init) {
+      const vInitCheck = StreamValidator.validateInitSegment(videoResult.init);
+      if (!vInitCheck.valid) {
+        console.warn('[MediaSniff Downloader] Video init segment warning:', vInitCheck.error);
+      } else if (vInitCheck.protectionBoxes.length > 0) {
+        drmDetected = true;
+        console.warn('[MediaSniff Downloader] DRM protection boxes detected in video init:', vInitCheck.protectionBoxes);
       }
     }
-    
-    // Download segments
-    const isFragmentedMp4 = Boolean(initUrl);
-    const tsChunks = isFragmentedMp4 ? null : [];
-
-    for (let i = 0; i < segments.length; i++) {
-      const segUrl = typeof segments[i] === 'string' ? segments[i] : segments[i].url;
-      if (!segUrl) throw new Error("Segment " + i + " has no URL");
-      
-      const res = await fetch(segUrl);
-      if (!res.ok) throw new Error(`Failed to fetch segment ${i + 1}/${segments.length}`);
-      
-      const buffer = await res.arrayBuffer();
-
-      if (isFragmentedMp4) {
-        await writable.write(buffer);
-      } else {
-        tsChunks.push(new Uint8Array(buffer));
-      }
-      
-      const percent = Math.round(((i + 1) / segments.length) * (isFragmentedMp4 ? 100 : 85));
-      fillEl.style.width = percent + "%";
-      statusEl.textContent = `Downloading: ${i + 1}/${segments.length} (${percent}%)`;
+    const codecCheck = StreamValidator.validateCodecCompatibility(selectedVariant?.codecs || '', audioRendition?.codecs || '', 'mp4');
+    if (codecCheck.warnings.length > 0) {
+      console.warn('[MediaSniff Downloader] Track codec warning:', codecCheck.warnings.join(' '));
     }
-    
-    // For MPEG-TS, transmux to ISO BMFF MP4 before finalizing
-    if (!isFragmentedMp4 && tsChunks) {
-      statusEl.textContent = "Transmuxing MPEG-TS to standard MP4...";
-      fillEl.style.width = "90%";
+    const videoDetectedFmt = Transmuxer.detectFormat(videoResult.init, videoResult.segments[0]);
 
-      const mp4Blob = TSToMP4Converter.convert(tsChunks, (convProgress) => {
-        const overall = Math.round(90 + convProgress * 9);
-        fillEl.style.width = overall + "%";
-        statusEl.textContent = `Converting MPEG-TS to MP4 (${Math.round(convProgress * 100)}%)...`;
+    // Download & probe audio rendition if present (exact parity with offscreen downloadMux)
+    let audioResult = null;
+    let isFmp4Audio = Boolean(audioInitUrl);
+    let isTsAudio = false;
+    if (hasSeparateAudio) {
+      let preloadedFirstSegment = null;
+      const renditionContainer = (audioRendition?.container || audioRendition?.mimeType || '').toLowerCase();
+      if (renditionContainer.includes('mp2t') || renditionContainer.includes('ts')) {
+        isTsAudio = true;
+        isFmp4Audio = false;
+      } else if (renditionContainer.includes('mp4') || renditionContainer.includes('cmaf')) {
+        isFmp4Audio = true;
+        isTsAudio = false;
+      }
+
+      const audioDownloader = new SegmentDownloader({
+        concurrency: 8,
+        referer,
+        onProgress: (p) => {
+          const pct = Math.round(50 + (p.percent / 100) * 35);
+          fillEl.style.width = pct + "%";
+          statusEl.textContent = `Downloading audio: ${p.completed}/${p.total} (${pct}%)${p.speedLabel ? ' · ' + p.speedLabel : ''}`;
+        }
       });
 
-      statusEl.textContent = "Writing MP4 to disk...";
-      await writable.write(mp4Blob);
+      if (!isFmp4Audio && !isTsAudio && audioSegments.length > 0) {
+        const firstSeg = audioSegments[0];
+        const firstSegUrl = typeof firstSeg === 'string' ? firstSeg : firstSeg?.url;
+        const firstSegByteRange = typeof firstSeg === 'object' ? (firstSeg.byteRange || firstSeg.encryption?.byteRange) : null;
+        try {
+          preloadedFirstSegment = await audioDownloader.fetchWithRetry(firstSegUrl, firstSegByteRange);
+          if (preloadedFirstSegment && preloadedFirstSegment.byteLength >= 4) {
+            const u8 = new Uint8Array(preloadedFirstSegment);
+            const v = new DataView(preloadedFirstSegment);
+            let b4 = '';
+            if (preloadedFirstSegment.byteLength >= 8) {
+              b4 = String.fromCharCode(v.getUint8(4), v.getUint8(5), v.getUint8(6), v.getUint8(7));
+            }
+            if (b4 === 'styp' || b4 === 'moof' || b4 === 'ftyp' || b4 === 'moov' || b4 === 'emsg' || b4 === 'prft') {
+              isFmp4Audio = true;
+              isTsAudio = false;
+            } else if (u8[0] === 0x47 || (u8[0] === 0xFF && (u8[1] & 0xF0) === 0xF0)) {
+              isTsAudio = true;
+              isFmp4Audio = false;
+            } else {
+              const detected = WASMMuxer.detectFormat(preloadedFirstSegment);
+              if (detected === 'mp4') {
+                isFmp4Audio = true;
+                isTsAudio = false;
+              } else {
+                isTsAudio = true;
+                isFmp4Audio = false;
+              }
+            }
+          }
+        } catch (probeErr) {
+          console.warn('[MediaSniff Downloader] Failed probing first audio segment:', probeErr);
+        }
+      }
+
+      if (audioRendition && isFmp4Audio && !audioInitUrl) {
+        throw new Error('Audio initialization segment URL (EXT-X-MAP) is required but missing from fMP4/CMAF audio playlist.');
+      }
+
+      audioResult = await audioDownloader.downloadAll(audioSegments, isFmp4Audio ? audioInitUrl : null, preloadedFirstSegment);
+      const aFragCheck = StreamValidator.validateFragments(audioSegments, audioResult.segments, 'audio');
+      if (!aFragCheck.valid) {
+        throw new Error(aFragCheck.error);
+      }
+      if (audioResult.init) {
+        const aInitCheck = StreamValidator.validateInitSegment(audioResult.init);
+        if (!aInitCheck.valid) {
+          console.warn('[MediaSniff Downloader] Audio init segment warning:', aInitCheck.error);
+        } else if (aInitCheck.protectionBoxes.length > 0) {
+          drmDetected = true;
+          console.warn('[MediaSniff Downloader] DRM protection boxes detected in audio init:', aInitCheck.protectionBoxes);
+        }
+      }
+      if (audioRendition && isFmp4Audio && (!audioResult || !audioResult.init || audioResult.init.byteLength === 0)) {
+        throw new Error('Audio initialization segment download failed: missing or empty for fMP4/CMAF audio.');
+      }
     }
 
+    // For DRM streams, do NOT mux — write raw video and raw audio separately
+    if (drmDetected) {
+      statusEl.textContent = "DRM stream detected — saving raw video without muxing...";
+      fillEl.style.width = "88%";
+      await writeSegmentsToWritable(videoResult.init, videoResult.segments, writable, (p) => {
+        const overall = Math.round(88 + p * (hasSeparateAudio ? 6 : 11));
+        fillEl.style.width = overall + "%";
+        statusEl.textContent = `Writing raw DRM video (${Math.round(p * 100)}%)...`;
+      });
+      videoResult = null;
+      await writable.close();
+      writable = null;
+
+      if (hasSeparateAudio && audioResult) {
+        const audioExt = isTsAudio ? ".ts" : ".m4a";
+        const audioFilename = filename.replace(/\.[^.]+$/, "") + audioExt;
+        const audioBtn = await waitForAudioSaveClick(audioFilename, statusEl);
+        let audioWritable = null;
+        try {
+          const audioHandle = await window.showSaveFilePicker({ suggestedName: audioFilename });
+          audioWritable = await audioHandle.createWritable();
+          audioBtn.style.display = "none";
+          await writeSegmentsToWritable(audioResult.init, audioResult.segments, audioWritable, (p) => {
+            const overall = Math.round(94 + p * 6);
+            fillEl.style.width = overall + "%";
+            statusEl.textContent = `Writing raw DRM audio (${Math.round(p * 100)}%)...`;
+          });
+          audioResult = null;
+          fillEl.style.width = "100%";
+          statusEl.textContent = "Finalizing audio file on disk...";
+          await audioWritable.close();
+          audioWritable = null;
+          statusEl.textContent = "Saved DRM video and audio separately (unmuxed).";
+          statusEl.style.color = "#f59e0b";
+        } catch (audioSaveErr) {
+          if (audioWritable) {
+            try { await audioWritable.abort(); } catch (_) {}
+          }
+          throw audioSaveErr;
+        }
+      } else {
+        fillEl.style.width = "100%";
+        statusEl.textContent = "Saved raw DRM video without muxing.";
+        statusEl.style.color = "#f59e0b";
+      }
+      return;
+    }
+
+    // Mux & stream directly to disk
+    if (videoDetectedFmt === 'ts' && (!hasSeparateAudio || isTsAudio)) {
+      statusEl.textContent = "Transmuxing & writing MP4 to disk...";
+      fillEl.style.width = "88%";
+      const vSegs = videoResult.segments;
+      const aSegs = audioResult ? audioResult.segments : null;
+      videoResult = null;
+      audioResult = null;
+      await TSToMP4Converter.convertMuxToWritable(vSegs, aSegs, writable, (p) => {
+        const overall = Math.round(88 + p * 11);
+        fillEl.style.width = overall + "%";
+        statusEl.textContent = `Writing MP4 to disk (${Math.round(p * 100)}%)...`;
+      });
+      vSegs.length = 0;
+      if (aSegs) aSegs.length = 0;
+    } else {
+      statusEl.textContent = "Remuxing tracks to disk...";
+      fillEl.style.width = "88%";
+      let vBuf = Transmuxer.mergeToArrayBuffer(videoResult.init, videoResult.segments);
+      videoResult = null;
+      let aBuf = audioResult ? Transmuxer.mergeToArrayBuffer(audioResult.init, audioResult.segments) : null;
+      audioResult = null;
+
+      const vFmt = WASMMuxer.detectFormat(vBuf);
+      const aFmt = aBuf ? WASMMuxer.detectFormat(aBuf) : null;
+      const vBoxes = vFmt === 'mp4' ? WASMMuxer.parseBoxes(new Uint8Array(vBuf)) : [];
+      const aBoxes = (aBuf && aFmt === 'mp4') ? WASMMuxer.parseBoxes(new Uint8Array(aBuf)) : [];
+      const isVFrag = vBoxes.some(b => b.type === 'moof');
+      const isAFrag = aBoxes.some(b => b.type === 'moof');
+
+      let usedDirectWritable = false;
+      if (vFmt === 'mp4' && isVFrag && (!aBuf || (aFmt === 'mp4' && isAFrag))) {
+        try {
+          await FMP4ToMP4Converter.convertToWritable(vBuf, aBuf, writable, (p) => {
+            const overall = Math.round(88 + p * 11);
+            fillEl.style.width = overall + "%";
+            statusEl.textContent = `Writing MP4 to disk (${Math.round(p * 100)}%)...`;
+          });
+          usedDirectWritable = true;
+        } catch (convErr) {
+          if (aBuf && convErr.message && convErr.message.includes('Audio')) {
+            throw convErr;
+          }
+          console.warn('[MediaSniff Downloader] FMP4ToMP4Converter.convertToWritable failed, falling back to WASMMuxer:', convErr);
+        }
+      }
+
+      if (!usedDirectWritable) {
+        let muxedBuffer = await WASMMuxer.muxToArrayBuffer(vBuf, aBuf, (p) => {
+          const overall = Math.round(88 + p * 5);
+          fillEl.style.width = overall + "%";
+          statusEl.textContent = `Muxing tracks (${Math.round(p * 100)}%)...`;
+        });
+        vBuf = null;
+        aBuf = null;
+        if (WASMMuxer.detectFormat(muxedBuffer) === 'ts') {
+          muxedBuffer = TSToMP4Converter.convertToArrayBuffer([muxedBuffer]);
+        }
+        const val = WASMMuxer.validateMP4(new Uint8Array(muxedBuffer), hasSeparateAudio);
+        if (!val.valid) {
+          throw new Error(`Generated MP4 validation failed: ${val.error}`);
+        }
+        await writeBufferInBatches(muxedBuffer, writable, (p) => {
+          const overall = Math.round(93 + p * 6);
+          fillEl.style.width = overall + "%";
+          statusEl.textContent = `Writing MP4 to disk (${Math.round(p * 100)}%)...`;
+        });
+        muxedBuffer = null;
+      }
+      vBuf = null;
+      aBuf = null;
+    }
+
+    fillEl.style.width = "100%";
+    statusEl.textContent = "Finalizing file on disk (flushing & closing)...";
     await writable.close();
     writable = null;
 
-    fillEl.style.width = "100%";
-    statusEl.textContent = "Download Complete! Saved as MP4.";
-    statusEl.style.color = "#4caf50";
+    if (drmDetected) {
+      statusEl.textContent = "Saved MP4 (DRM-encrypted stream — unplayable without DRM license).";
+      statusEl.style.color = "#f59e0b";
+    } else {
+      statusEl.textContent = "Download Complete! Saved as MP4.";
+      statusEl.style.color = "#4caf50";
+    }
     
   } catch (err) {
     console.error("[MediaSniff Downloader] Error:", err);
@@ -135,6 +496,8 @@ async function startDownload() {
     if (writable) {
       try { await writable.abort(); } catch (_) {}
     }
+  } finally {
+    chrome.runtime.sendMessage({ type: "CLEAR_DOWNLOAD_HEADERS" }).catch(() => {});
   }
 }
 

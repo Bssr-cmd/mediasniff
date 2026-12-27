@@ -240,6 +240,53 @@ def find_ffmpeg():
         log(f"Found FFmpeg: {found}")
     return found
 
+def find_ffprobe():
+    found = platform_bins.find_tool("ffprobe", COAPP_DIR)
+    if found:
+        log(f"Found FFprobe: {found}")
+    return found
+
+def verify_with_ffprobe(filepath):
+    """Verify final media output with ffprobe when available."""
+    if not filepath or not os.path.exists(filepath):
+        return False, "Output file missing on disk"
+    ffprobe_bin = find_ffprobe()
+    if not ffprobe_bin:
+        return True, None
+    try:
+        cmd = [
+            ffprobe_bin,
+            "-v", "error",
+            "-show_entries", "format=duration,size:stream=codec_type,codec_name,width,height",
+            "-of", "json",
+            filepath
+        ]
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            **popen_platform_kwargs()
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or "").strip() or f"ffprobe exit code {proc.returncode}"
+            log(f"FFprobe verification failed for {filepath}: {err}")
+            return False, err
+        info = json.loads(proc.stdout or "{}")
+        streams = info.get("streams") or []
+        if not streams:
+            return False, "FFprobe found no decodable video/audio streams"
+        summary = ", ".join(f"{s.get('codec_type')}:{s.get('codec_name')}" for s in streams)
+        log(f"FFprobe verified {filepath}: [{summary}]")
+        return True, summary
+    except Exception as e:
+        log(f"FFprobe verification warning: {e}")
+        return True, None
+
 def auto_download_ffmpeg(job_id=None):
     log("Auto-downloading FFmpeg static binary dependency...")
 
@@ -477,6 +524,11 @@ def handle_ytdlp_download(msg):
             return
             
         if process.returncode == 0:
+            ok, probe_info = verify_with_ffprobe(output_path)
+            if not ok:
+                log(f"yt-dlp output failed FFprobe validation (jobId: {job_id}): {probe_info}")
+                report("failed", status_label=f"Output validation failed: {probe_info}", error=probe_info)
+                return
             log(f"yt-dlp download completed successfully! (jobId: {job_id})")
             report("complete", status_label=f"Saved to Downloads: {filename}", output_file=output_path)
         else:
@@ -646,6 +698,9 @@ def handle_download_and_mux(msg):
                 err_snippet = (stderr or "").strip().splitlines()[-1] if stderr else f"Exit code {proc_fallback.returncode}"
                 raise Exception(f"FFmpeg muxing failed: {err_snippet}")
             
+        ok, probe_info = verify_with_ffprobe(output_path)
+        if not ok:
+            raise Exception(f"Output validation failed: {probe_info}")
         log(f"Lossless muxing completed successfully! (jobId: {job_id})")
         report("complete", status_label=f"Saved to Downloads: {filename}", output_file=output_path)
         
