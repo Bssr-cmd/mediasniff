@@ -20,21 +20,27 @@ import kotlinx.coroutines.launch
 import net.mediasniff.android.MainActivity
 import net.mediasniff.android.MediaSniffApp
 import net.mediasniff.android.R
+import net.mediasniff.android.core.DownloadActionMode
 import net.mediasniff.android.core.DownloadEngineMode
 import net.mediasniff.android.core.DownloadStatus
 import net.mediasniff.android.core.DownloadTask
 import net.mediasniff.android.core.ErrorType
 import net.mediasniff.android.core.Protocol
+import net.mediasniff.android.core.StreamType
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Foreground Service (dataSync) executing yt-dlp and direct HTTP downloads reliably
- * even when the user switches apps or locks the screen.
+ * Foreground Service (dataSync) running MediaSniff's dual-engine download & muxing pipelines:
+ * - On-Device YouTube Innertube + Ranged Chunks + FFmpeg/MediaMuxer
+ * - On-Device HLS / DASH concurrent segment downloader + FFmpeg muxer
+ * - On-Device Direct HTTP / Video+Audio Muxer (Instagram DASH, Vimeo, etc.)
+ * - yt-dlp (youtubedl-android) with automatic fallback when SMART mode is selected
  */
 class DownloadService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val cancelledJobs = ConcurrentHashMap.newKeySet<String>()
+    private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val activeJobIds = ConcurrentHashMap.newKeySet<String>()
 
     private lateinit var app: MediaSniffApp
@@ -59,7 +65,7 @@ class DownloadService : Service() {
             }
             ACTION_CANCEL -> {
                 val jobId = intent.getStringExtra(EXTRA_JOB_ID) ?: return START_NOT_STICKY
-                cancelledJobs.add(jobId)
+                cancelFlags[jobId]?.set(true)
                 app.downloadEngine.cancel(jobId)
                 app.directDownloader.cancel(jobId)
                 app.registry.updateTask(
@@ -74,10 +80,12 @@ class DownloadService : Service() {
     }
 
     private fun startTask(task: DownloadTask) {
+        val cancelFlag = AtomicBoolean(false)
+        cancelFlags[task.id] = cancelFlag
         activeJobIds.add(task.id)
         acquireWakeLock()
 
-        val notifId = task.id.hashCode() and 0x7FFFFFFF
+        val notifId = (task.id.hashCode() and 0x7FFFFFFF).let { if (it == FOREGROUND_ID) it + 1 else it }
         app.registry.updateTask(task.id, status = DownloadStatus.RUNNING, statusLine = "Starting...")
 
         serviceScope.launch {
@@ -93,7 +101,7 @@ class DownloadService : Service() {
                         statusLine = line.ifBlank { "${progress.toInt()}%" }
                     )
                     val now = System.currentTimeMillis()
-                    if (now - lastNotifMs >= 600L) {
+                    if (now - lastNotifMs >= 500L) {
                         lastNotifMs = now
                         notificationManager.notify(
                             notifId,
@@ -102,23 +110,9 @@ class DownloadService : Service() {
                     }
                 }
 
-                val downloadedFile = try {
-                    if (task.engineMode == DownloadEngineMode.DIRECT_HTTP) {
-                        app.directDownloader.download(task, workDir, onProgress)
-                    } else {
-                        app.downloadEngine.executeDownload(task, workDir, onProgress)
-                    }
-                } catch (directError: Exception) {
-                    // Fallback: if direct HTTP fails and not cancelled, retry via yt-dlp automatically
-                    if (task.engineMode == DownloadEngineMode.DIRECT_HTTP && task.id !in cancelledJobs) {
-                        app.registry.updateTask(task.id, statusLine = "Retrying via yt-dlp...")
-                        app.downloadEngine.executeDownload(task, workDir, onProgress)
-                    } else {
-                        throw directError
-                    }
-                }
+                val downloadedFile = runPipelineWithFallback(task, workDir, cancelFlag, onProgress)
 
-                if (task.id in cancelledJobs) {
+                if (cancelFlag.get()) {
                     app.registry.updateTask(
                         jobId = task.id,
                         status = DownloadStatus.CANCELLED,
@@ -150,7 +144,7 @@ class DownloadService : Service() {
                 )
                 notificationManager.notify(notifId, buildFinishedNotification(task.title, "Saved to ${saved.displayPath}"))
             } catch (e: Exception) {
-                if (task.id in cancelledJobs) {
+                if (cancelFlag.get() || e is InterruptedException) {
                     app.registry.updateTask(
                         jobId = task.id,
                         status = DownloadStatus.CANCELLED,
@@ -169,7 +163,7 @@ class DownloadService : Service() {
                     notificationManager.notify(notifId, buildFinishedNotification(task.title, "Failed: ${classified.message}"))
                 }
             } finally {
-                cancelledJobs.remove(task.id)
+                cancelFlags.remove(task.id)
                 activeJobIds.remove(task.id)
                 runCatching { workDir.deleteRecursively() }
                 if (activeJobIds.isEmpty()) {
@@ -178,6 +172,118 @@ class DownloadService : Service() {
                     stopSelf()
                 }
             }
+        }
+    }
+
+    private suspend fun runPipelineWithFallback(
+        task: DownloadTask,
+        workDir: File,
+        cancelFlag: AtomicBoolean,
+        onProgress: (Float, Long, String) -> Unit
+    ): File {
+        val outExt = if (task.isAudioOnly) task.filename.substringAfterLast('.', "m4a") else "mp4"
+        val muxOutFile = File(workDir, "final_output.$outExt")
+
+        // Explicit yt-dlp mode
+        if (task.actionMode == DownloadActionMode.YTDLP || task.engineMode == DownloadEngineMode.YTDLP) {
+            return app.downloadEngine.executeDownload(task, File(workDir, "ytdlp"), onProgress)
+        }
+
+        // Primary on-device execution based on engineMode
+        return try {
+            when (task.engineMode) {
+                DownloadEngineMode.ON_DEVICE_YOUTUBE -> {
+                    app.youTubeEngine.download(task, workDir, muxOutFile, cancelFlag, onProgress)
+                }
+                DownloadEngineMode.ON_DEVICE_HLS_DASH -> {
+                    val isDash = task.streamType == StreamType.DASH ||
+                        task.url.contains(".mpd", ignoreCase = true)
+                    if (isDash) {
+                        app.hlsDashEngine.downloadDashStream(
+                            mpdUrl = task.url,
+                            targetHeight = task.targetHeight,
+                            headers = task.headers,
+                            workDir = workDir,
+                            outputFile = muxOutFile,
+                            audioOnly = task.isAudioOnly,
+                            audioExt = outExt,
+                            cancelFlag = cancelFlag
+                        ) { pct, msg -> onProgress(pct, -1L, msg) }
+                    } else {
+                        app.hlsDashEngine.downloadHlsStream(
+                            playlistUrl = task.directVideoUrl ?: task.url,
+                            audioPlaylistUrl = task.directAudioUrl,
+                            targetHeight = task.targetHeight,
+                            headers = task.headers,
+                            workDir = workDir,
+                            outputFile = muxOutFile,
+                            audioOnly = task.isAudioOnly,
+                            audioExt = outExt,
+                            cancelFlag = cancelFlag
+                        ) { pct, msg -> onProgress(pct, -1L, msg) }
+                    }
+                }
+                DownloadEngineMode.ON_DEVICE_MUX -> {
+                    val vUrl = task.directVideoUrl ?: task.url
+                    val aUrl = task.directAudioUrl
+                    if (".m3u8" in vUrl.lowercase()) {
+                        app.hlsDashEngine.downloadHlsStream(
+                            playlistUrl = vUrl,
+                            audioPlaylistUrl = aUrl,
+                            targetHeight = task.targetHeight,
+                            headers = task.headers,
+                            workDir = workDir,
+                            outputFile = muxOutFile,
+                            audioOnly = task.isAudioOnly,
+                            audioExt = outExt,
+                            cancelFlag = cancelFlag
+                        ) { pct, msg -> onProgress(pct, -1L, msg) }
+                    } else {
+                        onProgress(5f, -1L, "Downloading video track...")
+                        val vFile = File(workDir, "mux_video.mp4")
+                        app.hlsDashEngine.downloadDirectToFile(vUrl, task.headers, vFile, cancelFlag) { pct ->
+                            val scale = if (aUrl != null) 0.70f else 0.90f
+                            onProgress(5f + pct * scale, -1L, "Video ${pct.toInt()}%")
+                        }
+                        val aFile = aUrl?.let { audioU ->
+                            onProgress(76f, -1L, "Downloading audio track...")
+                            val f = File(workDir, "mux_audio.m4a")
+                            app.hlsDashEngine.downloadDirectToFile(audioU, task.headers, f, cancelFlag) { pct ->
+                                onProgress(76f + pct * 0.16f, -1L, "Audio ${pct.toInt()}%")
+                            }
+                            f
+                        }
+                        onProgress(93f, -1L, "Muxing on-device...")
+                        app.onDeviceMuxer.muxVideoAndAudio(
+                            videoFile = vFile,
+                            audioFile = aFile,
+                            outputFile = muxOutFile,
+                            audioOnly = task.isAudioOnly,
+                            audioExt = outExt
+                        )
+                    }
+                }
+                DownloadEngineMode.DIRECT_HTTP -> {
+                    val directTarget = task.copy(url = task.directVideoUrl ?: task.url)
+                    val dl = app.directDownloader.download(directTarget, File(workDir, "direct"), onProgress)
+                    if (task.isAudioOnly) {
+                        app.onDeviceMuxer.muxVideoAndAudio(dl, null, muxOutFile, audioOnly = true, audioExt = outExt)
+                    } else {
+                        dl
+                    }
+                }
+                DownloadEngineMode.YTDLP -> {
+                    app.downloadEngine.executeDownload(task, File(workDir, "ytdlp"), onProgress)
+                }
+            }
+        } catch (onDeviceErr: Exception) {
+            if (cancelFlag.get() || onDeviceErr is InterruptedException) throw onDeviceErr
+            // In SMART mode, automatically fall back to yt-dlp (matching ROUTING.md)
+            if (task.actionMode == DownloadActionMode.SMART) {
+                app.registry.updateTask(task.id, statusLine = "On-device failed, falling back to yt-dlp...")
+                return app.downloadEngine.executeDownload(task, File(workDir, "ytdlp_fb"), onProgress)
+            }
+            throw onDeviceErr
         }
     }
 
@@ -254,7 +360,7 @@ class DownloadService : Service() {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MediaSniff::DownloadLock")
         }
         if (wakeLock?.isHeld == false) {
-            wakeLock?.acquire(60 * 60 * 1000L) // 1 hour safety cap
+            wakeLock?.acquire(60 * 60 * 1000L)
         }
     }
 

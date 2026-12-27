@@ -13,25 +13,54 @@ import net.mediasniff.android.core.DownloadTask
 import net.mediasniff.android.core.FormatOption
 import net.mediasniff.android.core.Protocol
 import net.mediasniff.android.core.SmartName
+import net.mediasniff.android.core.StreamFilters
 import net.mediasniff.android.core.StreamType
 import java.io.File
 import java.util.Locale
 
 /**
- * In-process replacement for coapp/coapp.py using youtubedl-android (yt-dlp + ffmpeg).
+ * Coordinates metadata probing (On-Device Innertube / HLS / DASH first, yt-dlp fallback)
+ * and yt-dlp execution via youtubedl-android.
  */
-class DownloadEngine(private val context: Context) {
+class DownloadEngine(
+    private val context: Context,
+    private val youTubeEngine: YouTubeInnertubeEngine,
+    private val hlsDashEngine: HlsDashEngine
+) {
 
     suspend fun fetchInfo(
         url: String,
         headers: Map<String, String> = emptyMap(),
         useCookies: Boolean = false
     ): DetectedStream = withContext(Dispatchers.IO) {
-        val cookieFile = if (useCookies) CookieHelper.exportEphemeralCookieFile(context, url) else null
+        val lower = url.lowercase(Locale.US)
+
+        // 1. On-Device YouTube Innertube (instant, no bot-check 403)
+        if (StreamFilters.isYouTubeUrl(url)) {
+            runCatching { youTubeEngine.fetchMetadata(url) }.getOrNull()?.let { return@withContext it }
+        }
+
+        // 2. On-Device HLS / DASH / Vimeo master.json parser
+        if (".m3u8" in lower || ".mpd" in lower || "master.json" in lower) {
+            runCatching {
+                hlsDashEngine.parseManifestToStream(url, headers, headers["Referer"])
+            }.getOrNull()?.let { return@withContext it }
+        }
+
+        // 3. Fallback: yt-dlp --dump-json
+        val isYt = StreamFilters.isYouTubeUrl(url)
+        val cookieFile = if (useCookies && !isYt) {
+            CookieHelper.exportEphemeralCookieFile(context, url)
+        } else {
+            null
+        }
         try {
             val request = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
                 addOption("--no-warnings")
+                if (isYt) {
+                    addOption("--extractor-args", "youtube:player_client=android_vr,ios,tv")
+                }
                 applyHeaders(headers)
                 cookieFile?.let { addOption("--cookies", it.absolutePath) }
             }
@@ -49,7 +78,8 @@ class DownloadEngine(private val context: Context) {
     ): File {
         outputDir.mkdirs()
         val stem = task.filename.substringBeforeLast('.', missingDelimiterValue = task.filename)
-        val cookieFile = if (task.useCookies) {
+        val isYt = task.streamType == StreamType.YOUTUBE || StreamFilters.isYouTubeUrl(task.url)
+        val cookieFile = if (task.useCookies && !isYt) {
             CookieHelper.exportEphemeralCookieFile(context, task.cookieDomainUrl, task.url)
         } else {
             null
@@ -63,6 +93,11 @@ class DownloadEngine(private val context: Context) {
                 addOption("--progress")
                 addOption("--no-warnings")
 
+                if (isYt) {
+                    // Without Deno on Android, android_vr/ios/tv clients avoid JS n-challenge 403
+                    addOption("--extractor-args", "youtube:player_client=android_vr,ios,tv")
+                }
+
                 if (task.isAudioOnly) {
                     addOption("-f", task.formatSelector.ifBlank { "bestaudio/best" })
                     addOption("-x")
@@ -73,7 +108,7 @@ class DownloadEngine(private val context: Context) {
                     addOption("--merge-output-format", "mp4")
                 }
 
-                addOption("-o", "${outputDir.absolutePath}/${stem}.%(ext)s")
+                addOption("-o", "${outputDir.absolutePath}/$stem.%(ext)s")
                 applyHeaders(task.headers)
                 cookieFile?.let { addOption("--cookies", it.absolutePath) }
             }
@@ -111,7 +146,7 @@ class DownloadEngine(private val context: Context) {
             when (k.lowercase(Locale.US)) {
                 "referer" -> addOption("--referer", v)
                 "user-agent" -> addOption("--user-agent", v)
-                "cookie" -> Unit // Handled strictly via ephemeral --cookies file
+                "cookie" -> Unit
                 else -> if (v.isNotBlank()) addOption("--add-header", "$k:$v")
             }
         }
@@ -148,7 +183,8 @@ class DownloadEngine(private val context: Context) {
             uploader = info.uploader,
             headers = headers,
             formats = formats,
-            isDrm = isDrm
+            isDrm = isDrm,
+            parsed = true
         )
     }
 
@@ -187,7 +223,7 @@ class DownloadEngine(private val context: Context) {
                     else -> "${h}p"
                 }
                 options += FormatOption(
-                    id = "video_${h}",
+                    id = "video_$h",
                     label = tag,
                     selector = "bestvideo[height<=$h][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$h]+bestaudio/best[height<=$h]/best",
                     height = h,
@@ -197,7 +233,6 @@ class DownloadEngine(private val context: Context) {
             }
         }
 
-        // Audio-only options
         options += FormatOption(
             id = "audio_m4a",
             label = "Audio Only (M4A)",

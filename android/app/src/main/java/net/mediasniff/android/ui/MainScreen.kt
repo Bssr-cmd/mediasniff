@@ -99,7 +99,15 @@ fun MainScreen(
             when (activeTab) {
                 0 -> SnifferTab(
                     detectedStreams = detectedStreams,
+                    desktopMode = settings.desktopUserAgent,
+                    defaultQuality = settings.defaultQuality,
+                    onToggleDesktopMode = { viewModel.setDesktopUserAgent(it) },
                     onSelectStream = { viewModel.openStreamSheet(it) },
+                    onQuickDownload = { stream, fmt, mode ->
+                        viewModel.startDownload(stream, fmt, stream.title, mode)
+                        activeTab = 1
+                    },
+                    onCopyUrl = { viewModel.copyUrl(context, it) },
                     onClearStreams = { viewModel.clearDetectedStreams() },
                     onInspectCurrentUrl = { viewModel.analyzeUrl(it) }
                 )
@@ -133,8 +141,12 @@ fun MainScreen(
             defaultQuality = settings.defaultQuality,
             isFetching = isFetching,
             onDismiss = { viewModel.closeStreamSheet() },
-            onDownload = { format, customTitle ->
-                viewModel.startDownload(stream, format, customTitle)
+            onDownload = { format, customTitle, actionMode, audio ->
+                viewModel.startDownload(stream, format, customTitle, actionMode, audio)
+                activeTab = 1
+            },
+            onDownloadSubtitle = { sub, customTitle ->
+                viewModel.downloadSubtitle(stream, sub, customTitle)
                 activeTab = 1
             },
             onRefreshFormats = { viewModel.refreshStreamInfo(stream) },

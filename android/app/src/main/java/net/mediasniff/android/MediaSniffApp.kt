@@ -15,6 +15,9 @@ import net.mediasniff.android.data.DownloadHistoryStore
 import net.mediasniff.android.data.MediaRegistry
 import net.mediasniff.android.engine.DirectDownloader
 import net.mediasniff.android.engine.DownloadEngine
+import net.mediasniff.android.engine.HlsDashEngine
+import net.mediasniff.android.engine.OnDeviceMuxer
+import net.mediasniff.android.engine.YouTubeInnertubeEngine
 
 class MediaSniffApp : Application() {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -22,6 +25,12 @@ class MediaSniffApp : Application() {
     lateinit var preferences: AppPreferences
         private set
     lateinit var registry: MediaRegistry
+        private set
+    lateinit var onDeviceMuxer: OnDeviceMuxer
+        private set
+    lateinit var hlsDashEngine: HlsDashEngine
+        private set
+    lateinit var youTubeEngine: YouTubeInnertubeEngine
         private set
     lateinit var downloadEngine: DownloadEngine
         private set
@@ -31,8 +40,11 @@ class MediaSniffApp : Application() {
     override fun onCreate() {
         super.onCreate()
         preferences = AppPreferences(this)
-        registry = MediaRegistry(DownloadHistoryStore(this))
-        downloadEngine = DownloadEngine(this)
+        onDeviceMuxer = OnDeviceMuxer(this)
+        hlsDashEngine = HlsDashEngine(this, onDeviceMuxer)
+        youTubeEngine = YouTubeInnertubeEngine(hlsDashEngine, onDeviceMuxer)
+        registry = MediaRegistry(DownloadHistoryStore(this), hlsDashEngine)
+        downloadEngine = DownloadEngine(this, youTubeEngine, hlsDashEngine)
         directDownloader = DirectDownloader()
 
         createNotificationChannel()

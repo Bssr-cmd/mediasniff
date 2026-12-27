@@ -16,13 +16,17 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import net.mediasniff.android.MediaSniffApp
 import net.mediasniff.android.core.AppSettings
+import net.mediasniff.android.core.AudioOption
 import net.mediasniff.android.core.DetectedStream
+import net.mediasniff.android.core.DownloadActionMode
 import net.mediasniff.android.core.DownloadEngineMode
 import net.mediasniff.android.core.DownloadTask
 import net.mediasniff.android.core.FormatOption
 import net.mediasniff.android.core.Protocol
 import net.mediasniff.android.core.SmartName
+import net.mediasniff.android.core.StreamFilters
 import net.mediasniff.android.core.StreamType
+import net.mediasniff.android.core.SubtitleOption
 import net.mediasniff.android.engine.DownloadService
 import java.util.UUID
 
@@ -92,30 +96,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshStreamInfo(stream: DetectedStream) {
-        analyzeUrl(stream.url, stream.headers)
+        analyzeUrl(stream.pageUrl ?: stream.url, stream.headers)
     }
 
-    fun startDownload(stream: DetectedStream, format: FormatOption, customTitle: String) {
+    fun startDownload(
+        stream: DetectedStream,
+        format: FormatOption,
+        customTitle: String,
+        actionMode: DownloadActionMode = DownloadActionMode.SMART,
+        selectedAudio: AudioOption? = null
+    ) {
         val currentSettings = settings.value
-        val ext = if (format.isAudioOnly) format.ext.ifBlank { currentSettings.audioFormat } else format.ext.ifBlank { "mp4" }
+        val ext = if (format.isAudioOnly) {
+            format.ext.ifBlank { currentSettings.audioFormat }
+        } else {
+            format.ext.ifBlank { "mp4" }
+        }
         val sanitizedFilename = SmartName.sanitize(
             rawName = customTitle.ifBlank { stream.title },
             ext = ".$ext"
         )
+        val targetHeight = format.height.takeIf { it > 0 }
+            ?: currentSettings.defaultQuality.toIntOrNull()
+            ?: 1080
 
-        val useDirectHttp = currentSettings.preferDirectHttp &&
-            stream.type == StreamType.DIRECT &&
-            !format.isAudioOnly
+        val effectiveVideoUrl = format.directUrl ?: stream.url
+        val effectiveAudioUrl = selectedAudio?.url ?: format.audioUrl ?: stream.audioUrl
+
+        val engineMode = when (actionMode) {
+            DownloadActionMode.YTDLP -> DownloadEngineMode.YTDLP
+            DownloadActionMode.MUX -> when {
+                stream.type == StreamType.YOUTUBE || StreamFilters.isYouTubeUrl(stream.url) ->
+                    DownloadEngineMode.ON_DEVICE_YOUTUBE
+                ".m3u8" in effectiveVideoUrl.lowercase() || ".mpd" in effectiveVideoUrl.lowercase() ||
+                    stream.type == StreamType.HLS || stream.type == StreamType.DASH ->
+                    DownloadEngineMode.ON_DEVICE_HLS_DASH
+                else -> DownloadEngineMode.ON_DEVICE_MUX
+            }
+            DownloadActionMode.SMART -> when {
+                stream.type == StreamType.YOUTUBE || StreamFilters.isYouTubeUrl(stream.url) ->
+                    DownloadEngineMode.ON_DEVICE_YOUTUBE
+                ".m3u8" in effectiveVideoUrl.lowercase() || ".mpd" in effectiveVideoUrl.lowercase() ||
+                    stream.type == StreamType.HLS || stream.type == StreamType.DASH ->
+                    DownloadEngineMode.ON_DEVICE_HLS_DASH
+                format.isDash || (effectiveAudioUrl != null && effectiveAudioUrl != effectiveVideoUrl) ->
+                    DownloadEngineMode.ON_DEVICE_MUX
+                stream.type == StreamType.DIRECT || format.isDirect ->
+                    if (currentSettings.preferDirectHttp && !format.isAudioOnly) DownloadEngineMode.DIRECT_HTTP else DownloadEngineMode.YTDLP
+                stream.type == StreamType.INSTAGRAM && format.directUrl != null ->
+                    DownloadEngineMode.DIRECT_HTTP
+                stream.type == StreamType.VIMEO && format.directUrl != null ->
+                    DownloadEngineMode.DIRECT_HTTP
+                else -> DownloadEngineMode.YTDLP
+            }
+        }
+
+        // For yt-dlp actionMode on YouTube/IG/Vimeo, pass the canonical page URL so yt-dlp extracts cleanly
+        val taskUrl = if (engineMode == DownloadEngineMode.YTDLP && !stream.pageUrl.isNullOrBlank() &&
+            (stream.type == StreamType.YOUTUBE || stream.type == StreamType.INSTAGRAM || stream.type == StreamType.VIMEO)
+        ) {
+            stream.pageUrl
+        } else {
+            stream.url
+        }
 
         val task = DownloadTask(
             id = UUID.randomUUID().toString(),
-            url = stream.url,
+            url = taskUrl,
             title = customTitle.ifBlank { stream.title },
             filename = sanitizedFilename,
             streamType = stream.type,
             formatSelector = format.selector,
+            targetHeight = targetHeight,
             isAudioOnly = format.isAudioOnly,
-            engineMode = if (useDirectHttp) DownloadEngineMode.DIRECT_HTTP else DownloadEngineMode.YTDLP,
+            actionMode = actionMode,
+            engineMode = engineMode,
+            directVideoUrl = effectiveVideoUrl,
+            directAudioUrl = effectiveAudioUrl,
+            fallbackVideoUrls = stream.directVideoUrls,
+            fallbackAudioUrls = stream.directAudioUrls,
+            visitorData = stream.visitorData,
             headers = stream.headers,
             useCookies = currentSettings.useWebViewCookies,
             cookieDomainUrl = stream.pageUrl ?: stream.url,
@@ -124,7 +184,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         DownloadService.enqueue(app, task)
         _selectedStream.value = null
-        showToast("Download started: $sanitizedFilename")
+        val modeTag = when (actionMode) {
+            DownloadActionMode.SMART -> "Download"
+            DownloadActionMode.MUX -> "On-Device Mux"
+            DownloadActionMode.YTDLP -> "yt-dlp"
+        }
+        showToast("$modeTag started: $sanitizedFilename")
+    }
+
+    fun downloadSubtitle(stream: DetectedStream, subtitle: SubtitleOption, customTitle: String) {
+        val filename = SmartName.sanitize(
+            rawName = "${customTitle.ifBlank { stream.title }}_${subtitle.language ?: subtitle.label}",
+            ext = ".${subtitle.ext.ifBlank { "vtt" }}"
+        )
+        val task = DownloadTask(
+            id = UUID.randomUUID().toString(),
+            url = subtitle.url,
+            title = "$customTitle (${subtitle.label})",
+            filename = filename,
+            streamType = StreamType.DIRECT,
+            formatSelector = "best",
+            actionMode = DownloadActionMode.SMART,
+            engineMode = DownloadEngineMode.DIRECT_HTTP,
+            directVideoUrl = subtitle.url,
+            headers = stream.headers
+        )
+        DownloadService.enqueue(app, task)
+        showToast("Downloading subtitle: $filename")
     }
 
     fun cancelDownload(jobId: String) {
@@ -184,4 +270,5 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAudioFormat(fmt: String) = viewModelScope.launch { app.preferences.setAudioFormat(fmt) }
     fun setUseWebViewCookies(enabled: Boolean) = viewModelScope.launch { app.preferences.setUseWebViewCookies(enabled) }
     fun setPreferDirectHttp(enabled: Boolean) = viewModelScope.launch { app.preferences.setPreferDirectHttp(enabled) }
+    fun setDesktopUserAgent(enabled: Boolean) = viewModelScope.launch { app.preferences.setDesktopUserAgent(enabled) }
 }

@@ -10,8 +10,147 @@
   // Android WebView native bridge adapter (replaces window.postMessage -> content.js)
   function emitMs(payload) {
     try {
+      if (payload && typeof payload === 'object' && !payload.pageTitle) {
+        payload.pageTitle = document.title || '';
+        payload.pageUrl = payload.pageUrl || location.href;
+      }
       if (window.MediaSniffBridge && typeof window.MediaSniffBridge.postMessage === 'function') {
         window.MediaSniffBridge.postMessage(JSON.stringify(payload));
+      }
+    } catch (_) {}
+  }
+
+  // Ported from content/content.js: DOM <video>/<audio>/<iframe> embed & manifest scanner
+  const _msDomReportedUrls = new Set();
+  const _msEmbedReported = new Set();
+  const _MS_MEDIA_REGEX = /\.(mp4|webm|mkv|avi|mov|flv|wmv|m4v|mp3|aac|ogg|opus|flac|wav|m4a|m3u8|mpd)(\?|#|$)/i;
+
+  function _msIsChunkUrl(url) {
+    if (!url || typeof url !== 'string') return false;
+    if (/(?:cdninstagram\.com|fbcdn\.net)/i.test(url)) return true;
+    if (/[?&](?:bytestart|byteend)=/i.test(url)) return true;
+    if (/[?&]range=\d+-\d+/i.test(url) && !/\.(m3u8|mpd)/i.test(url)) return true;
+    if (/(?:vod-adaptive[^/]*\.vimeocdn\.com|skyfire\.vimeocdn\.com)/i.test(url) && !/\.(m3u8|mpd)|master\.json/i.test(url)) return true;
+    return false;
+  }
+
+  async function _msResolveVimeoConfig(vimeoId, search) {
+    if (!vimeoId || _msEmbedReported.has('vimeo_' + vimeoId)) return;
+    _msEmbedReported.add('vimeo_' + vimeoId);
+    try {
+      const resp = await fetch('https://player.vimeo.com/video/' + vimeoId + '/config' + (search || ''), { credentials: 'include' });
+      if (resp.ok) {
+        const cfg = await resp.json();
+        if (cfg && (cfg.request?.files || cfg.files || cfg.video)) {
+          emitMs({ type: 'MS_VIMEO_RESPONSE', data: cfg });
+        }
+      }
+    } catch (_) {}
+  }
+
+  function _msScanDomAndEmbeds() {
+    try {
+      // 1. Scan iframes for YouTube / Vimeo embeds (mirrors content/content.js)
+      const iframes = document.querySelectorAll('iframe');
+      for (const iframe of iframes) {
+        const src = iframe.src || iframe.getAttribute('data-src');
+        if (!src) continue;
+        try {
+          const u = new URL(src, document.baseURI);
+          if (u.hostname.includes('vimeo.com')) {
+            const vm = u.pathname.match(/\/video\/([^/?#]+)/);
+            if (vm) _msResolveVimeoConfig(vm[1], u.search || '');
+          } else if (u.hostname.includes('youtube.com') || u.hostname.includes('youtube-nocookie.com')) {
+            const ym = u.pathname.match(/\/(?:embed|v)\/([^/?#]+)/);
+            if (ym && !_msEmbedReported.has('yt_' + ym[1])) {
+              _msEmbedReported.add('yt_' + ym[1]);
+              emitMs({
+                type: 'MS_DOM_EMBED',
+                embedType: 'youtube',
+                id: ym[1],
+                url: 'https://www.youtube.com/watch?v=' + ym[1],
+                title: iframe.getAttribute('title') || document.title || 'Embedded YouTube Video'
+              });
+            }
+          }
+        } catch (_) {}
+      }
+
+      // 2. Skip generic DOM media scraping on Instagram & YouTube (dedicated pipelines handle them)
+      const host = location.hostname.toLowerCase();
+      if (host.includes('instagram.com') || host.includes('youtube.com')) return;
+
+      const found = [];
+      const mediaEls = document.querySelectorAll('video, audio');
+      for (const el of mediaEls) {
+        const candidates = [el.src, el.currentSrc];
+        for (const s of el.querySelectorAll('source')) candidates.push(s.src);
+        for (const attr of ['data-src', 'data-video', 'data-mp4', 'data-stream', 'data-url', 'data-hls', 'data-hls-url', 'data-playlist', 'data-file', 'data-media']) {
+          const val = el.getAttribute(attr);
+          if (val) candidates.push(val);
+        }
+        for (const raw of candidates) {
+          if (!raw || raw.startsWith('blob:') || raw.startsWith('data:') || _msIsChunkUrl(raw)) continue;
+          try {
+            const resolved = new URL(raw, document.baseURI).href;
+            if (resolved.startsWith('http') && (_MS_MEDIA_REGEX.test(resolved) || el.tagName === 'VIDEO')) {
+              found.push({ url: resolved, title: el.getAttribute('title') || el.getAttribute('aria-label') || document.title || '' });
+            }
+          } catch (_) {}
+        }
+      }
+
+      for (const item of found) {
+        if (_msDomReportedUrls.has(item.url)) continue;
+        _msDomReportedUrls.add(item.url);
+        const low = item.url.toLowerCase();
+        if (low.includes('.m3u8')) {
+          reportManifest(item.url, null, 'hls');
+        } else if (low.includes('.mpd')) {
+          reportManifest(item.url, null, 'dash');
+        } else {
+          emitMs({ type: 'MS_DOM_MEDIA', url: item.url, title: item.title || document.title || '' });
+        }
+      }
+    } catch (_) {}
+  }
+
+  function _msScanInstagramFallback() {
+    try {
+      if (!location.hostname.includes('instagram.com')) return;
+      // Fallback for mobile logged-out IG pages where GraphQL is skipped: og:video or active <video>
+      const sc = location.pathname.match(/\/(?:reel|reels|p)\/([a-zA-Z0-9_-]+)/)?.[1];
+      if (!sc || reportedIgMedia.has(sc)) return;
+      const ogVideo = document.querySelector('meta[property="og:video"], meta[property="og:video:secure_url"]')?.getAttribute('content');
+      const ogTitle = document.querySelector('meta[property="og:title"]')?.getAttribute('content') || document.title || '';
+      const ogImage = document.querySelector('meta[property="og:image"]')?.getAttribute('content') || null;
+      if (ogVideo && ogVideo.startsWith('http')) {
+        reportInstagramMedia([{
+          id: sc,
+          shortcode: sc,
+          username: '',
+          caption: ogTitle,
+          thumbnail: ogImage,
+          videoVersions: [{ url: ogVideo, width: 0, height: 720, label: '720p', isDirect: true }],
+          dashVariants: [],
+          dashAudio: [],
+          pageUrl: location.href
+        }]);
+        return;
+      }
+      const vid = document.querySelector('video[src^="http"]');
+      if (vid && vid.src) {
+        reportInstagramMedia([{
+          id: sc,
+          shortcode: sc,
+          username: '',
+          caption: ogTitle,
+          thumbnail: vid.poster || ogImage,
+          videoVersions: [{ url: vid.src, width: vid.videoWidth || 0, height: vid.videoHeight || 720, label: (vid.videoHeight || 720) + 'p', isDirect: true }],
+          dashVariants: [],
+          dashAudio: [],
+          pageUrl: location.href
+        }]);
       }
     } catch (_) {}
   }
@@ -891,8 +1030,13 @@
     if (location.href !== _lastInjectHref) {
       _lastInjectHref = location.href;
       window._lastSentYtVideoId = null;
+      _msDomReportedUrls.clear();
+      _msEmbedReported.clear();
+      emitMs({ type: 'MS_SPA_NAVIGATED', url: location.href });
       forceYt = true;
     }
+    _msScanDomAndEmbeds();
+    scanScriptsForManifests();
     if (location.hostname.includes('youtube.com')) {
       getPlayerResponse(forceYt);
     }
@@ -902,11 +1046,26 @@
       const sc = shortcodeHint || location.pathname.match(/\/(?:reel|reels|p)\/([a-zA-Z0-9_-]+)/)?.[1];
       if (sc) {
         fetchInstagramReelData(sc);
+        setTimeout(_msScanInstagramFallback, 1200);
       }
     }
   }
 
-  window.__msTriggerScan = function (sc) { window._lastSentYtVideoId = null; runScrapers(sc, true); };
+  window.__msTriggerScan = function (sc) {
+    window._lastSentYtVideoId = null;
+    _msDomReportedUrls.clear();
+    _msEmbedReported.clear();
+    runScrapers(sc, true);
+  };
+  try {
+    const origPush = history.pushState;
+    history.pushState = function () {
+      const r = origPush.apply(this, arguments);
+      setTimeout(() => runScrapers(null, true), 250);
+      return r;
+    };
+    window.addEventListener('popstate', () => setTimeout(() => runScrapers(null, true), 250));
+  } catch (_) {}
   setTimeout(runScrapers, 500);
   setTimeout(runScrapers, 1500);
   setInterval(runScrapers, 5000);

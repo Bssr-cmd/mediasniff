@@ -2,6 +2,8 @@ package net.mediasniff.android.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -14,10 +16,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Merge
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -43,32 +48,45 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import net.mediasniff.android.core.AudioOption
 import net.mediasniff.android.core.DetectedStream
+import net.mediasniff.android.core.DownloadActionMode
 import net.mediasniff.android.core.FormatOption
+import net.mediasniff.android.core.SubtitleOption
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun StreamSheet(
     stream: DetectedStream,
     defaultQuality: String,
     isFetching: Boolean,
     onDismiss: () -> Unit,
-    onDownload: (FormatOption, String) -> Unit,
+    onDownload: (FormatOption, String, DownloadActionMode, AudioOption?) -> Unit,
+    onDownloadSubtitle: (SubtitleOption, String) -> Unit,
     onRefreshFormats: () -> Unit,
     onCopyUrl: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var editableTitle by remember(stream.id, stream.title) { mutableStateOf(stream.title) }
-    val initialFormat = remember(stream.id, stream.formats, defaultQuality) {
+
+    val availableFormats = remember(stream.formats) {
+        stream.formats.ifEmpty {
+            listOf(FormatOption("best", "Best Available (MP4)", "bestvideo+bestaudio/best"))
+        }
+    }
+
+    val initialFormat = remember(stream.id, availableFormats, defaultQuality) {
         val targetH = defaultQuality.toIntOrNull() ?: 1080
-        stream.formats
+        availableFormats
             .filterNot { it.isAudioOnly }
             .sortedBy { kotlin.math.abs(it.height - targetH) }
             .firstOrNull()
-            ?: stream.formats.firstOrNull()
-            ?: FormatOption("best", "Best Available", "bestvideo+bestaudio/best")
+            ?: availableFormats.first()
     }
-    var selectedFormat by remember(stream.id, stream.formats) { mutableStateOf(initialFormat) }
+    var selectedFormat by remember(stream.id, availableFormats) { mutableStateOf(initialFormat) }
+    var selectedAudio by remember(stream.id, stream.audioRenditions) {
+        mutableStateOf(stream.audioRenditions.firstOrNull())
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -81,7 +99,7 @@ fun StreamSheet(
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             // Header with thumbnail + type badge
             Row(
@@ -100,17 +118,32 @@ fun StreamSheet(
                     Spacer(Modifier.width(12.dp))
                 }
                 Column(modifier = Modifier.weight(1f)) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(6.dp)
-                    ) {
-                        Text(
-                            text = stream.type.label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = stream.type.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                        stream.qualityLabel?.takeIf { it.isNotBlank() }?.let { q ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = q,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(
@@ -151,7 +184,7 @@ fun StreamSheet(
                 }
             }
 
-            // Inline filename editor (SmartName sanitized on save)
+            // Inline filename editor
             OutlinedTextField(
                 value = editableTitle,
                 onValueChange = { editableTitle = it },
@@ -181,8 +214,12 @@ fun StreamSheet(
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                stream.formats.forEach { fmt ->
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                availableFormats.forEach { fmt ->
                     val sizeLabel = if (fmt.estimatedBytes > 0) " • ${formatFileSize(fmt.estimatedBytes)}" else ""
                     FilterChip(
                         selected = selectedFormat.id == fmt.id,
@@ -198,35 +235,96 @@ fun StreamSheet(
                             Icon(
                                 imageVector = if (fmt.isAudioOnly) Icons.Default.AudioFile else Icons.Default.VideoFile,
                                 contentDescription = null,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(16.dp)
                             )
-                        },
-                        modifier = Modifier.fillMaxWidth()
+                        }
                     )
                 }
             }
 
-            // Actions
+            // Audio tracks if present (HLS / DASH / YouTube)
+            if (stream.audioRenditions.size > 1 && !selectedFormat.isAudioOnly) {
+                Text(
+                    text = "Audio Track",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    stream.audioRenditions.forEach { audio ->
+                        FilterChip(
+                            selected = selectedAudio?.id == audio.id,
+                            onClick = { selectedAudio = audio },
+                            label = { Text(audio.label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        )
+                    }
+                }
+            }
+
+            // Subtitles if present
+            if (stream.subtitles.isNotEmpty()) {
+                Text(
+                    text = "Subtitles",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    stream.subtitles.forEach { sub ->
+                        OutlinedButton(onClick = { onDownloadSubtitle(sub, editableTitle) }) {
+                            Icon(Icons.Default.Subtitles, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("${sub.label} (.${sub.ext})")
+                        }
+                    }
+                }
+            }
+
+            // Primary action: Download (On-Device primary + yt-dlp fallback)
+            Button(
+                onClick = { onDownload(selectedFormat, editableTitle, DownloadActionMode.SMART, selectedAudio) },
+                enabled = !stream.isDrm,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(if (selectedFormat.isAudioOnly) "Download Audio" else "Download (On-Device + Fallback)")
+            }
+
+            // Desktop-parity secondary actions: Mux (On-Device), yt-dlp, Copy URL
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                OutlinedButton(
+                    onClick = { onDownload(selectedFormat, editableTitle, DownloadActionMode.MUX, selectedAudio) },
+                    enabled = !stream.isDrm,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Merge, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Mux", maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = { onDownload(selectedFormat, editableTitle, DownloadActionMode.YTDLP, selectedAudio) },
+                    enabled = !stream.isDrm,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("yt-dlp", maxLines = 1)
+                }
                 OutlinedButton(
                     onClick = onCopyUrl,
                     modifier = Modifier.weight(1f)
                 ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Copy URL")
-                }
-                Button(
-                    onClick = { onDownload(selectedFormat, editableTitle) },
-                    enabled = !stream.isDrm,
-                    modifier = Modifier.weight(1.6f)
-                ) {
-                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (selectedFormat.isAudioOnly) "Download Audio" else "Download Video")
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Copy", maxLines = 1)
                 }
             }
         }

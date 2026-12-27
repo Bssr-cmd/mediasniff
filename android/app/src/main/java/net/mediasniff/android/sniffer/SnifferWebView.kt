@@ -16,34 +16,54 @@ import net.mediasniff.android.core.DetectedStream
 import net.mediasniff.android.core.FormatOption
 import net.mediasniff.android.core.Protocol
 import net.mediasniff.android.core.SmartName
+import net.mediasniff.android.core.StreamFilters
 import net.mediasniff.android.core.StreamType
 import net.mediasniff.android.data.MediaRegistry
 import java.util.Locale
 
 /**
- * Configures an Android WebView for media sniffing:
- * - Intercepts .m3u8 / .mpd / direct .mp4 / googlevideo requests via shouldInterceptRequest
- * - Injects adapted assets/inject.js at document start (with fallback on onPageStarted)
- * - Routes detected payloads to MediaRegistry via MediaSniffBridge
+ * Sniffer WebView matching desktop service-worker.js + content.js + inject.js:
+ * - Thread-safe cached pageUrl/pageTitle (never calls WebView methods from IO thread!)
+ * - Clears per-page detected streams on navigation
+ * - Filters out segment/CDN chunk noise (vod-adaptive vimeocdn, cdninstagram, .ts, .m4s, range=)
+ * - Captures googlevideo runtime streams onto the active YouTube card
+ * - Supports Desktop vs Mobile User-Agent switching
  */
 object SnifferWebViewFactory {
     private val DIRECT_MEDIA_REGEX = Regex("""\.(mp4|webm|mkv|mov|mp3|m4a|aac)(\?|#|$)""", RegexOption.IGNORE_CASE)
+    private const val DESKTOP_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    class Holder(val webView: WebView, private val defaultMobileUa: String) {
+        fun setDesktopMode(enabled: Boolean) {
+            webView.settings.userAgentString = if (enabled) DESKTOP_UA else defaultMobileUa
+            webView.settings.useWideViewPort = true
+            webView.settings.loadWithOverviewMode = true
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     fun create(
         context: Context,
         registry: MediaRegistry,
+        initialDesktopMode: Boolean,
         onPageChanged: (url: String, title: String) -> Unit,
         onLoadingProgress: (Int) -> Unit
-    ): WebView {
+    ): Holder {
         val injectScript = runCatching {
             context.assets.open("inject.js").bufferedReader().use { it.readText() }
         }.getOrNull().orEmpty()
 
-        return WebView(context).apply {
+        // Main-thread updated volatile snapshots so IO-thread shouldInterceptRequest never throws CalledFromWrongThreadException
+        var cachedUrl: String? = null
+        var cachedTitle: String? = null
+        var defaultMobileUa = ""
+
+        val webView = WebView(context).apply {
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 
+            defaultMobileUa = settings.userAgentString.replace("; wv", "")
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -55,14 +75,13 @@ object SnifferWebViewFactory {
                 builtInZoomControls = true
                 displayZoomControls = false
                 cacheMode = WebSettings.LOAD_DEFAULT
-                // Mobile Chrome UA improves YouTube/Instagram compatibility
-                userAgentString = userAgentString.replace("; wv", "")
+                userAgentString = if (initialDesktopMode) DESKTOP_UA else defaultMobileUa
             }
 
             val bridge = MediaSniffBridge(
                 registry = registry,
-                currentPageUrl = { url },
-                currentPageTitle = { title }
+                currentPageUrl = { cachedUrl },
+                currentPageTitle = { cachedTitle }
             )
             addJavascriptInterface(bridge, "MediaSniffBridge")
 
@@ -78,8 +97,12 @@ object SnifferWebViewFactory {
                 }
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {
+                    if (!title.isNullOrBlank()) {
+                        cachedTitle = title
+                    }
                     val u = view?.url ?: return
-                    onPageChanged(u, title.orEmpty())
+                    cachedUrl = u
+                    onPageChanged(u, cachedTitle.orEmpty())
                 }
             }
 
@@ -87,17 +110,31 @@ object SnifferWebViewFactory {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     if (!url.isNullOrBlank()) {
-                        onPageChanged(url, view?.title.orEmpty())
+                        cachedUrl = url
+                        cachedTitle = view?.title?.takeIf { it.isNotBlank() } ?: cachedTitle
+                        registry.onPageNavigated(url)
+                        onPageChanged(url, cachedTitle.orEmpty())
                     }
                     if (!hasDocStartScript && injectScript.isNotBlank()) {
                         view?.evaluateJavascript(injectScript, null)
                     }
                 }
 
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    if (!url.isNullOrBlank() && !isReload) {
+                        cachedUrl = url
+                        registry.onPageNavigated(url)
+                        onPageChanged(url, view?.title.orEmpty())
+                    }
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     if (!url.isNullOrBlank()) {
-                        onPageChanged(url, view?.title.orEmpty())
+                        cachedUrl = url
+                        cachedTitle = view?.title?.takeIf { it.isNotBlank() } ?: cachedTitle
+                        onPageChanged(url, cachedTitle.orEmpty())
                     }
                     if (injectScript.isNotBlank()) {
                         view?.evaluateJavascript(injectScript, null)
@@ -110,19 +147,21 @@ object SnifferWebViewFactory {
                 ): WebResourceResponse? {
                     val req = request ?: return null
                     val reqUrl = req.url?.toString().orEmpty()
-                    if (reqUrl.startsWith("http")) {
+                    if (!StreamFilters.shouldIgnoreUrl(reqUrl)) {
                         inspectRequestUrl(
                             registry = registry,
                             requestUrl = reqUrl,
                             headers = req.requestHeaders.orEmpty(),
-                            pageUrl = runCatching { view?.url }.getOrNull(),
-                            pageTitle = runCatching { view?.title }.getOrNull()
+                            pageUrl = cachedUrl,
+                            pageTitle = cachedTitle
                         )
                     }
                     return null
                 }
             }
         }
+
+        return Holder(webView, defaultMobileUa)
     }
 
     fun triggerRescan(webView: WebView?) {
@@ -140,47 +179,76 @@ object SnifferWebViewFactory {
         pageTitle: String?
     ) {
         val lower = requestUrl.lowercase(Locale.US)
-        val cleanTitle = SmartName.cleanTitle(pageTitle).ifBlank { SmartName.hostname(pageUrl).ifBlank { "Untitled" } }
+        val cleanTitle = SmartName.cleanTitle(pageTitle).ifBlank {
+            SmartName.hostname(pageUrl).ifBlank { "Video" }
+        }
+        val safeHeaders = headers.filterKeys { !it.equals("cookie", ignoreCase = true) }
 
+        // 1. Handle googlevideo.com runtime capture (exact service-worker.js logic)
+        if (StreamFilters.isGoogleVideo(requestUrl)) {
+            if ("ctier=a" in lower || "adformat=" in lower || "ad_type=" in lower) return
+            val videoId = Regex("""(?:v=|youtu\.be/|/shorts/|/live/|/embed/)([a-zA-Z0-9_-]{11})""")
+                .find(pageUrl.orEmpty())?.groupValues?.getOrNull(1)
+                ?: Regex("""[?&]docid=([a-zA-Z0-9_-]{11})""").find(requestUrl)?.groupValues?.getOrNull(1)
+                ?: return
+
+            val isAudio = "mime=audio" in lower || "itag=140" in lower || "itag=251" in lower || "itag=139" in lower
+            val isVideo = !isAudio && ("mime=video" in lower || "itag=" in lower)
+            if (!isAudio && !isVideo) return
+
+            val cleanGvUrl = StreamFilters.canonicalDirectUrl(requestUrl)
+            val key = if (isAudio) {
+                if ("itag=251" in lower || "audio/webm" in lower) "webm" else "mp4"
+            } else {
+                "default"
+            }
+            registry.attachYouTubeRuntimeStream(
+                videoId = videoId,
+                isAudio = isAudio,
+                key = key,
+                cleanUrl = cleanGvUrl,
+                pageUrl = pageUrl,
+                titleHint = cleanTitle
+            )
+            return
+        }
+
+        // 2. Drop noisy segments & CDN chunk requests (vimeocdn adaptive chunks, instagram cdn, .ts, .m4s, range=)
+        if (StreamFilters.isSegmentOrCdnChunk(requestUrl)) return
+
+        // 3. Classify manifests & progressive files
         val type = when {
             ".m3u8" in lower -> StreamType.HLS
             ".mpd" in lower -> StreamType.DASH
-            "googlevideo.com/videoplayback" in lower -> {
-                if (!pageUrl.isNullOrBlank() && ("youtube.com/watch" in pageUrl || "youtube.com/shorts/" in pageUrl)) {
-                    registry.upsertStream(
-                        DetectedStream(
-                            id = Protocol.generateMediaId("youtube", pageUrl),
-                            url = pageUrl,
-                            pageUrl = pageUrl,
-                            title = cleanTitle,
-                            type = StreamType.YOUTUBE,
-                            headers = headers.filterKeys { !it.equals("cookie", ignoreCase = true) },
-                            formats = listOf(
-                                FormatOption("video_1080", "1080p (Full HD)", "bestvideo[height<=1080]+bestaudio/best", height = 1080),
-                                FormatOption("video_720", "720p (HD)", "bestvideo[height<=720]+bestaudio/best", height = 720),
-                                FormatOption("audio_m4a", "Audio Only (M4A)", "bestaudio/best", ext = "m4a", isAudioOnly = true)
-                            )
-                        )
-                    )
-                }
-                return
-            }
-            DIRECT_MEDIA_REGEX.containsMatchIn(lower) && "init" !in lower -> StreamType.DIRECT
+            "master.json" in lower && "vimeocdn.com" in lower -> StreamType.VIMEO
+            DIRECT_MEDIA_REGEX.containsMatchIn(lower) -> StreamType.DIRECT
             else -> return
         }
 
-        val safeHeaders = headers.filterKeys { !it.equals("cookie", ignoreCase = true) }
+        val finalUrl = if (type == StreamType.DIRECT) StreamFilters.canonicalDirectUrl(requestUrl) else requestUrl
+        val ext = SmartName.inferExtension(finalUrl, type).removePrefix(".")
+        val mergedHeaders = buildMap {
+            putAll(safeHeaders)
+            if (!containsKey("Referer") && !pageUrl.isNullOrBlank()) put("Referer", pageUrl)
+        }
+
         registry.upsertStream(
             DetectedStream(
-                id = Protocol.generateMediaId(type.name.lowercase(Locale.US), requestUrl),
-                url = requestUrl,
+                id = Protocol.generateMediaId(type.name.lowercase(Locale.US), finalUrl),
+                url = finalUrl,
                 pageUrl = pageUrl,
                 title = cleanTitle,
                 type = type,
-                headers = safeHeaders,
+                headers = mergedHeaders,
+                qualityLabel = when (type) {
+                    StreamType.HLS -> "HLS"
+                    StreamType.DASH -> "DASH"
+                    StreamType.VIMEO -> "Vimeo"
+                    else -> ext.uppercase(Locale.US)
+                },
                 formats = when (type) {
                     StreamType.DIRECT -> listOf(
-                        FormatOption("direct", "Direct File", "best", ext = SmartName.inferExtension(requestUrl, type).removePrefix("."))
+                        FormatOption("direct", "Direct File ($ext)", "best", ext = ext, isDirect = true, directUrl = finalUrl)
                     )
                     else -> listOf(
                         FormatOption("best", "Best Quality (${type.label} → MP4)", "bestvideo+bestaudio/best", ext = "mp4"),
@@ -188,7 +256,8 @@ object SnifferWebViewFactory {
                         FormatOption("video_720", "720p (HD)", "bestvideo[height<=720]+bestaudio/best", height = 720, ext = "mp4"),
                         FormatOption("audio_m4a", "Audio Only (M4A)", "bestaudio/best", ext = "m4a", isAudioOnly = true)
                     )
-                }
+                },
+                parsed = (type == StreamType.DIRECT)
             )
         )
     }

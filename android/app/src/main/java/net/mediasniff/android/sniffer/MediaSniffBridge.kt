@@ -1,17 +1,21 @@
 package net.mediasniff.android.sniffer
 
 import android.webkit.JavascriptInterface
+import net.mediasniff.android.core.AudioOption
 import net.mediasniff.android.core.DetectedStream
 import net.mediasniff.android.core.FormatOption
 import net.mediasniff.android.core.Protocol
 import net.mediasniff.android.core.SmartName
+import net.mediasniff.android.core.StreamFilters
 import net.mediasniff.android.core.StreamType
 import net.mediasniff.android.data.MediaRegistry
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 /**
- * Replaces content/content.js — receives MS_* payloads straight from assets/inject.js.
+ * Native bridge replacing content/content.js + service-worker.js message handlers.
+ * Receives MS_* payloads from assets/inject.js on any page/iframe.
  */
 class MediaSniffBridge(
     private val registry: MediaRegistry,
@@ -22,15 +26,24 @@ class MediaSniffBridge(
     fun postMessage(rawJson: String) {
         try {
             val payload = JSONObject(rawJson)
-            val pageUrl = currentPageUrl()
-            val pageTitle = SmartName.cleanTitle(currentPageTitle()).ifBlank { "Untitled" }
+            val pageUrl = payload.optString("pageUrl").takeIf { it.isNotBlank() } ?: currentPageUrl()
+            val rawTitle = payload.optString("pageTitle").takeIf { it.isNotBlank() } ?: currentPageTitle()
+            val pageTitle = SmartName.cleanTitle(rawTitle).ifBlank {
+                SmartName.hostname(pageUrl).ifBlank { "Video" }
+            }
 
             when (payload.optString("type")) {
+                "MS_SPA_NAVIGATED" -> {
+                    val navUrl = payload.optString("url").takeIf { it.isNotBlank() } ?: return
+                    registry.onPageNavigated(navUrl)
+                }
                 "MS_MANIFEST_DETECTED" -> handleManifest(payload, pageUrl, pageTitle)
                 "MS_YT_RESPONSE" -> handleYouTube(payload, pageUrl, pageTitle)
                 "MS_VIMEO_RESPONSE" -> handleVimeo(payload, pageUrl, pageTitle)
                 "MS_INSTAGRAM_RESPONSE" -> handleInstagram(payload, pageUrl, pageTitle)
-                "MS_GOOGLEVIDEO_URL" -> handleGoogleVideo(pageUrl, pageTitle)
+                "MS_DOM_MEDIA" -> handleDomMedia(payload, pageUrl, pageTitle)
+                "MS_DOM_EMBED" -> handleDomEmbed(payload, pageUrl)
+                "MS_GOOGLEVIDEO_URL" -> handleGoogleVideoUrl(payload.optString("url"), pageUrl, pageTitle)
             }
         } catch (_: Exception) {
             // Ignore malformed page payloads
@@ -55,8 +68,8 @@ class MediaSniffBridge(
         }
 
         registry.upsertStream(
-            DetectedStream(
-                id = Protocol.generateMediaId(type.name.lowercase(), manifestUrl),
+            stream = DetectedStream(
+                id = Protocol.generateMediaId(type.name.lowercase(Locale.US), manifestUrl),
                 url = manifestUrl,
                 pageUrl = pageUrl,
                 title = pageTitle,
@@ -64,7 +77,8 @@ class MediaSniffBridge(
                 headers = headers,
                 isDrm = isDrm,
                 formats = defaultManifestFormats(isDash)
-            )
+            ),
+            preloadedManifest = content
         )
     }
 
@@ -72,66 +86,135 @@ class MediaSniffBridge(
         val data = payload.optJSONObject("data") ?: return
         val videoDetails = data.optJSONObject("videoDetails")
         val videoId = videoDetails?.optString("videoId")?.takeIf { it.isNotBlank() } ?: return
-        val title = SmartName.cleanTitle(videoDetails.optString("title")).ifBlank { pageTitle }
+        val rawTitle = SmartName.cleanTitle(videoDetails.optString("title")).ifBlank { pageTitle }
+        val author = videoDetails.optString("author").takeIf { it.isNotBlank() }
+        val fullTitle = if (author != null && !rawTitle.startsWith(author, ignoreCase = true)) {
+            "$author - $rawTitle"
+        } else {
+            rawTitle
+        }
         val watchUrl = "https://www.youtube.com/watch?v=$videoId"
         val thumb = videoDetails.optJSONObject("thumbnail")
             ?.optJSONArray("thumbnails")
             ?.let { arr -> if (arr.length() > 0) arr.optJSONObject(arr.length() - 1)?.optString("url") else null }
+            ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
         val durationSec = videoDetails.optString("lengthSeconds").toLongOrNull() ?: 0L
-        val uploader = videoDetails.optString("author").takeIf { it.isNotBlank() }
+        val visitorData = payload.optString("visitorData").takeIf { it.isNotBlank() && it != "null" }
 
-        val formats = parseYouTubeHeights(data.optJSONObject("streamingData"))
+        val formats = parseYouTubeFormats(data.optJSONObject("streamingData"))
         registry.upsertStream(
             DetectedStream(
                 id = Protocol.generateMediaId("youtube", watchUrl),
                 url = watchUrl,
                 pageUrl = pageUrl ?: watchUrl,
-                title = title,
+                title = fullTitle,
                 type = StreamType.YOUTUBE,
                 thumbnailUrl = thumb,
                 durationSec = durationSec,
-                uploader = uploader,
-                formats = formats
+                uploader = author,
+                visitorData = visitorData,
+                youtubeId = videoId,
+                qualityLabel = formats.firstOrNull { !it.isAudioOnly }?.label ?: "YouTube",
+                formats = formats,
+                isLive = videoDetails.optBoolean("isLive", false),
+                parsed = true
             )
         )
     }
 
-    private fun handleGoogleVideo(pageUrl: String?, pageTitle: String) {
-        // Fallback: if a googlevideo chunk fires before YT player JSON, register the active watch page URL
-        if (pageUrl.isNullOrBlank()) return
-        if (!pageUrl.contains("youtube.com/watch") && !pageUrl.contains("youtube.com/shorts/")) return
-        registry.upsertStream(
-            DetectedStream(
-                id = Protocol.generateMediaId("youtube", pageUrl),
-                url = pageUrl,
-                pageUrl = pageUrl,
-                title = pageTitle,
-                type = StreamType.YOUTUBE,
-                formats = defaultYouTubeFormats()
-            )
+    private fun handleGoogleVideoUrl(gvUrl: String, pageUrl: String?, pageTitle: String) {
+        if (gvUrl.isBlank()) return
+        if ("ctier=A" in gvUrl || "adformat=" in gvUrl || "ad_type=" in gvUrl) return
+        val videoId = extractActiveYouTubeId(pageUrl) ?: return
+        val cleanUrl = StreamFilters.canonicalDirectUrl(gvUrl)
+        val isAudio = "mime=audio" in gvUrl || "itag=140" in gvUrl || "itag=251" in gvUrl || "itag=139" in gvUrl
+        val key = if (isAudio) {
+            if ("itag=251" in gvUrl || "audio/webm" in gvUrl) "webm" else "mp4"
+        } else {
+            "default"
+        }
+        registry.attachYouTubeRuntimeStream(
+            videoId = videoId,
+            isAudio = isAudio,
+            key = key,
+            cleanUrl = cleanUrl,
+            pageUrl = pageUrl,
+            titleHint = pageTitle
         )
     }
 
     private fun handleVimeo(payload: JSONObject, pageUrl: String?, pageTitle: String) {
         val data = payload.optJSONObject("data") ?: return
         val video = data.optJSONObject("video")
-        val title = SmartName.cleanTitle(video?.optString("title")).ifBlank { pageTitle }
         val videoId = video?.optString("id")?.takeIf { it.isNotBlank() }
-        val canonicalUrl = pageUrl ?: videoId?.let { "https://vimeo.com/$it" } ?: return
-        val thumb = video?.optJSONObject("thumbs")?.optString("base")?.takeIf { it.isNotBlank() }
+        val title = SmartName.cleanTitle(video?.optString("title")).ifBlank { pageTitle }
+        val thumb = video?.optJSONObject("thumbs")?.let { t ->
+            t.optString("1280").ifBlank { t.optString("960").ifBlank { t.optString("640").ifBlank { t.optString("base") } } }
+        }?.takeIf { it.isNotBlank() }
         val durationSec = video?.optLong("duration", 0L) ?: 0L
+
+        val files = data.optJSONObject("request")?.optJSONObject("files") ?: data.optJSONObject("files")
+        var masterHlsUrl: String? = null
+        val hlsObj = files?.optJSONObject("hls")
+        if (hlsObj != null) {
+            val defaultCdn = hlsObj.optString("default_cdn")
+            val cdns = hlsObj.optJSONObject("cdns")
+            masterHlsUrl = cdns?.optJSONObject(defaultCdn)?.optString("url")
+                ?.takeIf { it.isNotBlank() }
+                ?: cdns?.keys()?.asSequence()?.firstNotNullOfOrNull { k ->
+                    cdns.optJSONObject(k)?.optString("url")?.takeIf { it.isNotBlank() }
+                }
+        }
+
+        val progArray = files?.optJSONArray("progressive")
+        val progFormats = mutableListOf<FormatOption>()
+        if (progArray != null) {
+            for (i in 0 until progArray.length()) {
+                val p = progArray.optJSONObject(i) ?: continue
+                val u = p.optString("url").takeIf { it.isNotBlank() } ?: continue
+                val h = p.optInt("height", 0)
+                val w = p.optInt("width", 0)
+                val label = p.optString("quality").ifBlank { if (h > 0) "${h}p" else "MP4" }
+                progFormats += FormatOption(
+                    id = "vimeo_prog_${h}_$i",
+                    label = "$label (MP4)",
+                    selector = "bestvideo[height<=${h.coerceAtLeast(1080)}]+bestaudio/best",
+                    height = h,
+                    width = w,
+                    ext = "mp4",
+                    isDirect = true,
+                    directUrl = u
+                )
+            }
+        }
+        progFormats.sortByDescending { it.height }
+
+        val targetUrl = masterHlsUrl ?: progFormats.firstOrNull()?.directUrl ?: pageUrl ?: return
+        val canonicalId = Protocol.generateMediaId("vimeo", videoId ?: targetUrl)
+        val headers = pageUrl?.let { mapOf("Referer" to it) } ?: emptyMap()
+
+        val formats = if (progFormats.isNotEmpty()) {
+            progFormats + listOf(
+                FormatOption("audio_m4a", "Audio Only (M4A)", "bestaudio/best", ext = "m4a", isAudioOnly = true, directUrl = targetUrl)
+            )
+        } else {
+            defaultManifestFormats(isDash = false)
+        }
 
         registry.upsertStream(
             DetectedStream(
-                id = Protocol.generateMediaId("vimeo", canonicalUrl),
-                url = canonicalUrl,
-                pageUrl = pageUrl ?: canonicalUrl,
+                id = canonicalId,
+                url = targetUrl,
+                pageUrl = pageUrl ?: targetUrl,
                 title = title,
                 type = StreamType.VIMEO,
                 thumbnailUrl = thumb,
                 durationSec = durationSec,
-                headers = pageUrl?.let { mapOf("Referer" to it) } ?: emptyMap(),
-                formats = defaultManifestFormats(isDash = false)
+                headers = headers,
+                vimeoId = videoId,
+                qualityLabel = formats.firstOrNull()?.label ?: "Vimeo",
+                formats = formats,
+                parsed = masterHlsUrl == null && progFormats.isNotEmpty()
             )
         )
     }
@@ -141,49 +224,184 @@ class MediaSniffBridge(
         for (i in 0 until items.length()) {
             val item = items.optJSONObject(i) ?: continue
             val shortcode = item.optString("shortcode").takeIf { it.isNotBlank() }
-            val versions = item.optJSONArray("video_versions")
-            val firstProgressiveUrl = versions?.optJSONObject(0)?.optString("url")?.takeIf { it.isNotBlank() }
-            val targetUrl = shortcode?.let { "https://www.instagram.com/reel/$it/" }
-                ?: firstProgressiveUrl
+            val username = item.optString("username").takeIf { it.isNotBlank() }
+            val captionRaw = item.optString("caption").replace("\r", " ").replace("\n", " ").trim()
+            val caption = if (captionRaw.length > 60) captionRaw.take(57) + "..." else captionRaw
+            val title = when {
+                username != null && caption.isNotBlank() -> "@$username - $caption"
+                username != null -> "Instagram Reel by @$username"
+                caption.isNotBlank() -> "Instagram Reel - $caption"
+                else -> pageTitle
+            }
+            val thumb = item.optString("thumbnail").takeIf { it.isNotBlank() && it != "null" }
+            val durationSec = item.optDouble("duration", 0.0).toLong()
+
+            // Merge progressive videoVersions + DASH dashVariants + dashAudio (exact desktop mergeInstagramFormats parity)
+            val progList = parseIgFormatArray(item.optJSONArray("videoVersions"), isDash = false)
+            val dashList = parseIgFormatArray(item.optJSONArray("dashVariants"), isDash = true)
+            val audioList = parseIgAudioArray(item.optJSONArray("dashAudio"))
+            val defaultAudioUrl = audioList.firstOrNull()?.url
+
+            val maxProgH = progList.maxOfOrNull { it.height } ?: 0
+            val maxDashH = dashList.maxOfOrNull { it.height } ?: 0
+            val topIsDash = maxDashH > maxProgH && defaultAudioUrl != null
+
+            val mergedByHeight = LinkedHashMap<Int, FormatOption>()
+            val combinedCandidates = if (topIsDash) dashList + progList else progList + dashList
+            for (cand in combinedCandidates.sortedByDescending { it.height * 10_000_000L + it.bitrate }) {
+                val hKey = cand.height
+                val existing = mergedByHeight[hKey]
+                if (existing == null || (cand.isDirect && !cand.isDash && cand.height >= maxDashH)) {
+                    val label = if (cand.isDash) "${cand.height}p (HD Mux)" else "${cand.height}p (MP4)"
+                    mergedByHeight[hKey] = cand.copy(
+                        label = if (cand.height > 0) label else cand.label,
+                        audioUrl = if (cand.isDash) defaultAudioUrl else null
+                    )
+                }
+            }
+
+            val finalFormats = mergedByHeight.values.toMutableList()
+            if (defaultAudioUrl != null || finalFormats.isNotEmpty()) {
+                finalFormats += FormatOption(
+                    id = "ig_audio_m4a",
+                    label = "Audio Only (M4A)",
+                    selector = "bestaudio/best",
+                    ext = "m4a",
+                    isAudioOnly = true,
+                    directUrl = defaultAudioUrl ?: finalFormats.firstOrNull()?.directUrl
+                )
+            }
+
+            val bestFmt = finalFormats.firstOrNull()
+            val reelUrl = item.optString("pageUrl").takeIf { it.isNotBlank() }
+                ?: shortcode?.let { "https://www.instagram.com/reel/$it/" }
                 ?: pageUrl
                 ?: continue
-            val caption = SmartName.cleanTitle(item.optString("caption")).ifBlank { pageTitle }
-            val thumb = item.optString("thumbnail").takeIf { it.isNotBlank() }
-            val uploader = item.optString("username").takeIf { it.isNotBlank() }
 
             registry.upsertStream(
                 DetectedStream(
-                    id = Protocol.generateMediaId("instagram", targetUrl),
-                    url = targetUrl,
-                    pageUrl = pageUrl ?: targetUrl,
-                    title = caption.take(90),
+                    id = Protocol.generateMediaId("instagram", shortcode ?: reelUrl),
+                    url = bestFmt?.directUrl ?: reelUrl,
+                    pageUrl = reelUrl,
+                    title = title,
                     type = StreamType.INSTAGRAM,
                     thumbnailUrl = thumb,
-                    uploader = uploader,
+                    durationSec = durationSec,
+                    uploader = username,
                     headers = mapOf("Referer" to "https://www.instagram.com/"),
-                    formats = listOf(
-                        FormatOption("best", "Best Quality (1080p DASH/MP4)", "bestvideo+bestaudio/best", height = 1080, ext = "mp4"),
-                        FormatOption("video_720", "720p (HD)", "bestvideo[height<=720]+bestaudio/best[height<=720]/best", height = 720, ext = "mp4"),
-                        FormatOption("audio_m4a", "Audio Only (M4A)", "bestaudio/best", ext = "m4a", isAudioOnly = true)
-                    )
+                    formats = finalFormats.ifEmpty {
+                        listOf(FormatOption("best", "Best Quality", "bestvideo+bestaudio/best"))
+                    },
+                    audioRenditions = audioList,
+                    audioUrl = defaultAudioUrl,
+                    shortcode = shortcode,
+                    qualityLabel = bestFmt?.label ?: "HD",
+                    parsed = finalFormats.isNotEmpty()
                 )
             )
         }
     }
 
-    private fun parseYouTubeHeights(streamingData: JSONObject?): List<FormatOption> {
+    private fun handleDomMedia(payload: JSONObject, pageUrl: String?, pageTitle: String) {
+        val mediaUrl = payload.optString("url").takeIf { it.isNotBlank() } ?: return
+        if (StreamFilters.isSegmentOrCdnChunk(mediaUrl)) return
+        val title = SmartName.cleanTitle(payload.optString("title")).ifBlank { pageTitle }
+        val canonical = StreamFilters.canonicalDirectUrl(mediaUrl)
+        val ext = SmartName.inferExtension(canonical, StreamType.DIRECT).removePrefix(".")
+        registry.upsertStream(
+            DetectedStream(
+                id = Protocol.generateMediaId("direct", canonical),
+                url = canonical,
+                pageUrl = pageUrl,
+                title = title,
+                type = StreamType.DIRECT,
+                headers = pageUrl?.let { mapOf("Referer" to it) } ?: emptyMap(),
+                qualityLabel = ext.uppercase(Locale.US),
+                formats = listOf(
+                    FormatOption("direct", "Direct File ($ext)", "best", ext = ext, isDirect = true, directUrl = canonical)
+                ),
+                parsed = true
+            )
+        )
+    }
+
+    private fun handleDomEmbed(payload: JSONObject, pageUrl: String?) {
+        if (payload.optString("embedType") != "youtube") return
+        val videoId = payload.optString("id").takeIf { it.isNotBlank() } ?: return
+        val watchUrl = payload.optString("url").ifBlank { "https://www.youtube.com/watch?v=$videoId" }
+        val title = SmartName.cleanTitle(payload.optString("title")).ifBlank { "Embedded YouTube Video" }
+        registry.upsertStream(
+            DetectedStream(
+                id = Protocol.generateMediaId("youtube", watchUrl),
+                url = watchUrl,
+                pageUrl = pageUrl ?: watchUrl,
+                title = title,
+                type = StreamType.YOUTUBE,
+                thumbnailUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+                youtubeId = videoId,
+                formats = defaultYouTubeFormats()
+            )
+        )
+    }
+
+    private fun parseIgFormatArray(arr: JSONArray?, isDash: Boolean): List<FormatOption> {
+        if (arr == null) return emptyList()
+        val list = mutableListOf<FormatOption>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val u = obj.optString("url").takeIf { it.isNotBlank() } ?: continue
+            val h = obj.optInt("height", 0)
+            val w = obj.optInt("width", 0)
+            val bw = obj.optLong("bandwidth", 0L)
+            list += FormatOption(
+                id = "ig_${if (isDash) "dash" else "prog"}_${h}_$i",
+                label = if (h > 0) "${h}p" else "HD",
+                selector = "bestvideo+bestaudio/best",
+                height = h,
+                width = w,
+                bitrate = bw,
+                ext = "mp4",
+                isDash = isDash,
+                isDirect = !isDash,
+                directUrl = u
+            )
+        }
+        return list
+    }
+
+    private fun parseIgAudioArray(arr: JSONArray?): List<AudioOption> {
+        if (arr == null) return emptyList()
+        val list = mutableListOf<AudioOption>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val u = obj.optString("url").takeIf { it.isNotBlank() } ?: continue
+            val bw = obj.optLong("bandwidth", 0L)
+            list += AudioOption(
+                id = "ig_aud_$i",
+                label = obj.optString("label").ifBlank { "Default Audio" },
+                url = u,
+                bitrate = bw,
+                isDash = true
+            )
+        }
+        return list.sortedByDescending { it.bitrate }
+    }
+
+    private fun parseYouTubeFormats(streamingData: JSONObject?): List<FormatOption> {
         val heights = mutableSetOf<Int>()
         for (key in listOf("adaptiveFormats", "formats")) {
             val arr = streamingData?.optJSONArray(key) ?: continue
             for (i in 0 until arr.length()) {
-                val h = arr.optJSONObject(i)?.optInt("height", 0) ?: 0
+                val f = arr.optJSONObject(i) ?: continue
+                if (!f.optString("mimeType").startsWith("video/")) continue
+                val h = f.optInt("height", 0)
                 if (h >= 144) heights.add(h)
             }
         }
         if (heights.isEmpty()) return defaultYouTubeFormats()
         return heights.sortedDescending().take(6).map { h ->
             FormatOption(
-                id = "video_$h",
+                id = "yt_$h",
                 label = when {
                     h >= 2160 -> "${h}p (4K)"
                     h >= 1440 -> "${h}p (2K)"
@@ -201,11 +419,17 @@ class MediaSniffBridge(
         )
     }
 
+    private fun extractActiveYouTubeId(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        return Regex("""(?:v=|youtu\.be/|/shorts/|/live/|/embed/)([a-zA-Z0-9_-]{11})""")
+            .find(url)?.groupValues?.getOrNull(1)
+    }
+
     private fun defaultYouTubeFormats(): List<FormatOption> = listOf(
-        FormatOption("video_2160", "2160p (4K)", "bestvideo[height<=2160]+bestaudio/best[height<=2160]/best", height = 2160),
-        FormatOption("video_1080", "1080p (Full HD)", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best", height = 1080),
-        FormatOption("video_720", "720p (HD)", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best", height = 720),
-        FormatOption("video_480", "480p", "bestvideo[height<=480]+bestaudio/best", height = 480),
+        FormatOption("yt_2160", "2160p (4K)", "bestvideo[height<=2160]+bestaudio/best[height<=2160]/best", height = 2160),
+        FormatOption("yt_1080", "1080p (Full HD)", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best", height = 1080),
+        FormatOption("yt_720", "720p (HD)", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best", height = 720),
+        FormatOption("yt_480", "480p", "bestvideo[height<=480]+bestaudio/best", height = 480),
         FormatOption("audio_m4a", "Audio Only (M4A)", "bestaudio[ext=m4a]/bestaudio/best", ext = "m4a", isAudioOnly = true),
         FormatOption("audio_mp3", "Audio Only (MP3)", "bestaudio/best", ext = "mp3", isAudioOnly = true)
     )
