@@ -21,6 +21,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.ContentCopy
@@ -74,6 +75,7 @@ import net.mediasniff.android.sniffer.SnifferWebViewFactory
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SnifferTab(
+    isActive: Boolean,
     detectedStreams: List<DetectedStream>,
     desktopMode: Boolean,
     defaultQuality: String,
@@ -88,6 +90,7 @@ fun SnifferTab(
     val app = context.applicationContext as MediaSniffApp
 
     var addressText by remember { mutableStateOf("https://m.youtube.com") }
+    var isEditingAddress by remember { mutableStateOf(false) }
     var currentUrl by remember { mutableStateOf("https://m.youtube.com") }
     var loadProgress by remember { mutableIntStateOf(0) }
     var canGoBack by remember { mutableStateOf(false) }
@@ -100,7 +103,7 @@ fun SnifferTab(
             initialDesktopMode = desktopMode,
             onPageChanged = { url, _ ->
                 currentUrl = url
-                addressText = url
+                if (!isEditingAddress) addressText = url
             },
             onLoadingProgress = { p -> loadProgress = p }
         ).apply {
@@ -121,7 +124,7 @@ fun SnifferTab(
         canGoBack = webView.canGoBack()
     }
 
-    BackHandler(enabled = canGoBack) {
+    BackHandler(enabled = isActive && canGoBack) {
         webView.goBack()
         canGoBack = webView.canGoBack()
     }
@@ -133,6 +136,7 @@ fun SnifferTab(
     }
 
     fun navigate(raw: String) {
+        isEditingAddress = false
         val trimmed = raw.trim()
         val target = when {
             trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
@@ -171,9 +175,22 @@ fun SnifferTab(
 
                         OutlinedTextField(
                             value = addressText,
-                            onValueChange = { addressText = it },
+                            onValueChange = {
+                                isEditingAddress = true
+                                addressText = it
+                            },
                             singleLine = true,
                             placeholder = { Text("Enter URL or search") },
+                            trailingIcon = {
+                                if (addressText.isNotEmpty()) {
+                                    IconButton(onClick = {
+                                        isEditingAddress = true
+                                        addressText = ""
+                                    }) {
+                                        Icon(Icons.Default.Clear, contentDescription = "Clear URL", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            },
                             keyboardOptions = KeyboardOptions(
                                 keyboardType = KeyboardType.Uri,
                                 imeAction = ImeAction.Go

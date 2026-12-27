@@ -1,5 +1,6 @@
 package net.mediasniff.android.core
 
+import android.net.Uri
 import java.util.Locale
 
 /**
@@ -41,7 +42,6 @@ object StreamFilters {
 
     fun isSegmentOrCdnChunk(url: String): Boolean {
         val lower = url.lowercase(Locale.US)
-        // Always allow playlist/manifest URLs
         if (".m3u8" in lower || ".mpd" in lower || "master.json" in lower) return false
         if (SEGMENT_EXTENSIONS.containsMatchIn(lower)) return true
         if (SEGMENT_URL_PATTERNS.any { it.containsMatchIn(lower) }) return true
@@ -49,6 +49,41 @@ object StreamFilters {
         if (INSTAGRAM_CDN.containsMatchIn(lower)) return true
         if ("init.mp4" in lower || "init_" in lower) return true
         return false
+    }
+
+    fun isVimeoAdaptiveChunk(url: String): Boolean = VIMEO_ADAPTIVE_CHUNK.containsMatchIn(url)
+
+    /**
+     * Port of service-worker.js tryUpgradeSegmentToPlaylist Vimeo candidate builder:
+     * converts vod-adaptive / parcel / avf chunk URLs into candidate master.json / master.m3u8 / playlist.m3u8 URLs.
+     */
+    fun buildVimeoMasterCandidates(chunkUrl: String): List<String> {
+        if (!chunkUrl.contains("vimeocdn.com", ignoreCase = true)) return emptyList()
+        return try {
+            val uri = Uri.parse(chunkUrl)
+            val origin = "${uri.scheme}://${uri.authority}"
+            val p = uri.path.orEmpty()
+            val query = uri.encodedQuery?.let { "?$it" }.orEmpty()
+            val out = LinkedHashSet<String>()
+            val patterns = listOf(
+                Regex("""/avf/.*$"""),
+                Regex("""/[^/]+/avf/.*$"""),
+                Regex("""/(?:v2/)?playlist/av/.*$"""),
+                Regex("""/parcel/(?:video|audio)/.*$"""),
+                Regex("""/sep/(?:video|audio)/.*$""")
+            )
+            for (pat in patterns) {
+                if (pat.containsMatchIn(p)) {
+                    val base = p.replace(pat, "")
+                    out.add("$origin$base/master.json$query")
+                    out.add("$origin$base/master.m3u8$query")
+                    out.add("$origin$base/playlist.m3u8$query")
+                }
+            }
+            out.toList()
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     fun isInstagramCdn(url: String): Boolean = INSTAGRAM_CDN.containsMatchIn(url)

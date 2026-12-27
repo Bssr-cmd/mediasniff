@@ -10,8 +10,8 @@
   // Android WebView native bridge adapter (replaces window.postMessage -> content.js)
   function emitMs(payload) {
     try {
-      if (payload && typeof payload === 'object' && !payload.pageTitle) {
-        payload.pageTitle = document.title || '';
+      if (payload && typeof payload === 'object') {
+        if (!payload.pageTitle) payload.pageTitle = document.title || '';
         payload.pageUrl = payload.pageUrl || location.href;
       }
       if (window.MediaSniffBridge && typeof window.MediaSniffBridge.postMessage === 'function') {
@@ -93,7 +93,7 @@
           if (!raw || raw.startsWith('blob:') || raw.startsWith('data:') || _msIsChunkUrl(raw)) continue;
           try {
             const resolved = new URL(raw, document.baseURI).href;
-            if (resolved.startsWith('http') && (_MS_MEDIA_REGEX.test(resolved) || el.tagName === 'VIDEO')) {
+            if (resolved.startsWith('http') && (_MS_MEDIA_REGEX.test(resolved) || el.tagName === 'VIDEO' || el.tagName === 'AUDIO')) {
               found.push({ url: resolved, title: el.getAttribute('title') || el.getAttribute('aria-label') || document.title || '' });
             }
           } catch (_) {}
@@ -115,42 +115,58 @@
     } catch (_) {}
   }
 
-  function _msScanInstagramFallback() {
+  // Exact port of content/content.js extractInstagramData() <video> + og:video fallback
+  function _msScanInstagramDomAndMeta() {
     try {
       if (!location.hostname.includes('instagram.com')) return;
-      // Fallback for mobile logged-out IG pages where GraphQL is skipped: og:video or active <video>
-      const sc = location.pathname.match(/\/(?:reel|reels|p)\/([a-zA-Z0-9_-]+)/)?.[1];
-      if (!sc || reportedIgMedia.has(sc)) return;
-      const ogVideo = document.querySelector('meta[property="og:video"], meta[property="og:video:secure_url"]')?.getAttribute('content');
-      const ogTitle = document.querySelector('meta[property="og:title"]')?.getAttribute('content') || document.title || '';
-      const ogImage = document.querySelector('meta[property="og:image"]')?.getAttribute('content') || null;
-      if (ogVideo && ogVideo.startsWith('http')) {
-        reportInstagramMedia([{
-          id: sc,
+      const sc = location.pathname.match(/\/(?:reel|reels|p)\/([a-zA-Z0-9_-]+)/)?.[1] || null;
+      const items = [];
+      const videoElements = document.querySelectorAll('video');
+      for (const v of videoElements) {
+        if (v.readyState < 1) {
+          v.addEventListener('loadedmetadata', () => setTimeout(_msScanInstagramDomAndMeta, 200), { once: true });
+          continue;
+        }
+        let rawSrc = v.src || v.currentSrc;
+        if (!rawSrc || rawSrc.startsWith('blob:') || rawSrc.startsWith('data:')) continue;
+        rawSrc = rawSrc.replace(/([?&])(?:bytestart|byteend)=[^&#]*/g, '').replace(/\?&/, '?').replace(/[?&]$/, '');
+        const h = v.videoHeight || 720;
+        const w = v.videoWidth || 0;
+        items.push({
+          id: sc || rawSrc,
           shortcode: sc,
           username: '',
-          caption: ogTitle,
-          thumbnail: ogImage,
-          videoVersions: [{ url: ogVideo, width: 0, height: 720, label: '720p', isDirect: true }],
+          caption: document.title || '',
+          duration: v.duration || 0,
+          thumbnail: v.poster || document.querySelector('meta[property="og:image"]')?.getAttribute('content') || null,
+          videoVersions: [{ url: rawSrc, width: w, height: h, label: h + 'p', isDirect: true }],
           dashVariants: [],
           dashAudio: [],
-          pageUrl: location.href
-        }]);
+          pageUrl: sc ? ('https://www.instagram.com/reel/' + sc + '/') : location.href
+        });
+      }
+      if (items.length > 0) {
+        reportInstagramMedia(items);
         return;
       }
-      const vid = document.querySelector('video[src^="http"]');
-      if (vid && vid.src) {
-        reportInstagramMedia([{
-          id: sc,
-          shortcode: sc,
-          username: '',
-          caption: ogTitle,
-          thumbnail: vid.poster || ogImage,
-          videoVersions: [{ url: vid.src, width: vid.videoWidth || 0, height: vid.videoHeight || 720, label: (vid.videoHeight || 720) + 'p', isDirect: true }],
-          dashVariants: [],
-          dashAudio: [],
-          pageUrl: location.href
-        }]);
+
+      if (sc && !reportedIgMedia.has(sc)) {
+        const ogVideo = document.querySelector('meta[property="og:video"], meta[property="og:video:secure_url"]')?.getAttribute('content');
+        const ogTitle = document.querySelector('meta[property="og:title"]')?.getAttribute('content') || document.title || '';
+        const ogImage = document.querySelector('meta[property="og:image"]')?.getAttribute('content') || null;
+        if (ogVideo && ogVideo.startsWith('http')) {
+          reportInstagramMedia([{
+            id: sc,
+            shortcode: sc,
+            username: '',
+            caption: ogTitle,
+            thumbnail: ogImage,
+            videoVersions: [{ url: ogVideo, width: 0, height: 720, label: '720p', isDirect: true }],
+            dashVariants: [],
+            dashAudio: [],
+            pageUrl: location.href
+          }]);
+        }
       }
     } catch (_) {}
   }
@@ -780,6 +796,8 @@
               response.clone().text().then(content => {
                 reportManifest(url, content.includes('<MPD') ? content : content, 'dash');
               }).catch(() => {});
+            } else if ((ct.startsWith('video/') || ct.startsWith('audio/')) && (cl === 0 || cl > 50000) && !_msIsChunkUrl(url) && !url.includes('googlevideo.com')) {
+              emitMs({ type: 'MS_DOM_MEDIA', url: url, title: document.title || '' });
             } else if (ct.includes('text') || ct.includes('octet-stream') || ct === '') {
               response.clone().text().then(content => {
                 if (content && content.startsWith('#EXTM3U')) {
@@ -967,7 +985,7 @@
     fetchedIgShortcodes.add(shortcode);
     try {
       const queryUrl = `https://www.instagram.com/graphql/query/?doc_id=8845758582119845&variables=${encodeURIComponent(JSON.stringify({ shortcode }))}`;
-      const resp = await fetch(queryUrl, { credentials: 'include', headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+      const resp = await fetch(queryUrl, { credentials: 'include', headers: { 'X-Requested-With': 'XMLHttpRequest', 'X-IG-App-ID': '936619743392459' } });
       if (resp.ok) {
         const json = await resp.json();
         const nodes = findInstagramMediaNodes(json);
@@ -980,7 +998,7 @@
 
     try {
       const fallbackUrl = `https://www.instagram.com/p/${shortcode}/?__a=1&__d=dis`;
-      const resp2 = await fetch(fallbackUrl, { credentials: 'include', headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+      const resp2 = await fetch(fallbackUrl, { credentials: 'include', headers: { 'X-Requested-With': 'XMLHttpRequest', 'X-IG-App-ID': '936619743392459' } });
       if (resp2.ok) {
         const json2 = await resp2.json();
         const nodes2 = findInstagramMediaNodes(json2);
@@ -1046,8 +1064,9 @@
       const sc = shortcodeHint || location.pathname.match(/\/(?:reel|reels|p)\/([a-zA-Z0-9_-]+)/)?.[1];
       if (sc) {
         fetchInstagramReelData(sc);
-        setTimeout(_msScanInstagramFallback, 1200);
       }
+      _msScanInstagramDomAndMeta();
+      setTimeout(_msScanInstagramDomAndMeta, 1000);
     }
   }
 
@@ -1055,16 +1074,38 @@
     window._lastSentYtVideoId = null;
     _msDomReportedUrls.clear();
     _msEmbedReported.clear();
+    reportedIgMedia.clear();
+    fetchedIgShortcodes.clear();
+    reportedManifests.clear();
     runScrapers(sc, true);
   };
+  try {
+    const _msObs = new MutationObserver((muts) => {
+      for (const m of muts) {
+        for (const n of m.addedNodes) {
+          if (n.nodeType === 1 && (n.tagName === 'VIDEO' || n.tagName === 'AUDIO' || n.tagName === 'IFRAME' || n.querySelector?.('video, audio, iframe'))) {
+            setTimeout(() => { _msScanDomAndEmbeds(); _msScanInstagramDomAndMeta(); }, 300);
+            return;
+          }
+        }
+      }
+    });
+    _msObs.observe(document.documentElement, { childList: true, subtree: true });
+  } catch (_) {}
   try {
     const origPush = history.pushState;
     history.pushState = function () {
       const r = origPush.apply(this, arguments);
-      setTimeout(() => runScrapers(null, true), 250);
+      setTimeout(() => runScrapers(null, true), 300);
       return r;
     };
-    window.addEventListener('popstate', () => setTimeout(() => runScrapers(null, true), 250));
+    const origReplace = history.replaceState;
+    history.replaceState = function () {
+      const r = origReplace.apply(this, arguments);
+      setTimeout(() => runScrapers(null, false), 300);
+      return r;
+    };
+    window.addEventListener('popstate', () => setTimeout(() => runScrapers(null, true), 300));
   } catch (_) {}
   setTimeout(runScrapers, 500);
   setTimeout(runScrapers, 1500);

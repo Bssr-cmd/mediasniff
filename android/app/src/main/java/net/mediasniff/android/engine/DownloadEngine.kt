@@ -47,7 +47,7 @@ class DownloadEngine(
             }.getOrNull()?.let { return@withContext it }
         }
 
-        // 3. Fallback: yt-dlp --dump-json
+        // 3. Fallback: yt-dlp --dump-json, then webpage HTML/og:video/m3u8 scraper fallback
         val isYt = StreamFilters.isYouTubeUrl(url)
         val cookieFile = if (useCookies && !isYt) {
             CookieHelper.exportEphemeralCookieFile(context, url)
@@ -66,8 +66,72 @@ class DownloadEngine(
             }
             val info: VideoInfo = YoutubeDL.getInstance().getInfo(request)
             mapVideoInfoToStream(url, info, headers)
+        } catch (ytdlpErr: Exception) {
+            if (isYt) throw ytdlpErr
+            scrapeWebpageFallback(url, headers, useCookies) ?: throw ytdlpErr
         } finally {
             CookieHelper.safeDelete(cookieFile)
+        }
+    }
+
+    private suspend fun scrapeWebpageFallback(
+        url: String,
+        headers: Map<String, String>,
+        useCookies: Boolean
+    ): DetectedStream? {
+        return try {
+            val okClient = okhttp3.OkHttpClient.Builder().followRedirects(true).build()
+            val reqBuilder = okhttp3.Request.Builder()
+                .url(url)
+                .header("User-Agent", headers["User-Agent"] ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            if (useCookies) {
+                runCatching { android.webkit.CookieManager.getInstance().getCookie(url) }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { reqBuilder.header("Cookie", it) }
+            }
+            val html = okClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                resp.body?.string().orEmpty()
+            }
+            if (html.isBlank()) return null
+
+            val pageTitle = Regex("""<title[^>]*>([^<]+)</title>""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)?.trim()
+
+            // Look for .m3u8, .mpd, og:video, or direct .mp4 inside page source
+            val m3u8 = Regex("""https?://[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*""", RegexOption.IGNORE_CASE).find(html)?.value?.replace("\\u0026", "&")
+            if (m3u8 != null) {
+                return hlsDashEngine.parseManifestToStream(m3u8, headers + mapOf("Referer" to url), url, pageTitle)
+            }
+            val mpd = Regex("""https?://[^\s"'<>\\]+\.mpd[^\s"'<>\\]*""", RegexOption.IGNORE_CASE).find(html)?.value?.replace("\\u0026", "&")
+            if (mpd != null) {
+                return hlsDashEngine.parseManifestToStream(mpd, headers + mapOf("Referer" to url), url, pageTitle)
+            }
+            val ogVideo = Regex("""<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)?.replace("&amp;", "&")
+                ?: Regex("""<video[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.getOrNull(1)?.replace("&amp;", "&")
+                ?: Regex("""https?://[^\s"'<>\\]+\.mp4[^\s"'<>\\]*""", RegexOption.IGNORE_CASE).find(html)?.value?.replace("\\u0026", "&")
+
+            if (ogVideo != null && ogVideo.startsWith("http")) {
+                val title = SmartName.bestDisplayTitle(pageTitle, ogVideo, url)
+                val ext = SmartName.inferExtension(ogVideo, StreamType.DIRECT).removePrefix(".")
+                return DetectedStream(
+                    id = Protocol.generateMediaId("direct", ogVideo),
+                    url = ogVideo,
+                    pageUrl = url,
+                    title = title,
+                    type = if ("instagram.com" in url.lowercase(Locale.US)) StreamType.INSTAGRAM else StreamType.DIRECT,
+                    headers = headers + mapOf("Referer" to url),
+                    qualityLabel = ext.uppercase(Locale.US),
+                    formats = listOf(
+                        FormatOption("direct", "Direct ($ext)", "best", ext = ext, isDirect = true, directUrl = ogVideo)
+                    ),
+                    parsed = true
+                )
+            }
+            null
+        } catch (_: Exception) {
+            null
         }
     }
 

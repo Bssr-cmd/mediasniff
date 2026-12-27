@@ -10,11 +10,13 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -96,41 +98,51 @@ fun MainScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            when (activeTab) {
-                0 -> SnifferTab(
-                    detectedStreams = detectedStreams,
-                    desktopMode = settings.desktopUserAgent,
-                    defaultQuality = settings.defaultQuality,
-                    onToggleDesktopMode = { viewModel.setDesktopUserAgent(it) },
-                    onSelectStream = { viewModel.openStreamSheet(it) },
-                    onQuickDownload = { stream, fmt, mode ->
-                        viewModel.startDownload(stream, fmt, stream.title, mode)
-                        activeTab = 1
-                    },
-                    onCopyUrl = { viewModel.copyUrl(context, it) },
-                    onClearStreams = { viewModel.clearDetectedStreams() },
-                    onInspectCurrentUrl = { viewModel.analyzeUrl(it) }
-                )
-                1 -> DownloadsTab(
-                    downloads = downloads,
-                    isFetching = isFetching,
-                    engineReady = engineReady,
-                    engineError = engineError,
-                    onAnalyzeUrl = { viewModel.analyzeUrl(it) },
-                    onCancelDownload = { viewModel.cancelDownload(it) },
-                    onRemoveDownload = { viewModel.removeDownload(it) },
-                    onOpenFile = { viewModel.openDownloadedFile(context, it) },
-                    onClearCompleted = { viewModel.clearCompleted() }
-                )
-                2 -> SettingsTab(
-                    settings = settings,
-                    isUpdatingYtDlp = isUpdatingYtDlp,
-                    onQualityChange = { viewModel.setDefaultQuality(it) },
-                    onAudioFormatChange = { viewModel.setAudioFormat(it) },
-                    onCookiesToggle = { viewModel.setUseWebViewCookies(it) },
-                    onDirectHttpToggle = { viewModel.setPreferDirectHttp(it) },
-                    onUpdateYtDlp = { viewModel.updateYtDlp() }
-                )
+            // Keep SnifferTab (and its WebView) permanently mounted so switching to Downloads/Settings never resets your page
+            SnifferTab(
+                isActive = activeTab == 0,
+                detectedStreams = detectedStreams,
+                desktopMode = settings.desktopUserAgent,
+                defaultQuality = settings.defaultQuality,
+                onToggleDesktopMode = { viewModel.setDesktopUserAgent(it) },
+                onSelectStream = { viewModel.openStreamSheet(it) },
+                onQuickDownload = { stream, fmt, mode ->
+                    viewModel.startDownload(stream, fmt, stream.title, mode)
+                    activeTab = 1
+                },
+                onCopyUrl = { viewModel.copyUrl(context, it) },
+                onClearStreams = { viewModel.clearDetectedStreams() },
+                onInspectCurrentUrl = { viewModel.analyzeUrl(it) }
+            )
+
+            if (activeTab != 0) {
+                Surface(
+                    color = MaterialTheme.colorScheme.background,
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    when (activeTab) {
+                        1 -> DownloadsTab(
+                            downloads = downloads,
+                            isFetching = isFetching,
+                            engineReady = engineReady,
+                            engineError = engineError,
+                            onAnalyzeUrl = { viewModel.analyzeUrl(it) },
+                            onCancelDownload = { viewModel.cancelDownload(it) },
+                            onRemoveDownload = { viewModel.removeDownload(it) },
+                            onOpenFile = { viewModel.openDownloadedFile(context, it) },
+                            onClearCompleted = { viewModel.clearCompleted() }
+                        )
+                        2 -> SettingsTab(
+                            settings = settings,
+                            isUpdatingYtDlp = isUpdatingYtDlp,
+                            onQualityChange = { viewModel.setDefaultQuality(it) },
+                            onAudioFormatChange = { viewModel.setAudioFormat(it) },
+                            onCookiesToggle = { viewModel.setUseWebViewCookies(it) },
+                            onDirectHttpToggle = { viewModel.setPreferDirectHttp(it) },
+                            onUpdateYtDlp = { viewModel.updateYtDlp() }
+                        )
+                    }
+                }
             }
         }
     }

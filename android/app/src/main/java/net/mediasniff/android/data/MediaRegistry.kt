@@ -1,5 +1,6 @@
 package net.mediasniff.android.data
 
+import android.net.Uri
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -12,17 +13,20 @@ import net.mediasniff.android.core.DetectedStream
 import net.mediasniff.android.core.DownloadStatus
 import net.mediasniff.android.core.DownloadTask
 import net.mediasniff.android.core.ErrorType
+import net.mediasniff.android.core.Protocol
+import net.mediasniff.android.core.SmartName
 import net.mediasniff.android.core.StreamFilters
 import net.mediasniff.android.core.StreamType
 import net.mediasniff.android.engine.HlsDashEngine
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Reactive registry mirroring service-worker.js's per-tab mediaRegistry:
- * - Scopes detected streams to the active page (clears on navigation)
- * - Filters out segment/CDN chunk noise
- * - Attaches runtime googlevideo video/audio URLs onto the active YouTube card
- * - Asynchronously parses HLS/DASH/Vimeo manifests in the background
+ * - Clears detected streams only on real page navigation (never wipes IG/SPA items during history.replaceState)
+ * - Retroactively upgrades placeholder/generic titles when WebChromeClient receives the real page <title>
+ * - Upgrades Vimeo adaptive chunks (vod-adaptive*.vimeocdn.com) to master.json / playlist.m3u8
+ * - Keeps YouTube runtime googlevideo capture intact
  */
 class MediaRegistry(
     private val historyStore: DownloadHistoryStore,
@@ -44,11 +48,14 @@ class MediaRegistry(
 
     private val pendingTaskSpecs = ConcurrentHashMap<String, DownloadTask>()
     private val parsedManifestUrls = ConcurrentHashMap.newKeySet<String>()
+    private val probedVimeoChunks = ConcurrentHashMap.newKeySet<String>()
     private val pendingYtVideo = ConcurrentHashMap<String, MutableMap<String, String>>()
     private val pendingYtAudio = ConcurrentHashMap<String, MutableMap<String, String>>()
 
     @Volatile
-    private var activePageKey: String? = null
+    private var activePageHostAndPath: String? = null
+    @Volatile
+    private var activeYouTubeVideoId: String? = null
 
     init {
         scope.launch {
@@ -67,14 +74,103 @@ class MediaRegistry(
         _engineError.value = error
     }
 
-    fun onPageNavigated(newUrl: String) {
-        val normalized = newUrl.substringBefore('#')
-        if (normalized == activePageKey) return
-        activePageKey = normalized
+    /**
+     * Clears detected streams on full page loads or host/video changes,
+     * WITHOUT wiping Instagram / generic SPA items on query-param or replaceState updates.
+     */
+    fun onPageNavigated(newUrl: String, isFullPageLoad: Boolean = false) {
+        val parsed = runCatching { Uri.parse(newUrl) }.getOrNull()
+        val host = parsed?.host.orEmpty().lowercase(Locale.US)
+        val path = parsed?.path.orEmpty()
+        val hostAndPath = "$host$path"
+
+        if (StreamFilters.isYouTubeUrl(newUrl)) {
+            val ytId = Regex("""(?:v=|youtu\.be/|/shorts/|/live/|/embed/)([a-zA-Z0-9_-]{11})""")
+                .find(newUrl)?.groupValues?.getOrNull(1)
+            if (ytId != null && ytId == activeYouTubeVideoId) return
+            if (ytId == null && !isFullPageLoad && host == activePageHostAndPath?.substringBefore('/')) return
+            activeYouTubeVideoId = ytId
+            activePageHostAndPath = hostAndPath
+            resetPageDetectedState()
+            return
+        }
+
+        // On Instagram: keep detected reels when navigating inside /reels/ feed or query-param updates;
+        // only clear when navigating to a completely different host or explicitly switching to another shortcode
+        if ("instagram.com" in host) {
+            val newSc = Regex("""/(?:reel|reels|p)/([a-zA-Z0-9_-]+)""").find(path)?.groupValues?.getOrNull(1)
+            val prevHost = activePageHostAndPath?.substringBefore('/')
+            if (prevHost != null && "instagram.com" !in prevHost) {
+                activePageHostAndPath = hostAndPath
+                activeYouTubeVideoId = null
+                resetPageDetectedState()
+            } else {
+                activePageHostAndPath = hostAndPath
+                if (newSc != null) {
+                    // Move matching shortcode to top if already captured; don't wipe!
+                    _detectedStreams.update { list ->
+                        val match = list.firstOrNull { it.shortcode == newSc }
+                        if (match != null) listOf(match) + list.filterNot { it.id == match.id } else list
+                    }
+                }
+            }
+            return
+        }
+
+        if (!isFullPageLoad && hostAndPath == activePageHostAndPath) return
+        activeYouTubeVideoId = null
+        activePageHostAndPath = hostAndPath
+        resetPageDetectedState()
+    }
+
+    private fun resetPageDetectedState() {
         parsedManifestUrls.clear()
+        probedVimeoChunks.clear()
         pendingYtVideo.clear()
         pendingYtAudio.clear()
         _detectedStreams.value = emptyList()
+    }
+
+    /**
+     * Retroactively updates generic/placeholder stream titles when WebChromeClient receives the real page title.
+     */
+    fun onPageTitleReceived(pageUrl: String?, rawTitle: String?) {
+        val cleaned = SmartName.cleanTitle(rawTitle)
+        if (SmartName.isGenericTitle(cleaned)) return
+        _detectedStreams.update { list ->
+            list.map { item ->
+                if (item.type == StreamType.YOUTUBE || item.type == StreamType.INSTAGRAM) return@map item
+                if (SmartName.isGenericTitle(item.title) || item.title.endsWith(" Video")) {
+                    item.copy(title = cleaned)
+                } else {
+                    item
+                }
+            }
+        }
+    }
+
+    fun tryUpgradeVimeoChunk(chunkUrl: String, headers: Map<String, String>, pageUrl: String?, pageTitle: String?) {
+        val dirKey = chunkUrl.substringBefore("?").substringBeforeLast('/')
+        if (!probedVimeoChunks.add(dirKey)) return
+        val candidates = StreamFilters.buildVimeoMasterCandidates(chunkUrl)
+        if (candidates.isEmpty()) return
+
+        scope.launch {
+            for (cand in candidates) {
+                val parsed = runCatching {
+                    hlsDashEngine.parseManifestToStream(
+                        manifestUrl = cand,
+                        headers = headers,
+                        pageUrl = pageUrl,
+                        titleHint = SmartName.bestDisplayTitle(pageTitle, cand, pageUrl)
+                    )
+                }.getOrNull()
+                if (parsed != null && parsed.formats.isNotEmpty()) {
+                    upsertStream(parsed.copy(type = StreamType.VIMEO))
+                    return@launch
+                }
+            }
+        }
     }
 
     fun upsertStream(stream: DetectedStream, preloadedManifest: String? = null) {
@@ -86,10 +182,15 @@ class MediaRegistry(
             stream.url
         }
 
-        val normalizedStream = stream.copy(url = canonicalUrl)
+        val resolvedTitle = if (stream.type == StreamType.YOUTUBE || stream.type == StreamType.INSTAGRAM) {
+            stream.title.ifBlank { SmartName.bestDisplayTitle(null, canonicalUrl, stream.pageUrl) }
+        } else {
+            SmartName.bestDisplayTitle(stream.title, canonicalUrl, stream.pageUrl)
+        }
+
+        val normalizedStream = stream.copy(url = canonicalUrl, title = resolvedTitle)
 
         _detectedStreams.update { list ->
-            // On YouTube, merge with existing YouTube card for same videoId
             val existingIdx = list.indexOfFirst { existing ->
                 existing.id == normalizedStream.id ||
                     existing.url == normalizedStream.url ||
@@ -102,8 +203,8 @@ class MediaRegistry(
                         existing.shortcode == normalizedStream.shortcode) ||
                     (normalizedStream.type == StreamType.VIMEO &&
                         existing.type == StreamType.VIMEO &&
-                        !normalizedStream.vimeoId.isNullOrBlank() &&
-                        existing.vimeoId == normalizedStream.vimeoId)
+                        ((!normalizedStream.vimeoId.isNullOrBlank() && existing.vimeoId == normalizedStream.vimeoId) ||
+                            existing.url.substringBefore("?") == normalizedStream.url.substringBefore("?")))
             }
 
             if (existingIdx >= 0) {
@@ -118,11 +219,16 @@ class MediaRegistry(
                     normalizedStream.formats.size > existing.formats.size -> normalizedStream.formats
                     else -> existing.formats
                 }
+                val nextTitle = when {
+                    !SmartName.isGenericTitle(normalizedStream.title) && !normalizedStream.title.endsWith(" Video") -> normalizedStream.title
+                    !SmartName.isGenericTitle(existing.title) -> existing.title
+                    else -> normalizedStream.title
+                }
 
                 val merged = existing.copy(
                     url = if (normalizedStream.parsed || existing.url.isBlank()) normalizedStream.url else existing.url,
                     pageUrl = normalizedStream.pageUrl ?: existing.pageUrl,
-                    title = if (normalizedStream.title.isNotBlank() && normalizedStream.title != "Untitled") normalizedStream.title else existing.title,
+                    title = nextTitle,
                     thumbnailUrl = normalizedStream.thumbnailUrl ?: existing.thumbnailUrl,
                     durationSec = if (normalizedStream.durationSec > 0) normalizedStream.durationSec else existing.durationSec,
                     uploader = normalizedStream.uploader ?: existing.uploader,
@@ -152,7 +258,6 @@ class MediaRegistry(
                     directAudioUrls = pAudio + normalizedStream.directAudioUrls,
                     audioUrl = normalizedStream.audioUrl ?: pAudio["mp4"] ?: pAudio["default"]
                 )
-                // Drop generic DOM/Direct stubs when a richer YouTube/Instagram/Vimeo card arrives
                 val cleaned = if (enriched.type == StreamType.INSTAGRAM) {
                     list.filterNot { it.type == StreamType.DIRECT && StreamFilters.isInstagramCdn(it.url) }
                 } else {
@@ -162,10 +267,10 @@ class MediaRegistry(
             }
         }
 
-        // Background manifest parsing for HLS / DASH / Vimeo master.json
         if (!normalizedStream.parsed &&
             (normalizedStream.type == StreamType.HLS ||
                 normalizedStream.type == StreamType.DASH ||
+                normalizedStream.type == StreamType.VIMEO ||
                 normalizedStream.url.contains("master.json", ignoreCase = true)) &&
             parsedManifestUrls.add(normalizedStream.url)
         ) {
@@ -216,7 +321,7 @@ class MediaRegistry(
             val watchUrl = "https://www.youtube.com/watch?v=$videoId"
             upsertStream(
                 DetectedStream(
-                    id = net.mediasniff.android.core.Protocol.generateMediaId("youtube", watchUrl),
+                    id = Protocol.generateMediaId("youtube", watchUrl),
                     url = watchUrl,
                     pageUrl = pageUrl ?: watchUrl,
                     title = titleHint?.takeIf { it.isNotBlank() && it != "YouTube" } ?: "YouTube Video $videoId",
@@ -233,6 +338,7 @@ class MediaRegistry(
 
     fun clearDetectedStreams() {
         parsedManifestUrls.clear()
+        probedVimeoChunks.clear()
         _detectedStreams.value = emptyList()
     }
 

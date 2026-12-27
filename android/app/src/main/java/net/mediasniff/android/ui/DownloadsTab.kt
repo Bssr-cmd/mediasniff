@@ -19,6 +19,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Link
@@ -99,6 +100,13 @@ fun DownloadsTab(
             onValueChange = { urlInput = it },
             label = { Text("Paste video link (YouTube, IG, Vimeo, HLS, MP4)") },
             leadingIcon = { Icon(Icons.Default.Link, contentDescription = null) },
+            trailingIcon = {
+                if (urlInput.isNotEmpty()) {
+                    IconButton(onClick = { urlInput = "" }) {
+                        Icon(Icons.Default.Clear, contentDescription = "Clear link")
+                    }
+                }
+            },
             singleLine = true,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = {
@@ -195,12 +203,21 @@ private fun DownloadCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = task.filename,
+                        text = task.title.ifBlank { task.filename },
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (task.title.isNotBlank() && task.title != task.filename) {
+                        Text(
+                            text = task.filename,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     Spacer(Modifier.height(2.dp))
                     val detail = when (task.status) {
                         DownloadStatus.COMPLETED -> {

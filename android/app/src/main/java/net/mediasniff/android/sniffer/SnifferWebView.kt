@@ -23,10 +23,10 @@ import java.util.Locale
 
 /**
  * Sniffer WebView matching desktop service-worker.js + content.js + inject.js:
- * - Thread-safe cached pageUrl/pageTitle (never calls WebView methods from IO thread!)
- * - Clears per-page detected streams on navigation
- * - Filters out segment/CDN chunk noise (vod-adaptive vimeocdn, cdninstagram, .ts, .m4s, range=)
- * - Captures googlevideo runtime streams onto the active YouTube card
+ * - Resets cachedTitle on new page navigation so old page titles never leak
+ * - Retroactively updates placeholder stream titles when WebChromeClient receives the real page title
+ * - Never wipes Instagram/SPA items on history.replaceState
+ * - Automatically upgrades vod-adaptive*.vimeocdn.com chunks to master.json / master.m3u8
  * - Supports Desktop vs Mobile User-Agent switching
  */
 object SnifferWebViewFactory {
@@ -99,6 +99,7 @@ object SnifferWebViewFactory {
                 override fun onReceivedTitle(view: WebView?, title: String?) {
                     if (!title.isNullOrBlank()) {
                         cachedTitle = title
+                        registry.onPageTitleReceived(cachedUrl, title)
                     }
                     val u = view?.url ?: return
                     cachedUrl = u
@@ -111,9 +112,9 @@ object SnifferWebViewFactory {
                     super.onPageStarted(view, url, favicon)
                     if (!url.isNullOrBlank()) {
                         cachedUrl = url
-                        cachedTitle = view?.title?.takeIf { it.isNotBlank() } ?: cachedTitle
-                        registry.onPageNavigated(url)
-                        onPageChanged(url, cachedTitle.orEmpty())
+                        cachedTitle = null // Never leak previous site's title into the new page
+                        registry.onPageNavigated(url, isFullPageLoad = true)
+                        onPageChanged(url, "")
                     }
                     if (!hasDocStartScript && injectScript.isNotBlank()) {
                         view?.evaluateJavascript(injectScript, null)
@@ -124,8 +125,13 @@ object SnifferWebViewFactory {
                     super.doUpdateVisitedHistory(view, url, isReload)
                     if (!url.isNullOrBlank() && !isReload) {
                         cachedUrl = url
-                        registry.onPageNavigated(url)
-                        onPageChanged(url, view?.title.orEmpty())
+                        registry.onPageNavigated(url, isFullPageLoad = false)
+                        val t = view?.title?.takeIf { it.isNotBlank() }
+                        if (t != null) {
+                            cachedTitle = t
+                            registry.onPageTitleReceived(url, t)
+                        }
+                        onPageChanged(url, cachedTitle.orEmpty())
                     }
                 }
 
@@ -133,7 +139,11 @@ object SnifferWebViewFactory {
                     super.onPageFinished(view, url)
                     if (!url.isNullOrBlank()) {
                         cachedUrl = url
-                        cachedTitle = view?.title?.takeIf { it.isNotBlank() } ?: cachedTitle
+                        val t = view?.title?.takeIf { it.isNotBlank() }
+                        if (t != null) {
+                            cachedTitle = t
+                            registry.onPageTitleReceived(url, t)
+                        }
                         onPageChanged(url, cachedTitle.orEmpty())
                     }
                     if (injectScript.isNotBlank()) {
@@ -179,12 +189,10 @@ object SnifferWebViewFactory {
         pageTitle: String?
     ) {
         val lower = requestUrl.lowercase(Locale.US)
-        val cleanTitle = SmartName.cleanTitle(pageTitle).ifBlank {
-            SmartName.hostname(pageUrl).ifBlank { "Video" }
-        }
+        val cleanTitle = SmartName.bestDisplayTitle(pageTitle, requestUrl, pageUrl)
         val safeHeaders = headers.filterKeys { !it.equals("cookie", ignoreCase = true) }
 
-        // 1. Handle googlevideo.com runtime capture (exact service-worker.js logic)
+        // 1. Handle googlevideo.com runtime capture (leave YouTube pipeline untouched)
         if (StreamFilters.isGoogleVideo(requestUrl)) {
             if ("ctier=a" in lower || "adformat=" in lower || "ad_type=" in lower) return
             val videoId = Regex("""(?:v=|youtu\.be/|/shorts/|/live/|/embed/)([a-zA-Z0-9_-]{11})""")
@@ -213,10 +221,20 @@ object SnifferWebViewFactory {
             return
         }
 
-        // 2. Drop noisy segments & CDN chunk requests (vimeocdn adaptive chunks, instagram cdn, .ts, .m4s, range=)
+        // 2. Upgrade Vimeo adaptive chunks (vod-adaptive*.vimeocdn.com) to master.json / master.m3u8
+        if (StreamFilters.isVimeoAdaptiveChunk(requestUrl)) {
+            val mergedHeaders = buildMap {
+                putAll(safeHeaders)
+                if (!containsKey("Referer") && !pageUrl.isNullOrBlank()) put("Referer", pageUrl)
+            }
+            registry.tryUpgradeVimeoChunk(requestUrl, mergedHeaders, pageUrl, pageTitle)
+            return
+        }
+
+        // 3. Drop noisy segments & CDN chunk requests
         if (StreamFilters.isSegmentOrCdnChunk(requestUrl)) return
 
-        // 3. Classify manifests & progressive files
+        // 4. Classify manifests & progressive files
         val type = when {
             ".m3u8" in lower -> StreamType.HLS
             ".mpd" in lower -> StreamType.DASH

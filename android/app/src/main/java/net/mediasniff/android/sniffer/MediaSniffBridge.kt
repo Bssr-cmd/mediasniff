@@ -28,14 +28,12 @@ class MediaSniffBridge(
             val payload = JSONObject(rawJson)
             val pageUrl = payload.optString("pageUrl").takeIf { it.isNotBlank() } ?: currentPageUrl()
             val rawTitle = payload.optString("pageTitle").takeIf { it.isNotBlank() } ?: currentPageTitle()
-            val pageTitle = SmartName.cleanTitle(rawTitle).ifBlank {
-                SmartName.hostname(pageUrl).ifBlank { "Video" }
-            }
+            val pageTitle = SmartName.bestDisplayTitle(rawTitle, null, pageUrl)
 
             when (payload.optString("type")) {
                 "MS_SPA_NAVIGATED" -> {
                     val navUrl = payload.optString("url").takeIf { it.isNotBlank() } ?: return
-                    registry.onPageNavigated(navUrl)
+                    registry.onPageNavigated(navUrl, isFullPageLoad = false)
                 }
                 "MS_MANIFEST_DETECTED" -> handleManifest(payload, pageUrl, pageTitle)
                 "MS_YT_RESPONSE" -> handleYouTube(payload, pageUrl, pageTitle)
@@ -225,12 +223,14 @@ class MediaSniffBridge(
             val item = items.optJSONObject(i) ?: continue
             val shortcode = item.optString("shortcode").takeIf { it.isNotBlank() }
             val username = item.optString("username").takeIf { it.isNotBlank() }
-            val captionRaw = item.optString("caption").replace("\r", " ").replace("\n", " ").trim()
-            val caption = if (captionRaw.length > 60) captionRaw.take(57) + "..." else captionRaw
+            val rawCaption = item.optString("caption").replace("\r", " ").replace("\n", " ").trim()
+            val cleanedCaption = SmartName.cleanTitle(rawCaption)
+            val caption = if (cleanedCaption.length > 60) cleanedCaption.take(57) + "..." else cleanedCaption
             val title = when {
-                username != null && caption.isNotBlank() -> "@$username - $caption"
+                username != null && caption.isNotBlank() && !SmartName.isGenericTitle(caption) -> "@$username - $caption"
                 username != null -> "Instagram Reel by @$username"
-                caption.isNotBlank() -> "Instagram Reel - $caption"
+                caption.isNotBlank() && !SmartName.isGenericTitle(caption) -> caption
+                shortcode != null -> "Instagram Reel $shortcode"
                 else -> pageTitle
             }
             val thumb = item.optString("thumbnail").takeIf { it.isNotBlank() && it != "null" }
@@ -305,8 +305,8 @@ class MediaSniffBridge(
     private fun handleDomMedia(payload: JSONObject, pageUrl: String?, pageTitle: String) {
         val mediaUrl = payload.optString("url").takeIf { it.isNotBlank() } ?: return
         if (StreamFilters.isSegmentOrCdnChunk(mediaUrl)) return
-        val title = SmartName.cleanTitle(payload.optString("title")).ifBlank { pageTitle }
         val canonical = StreamFilters.canonicalDirectUrl(mediaUrl)
+        val title = SmartName.bestDisplayTitle(payload.optString("title").ifBlank { pageTitle }, canonical, pageUrl)
         val ext = SmartName.inferExtension(canonical, StreamType.DIRECT).removePrefix(".")
         registry.upsertStream(
             DetectedStream(
