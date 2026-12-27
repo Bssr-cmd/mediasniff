@@ -647,7 +647,7 @@ class HlsDashEngine(
             .replace("\$Bandwidth\$", bw.toString())
             .replace("\$Number\$", num.toString())
             .replace("\$Time\$", time.toString())
-            .replace(Regex("""\$Number%0(\d+)d\$""")) { m ->
+            .replace(Regex("\\\$Number%0(\\d+)d\\\$")) { m ->
                 val pad = m.groupValues[1].toIntOrNull() ?: 1
                 num.toString().padStart(pad, '0')
             }
