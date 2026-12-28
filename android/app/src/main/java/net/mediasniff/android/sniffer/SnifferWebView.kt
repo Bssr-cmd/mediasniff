@@ -249,8 +249,22 @@ object SnifferWebViewFactory {
 
     private class MediaSniffWebView(
         context: Context,
-        private val keepPlayingInBackground: () -> Boolean
+        private val keepPlayingInBackground: () -> Boolean,
+        private val isDesktopModeNow: () -> Boolean
     ) : WebView(context) {
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (w > 100 && w != oldw) {
+                val dp = kotlin.math.max(320, (w / resources.displayMetrics.density).toInt())
+                post {
+                    val desk = isDesktopModeNow()
+                    evaluateJavascript(
+                        "window.__msScreenDp=$dp;window.__msDesktopMode=$desk;if(window.__msFitDesktopViewport){window.__msFitDesktopViewport($desk);}",
+                        null
+                    )
+                }
+            }
+        }
         override fun onWindowVisibilityChanged(visibility: Int) {
             // Keep Chromium's C++ media renderer alive when minimized or entering PiP
             if (keepPlayingInBackground() && visibility != View.VISIBLE) {
@@ -312,7 +326,8 @@ object SnifferWebViewFactory {
 
         val webView = MediaSniffWebView(
             context = context,
-            keepPlayingInBackground = { holderRef?.isBackgroundPlayEnabled ?: initialBackgroundPlayEnabled }
+            keepPlayingInBackground = { holderRef?.isBackgroundPlayEnabled ?: initialBackgroundPlayEnabled },
+            isDesktopModeNow = { holderRef?.isDesktopMode ?: initialDesktopMode }
         ).apply {
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
@@ -578,23 +593,23 @@ object SnifferWebViewFactory {
                     val deskEnabled = (view?.settings?.userAgentString?.contains("Windows NT") == true) ||
                         (holderRef?.isDesktopMode ?: initialDesktopMode)
                     val screenDpNow = view?.let { calcScreenDp(it) } ?: initScreenDp
-                    val flagScript = "window.__msScreenDp=$screenDpNow;window.__msAdBlockEnabled=$adEnabled;window.__msSnifferEnabled=$sniffEnabled;window.__msBackgroundPlayEnabled=$bgEnabled;window.__msDesktopMode=$deskEnabled;"
-                    if (injectScript.isNotBlank()) {
-                        view?.evaluateJavascript(flagScript + injectScript, null)
+                    val flagScript = buildString {
+                        append("window.__msScreenDp=").append(screenDpNow)
+                        append(";window.__msAdBlockEnabled=").append(adEnabled)
+                        append(";window.__msSnifferEnabled=").append(sniffEnabled)
+                        append(";window.__msBackgroundPlayEnabled=").append(bgEnabled)
+                        append(";window.__msDesktopMode=").append(deskEnabled).append(';')
+                        if (deskEnabled) {
+                            append("if(window.__msFitDesktopViewport){window.__msFitDesktopViewport(true);}")
+                        }
+                        if (adEnabled) {
+                            append("if(window.__msApplyCosmeticAdBlock){window.__msApplyCosmeticAdBlock();}")
+                        }
+                    }
+                    if (!hasDocStartScript && injectScript.isNotBlank()) {
+                        view?.evaluateJavascript(flagScript + "\n" + injectScript, null)
                     } else {
                         view?.evaluateJavascript(flagScript, null)
-                    }
-                    if (deskEnabled) {
-                        view?.evaluateJavascript(
-                            "if (window.__msFitDesktopViewport) { window.__msFitDesktopViewport(true); }",
-                            null
-                        )
-                    }
-                    if (adEnabled) {
-                        view?.evaluateJavascript(
-                            "if (window.__msApplyCosmeticAdBlock) { window.__msApplyCosmeticAdBlock(); }",
-                            null
-                        )
                     }
                 }
 

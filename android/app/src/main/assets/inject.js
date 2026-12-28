@@ -7,27 +7,51 @@
 (function () {
   'use strict';
 
+  if (window.__msInjected) {
+    if (window.__msApplyCosmeticAdBlock) window.__msApplyCosmeticAdBlock();
+    if (typeof window.__msDesktopMode === 'boolean' && window.__msFitDesktopViewport) {
+      window.__msFitDesktopViewport(window.__msDesktopMode);
+    }
+    return;
+  }
+  window.__msInjected = true;
+
   // Android WebView native bridge adapter (replaces window.postMessage -> content.js)
   const _msIsTopWindow = (() => {
     try { return window.self === window.top; } catch (_) { return false; }
   })();
 
+  let _msCachedThumbHref = '';
+  let _msCachedThumbVal = '';
   function _msExtractPageThumbnail() {
     try {
-      const ogImage = document.querySelector('meta[property="og:image"], meta[property="og:image:secure_url"]');
-      if (ogImage?.content && ogImage.content.startsWith('http')) return ogImage.content;
-      const twImage = document.querySelector('meta[name="twitter:image"]');
-      if (twImage?.content && twImage.content.startsWith('http')) return twImage.content;
-      const videoPoster = document.querySelector('video[poster]');
-      if (videoPoster?.poster && videoPoster.poster.startsWith('http')) return videoPoster.poster;
-      const schema = document.querySelector('script[type="application/ld+json"]');
-      if (schema) {
-        try {
-          const json = JSON.parse(schema.textContent || '{}');
-          const t = Array.isArray(json.thumbnailUrl) ? json.thumbnailUrl[0] : (json.thumbnailUrl || json.image?.url);
-          if (t && typeof t === 'string' && t.startsWith('http')) return t;
-        } catch (_) {}
+      if (_msCachedThumbHref === location.href && _msCachedThumbVal) {
+        return _msCachedThumbVal;
       }
+      let found = '';
+      const ogImage = document.querySelector('meta[property="og:image"], meta[property="og:image:secure_url"]');
+      if (ogImage?.content && ogImage.content.startsWith('http')) found = ogImage.content;
+      if (!found) {
+        const twImage = document.querySelector('meta[name="twitter:image"]');
+        if (twImage?.content && twImage.content.startsWith('http')) found = twImage.content;
+      }
+      if (!found) {
+        const videoPoster = document.querySelector('video[poster]');
+        if (videoPoster?.poster && videoPoster.poster.startsWith('http')) found = videoPoster.poster;
+      }
+      if (!found) {
+        const schema = document.querySelector('script[type="application/ld+json"]');
+        if (schema) {
+          try {
+            const json = JSON.parse(schema.textContent || '{}');
+            const t = Array.isArray(json.thumbnailUrl) ? json.thumbnailUrl[0] : (json.thumbnailUrl || json.image?.url);
+            if (t && typeof t === 'string' && t.startsWith('http')) found = t;
+          } catch (_) {}
+        }
+      }
+      _msCachedThumbHref = location.href;
+      _msCachedThumbVal = found;
+      return found;
     } catch (_) {}
     return '';
   }
@@ -642,19 +666,85 @@
   window.__msScreenDp = window.__msScreenDp || 390;
 
   let _msLastViewportContent = '';
+  function _msIsYouTubeDesktopHost() {
+    try {
+      const h = location.hostname.toLowerCase();
+      return h === 'www.youtube.com' || h === 'youtube.com' || h === 'music.youtube.com';
+    } catch (_) { return false; }
+  }
+
+  function _msApplyDesktopErgonomicCss(enabled) {
+    try {
+      const root = document.documentElement;
+      const rawDp = Math.max(320, Number(window.__msScreenDp) || 390);
+      const useYtPhoneDesktop = Boolean(enabled && rawDp < 680 && _msIsYouTubeDesktopHost());
+      if (root) {
+        if (useYtPhoneDesktop) root.setAttribute('data-ms-yt-desk-phone', '1');
+        else root.removeAttribute('data-ms-yt-desk-phone');
+      }
+      const existing = document.getElementById('__msYtDeskPhoneStyle');
+      if (!useYtPhoneDesktop) {
+        if (existing) existing.remove();
+        return;
+      }
+      if (!existing && (document.head || root)) {
+        const st = document.createElement('style');
+        st.id = '__msYtDeskPhoneStyle';
+        st.textContent = [
+          'html[data-ms-yt-desk-phone="1"], html[data-ms-yt-desk-phone="1"] body,',
+          'html[data-ms-yt-desk-phone="1"] ytd-app, html[data-ms-yt-desk-phone="1"] #page-manager {',
+          '  max-width: 100vw !important; overflow-x: hidden !important;',
+          '}',
+          'html[data-ms-yt-desk-phone="1"] ytd-masthead #container { padding: 0 8px !important; }',
+          'html[data-ms-yt-desk-phone="1"] ytd-masthead #center { min-width: 0 !important; flex: 1 1 auto !important; margin: 0 6px !important; }',
+          'html[data-ms-yt-desk-phone="1"] ytd-masthead #voice-search-button { display: none !important; }',
+          'html[data-ms-yt-desk-phone="1"] ytd-watch-flexy #columns { margin: 0 !important; padding: 0 !important; min-width: 0 !important; }',
+          'html[data-ms-yt-desk-phone="1"] ytd-watch-flexy #primary { margin: 0 !important; padding: 0 8px !important; min-width: 0 !important; max-width: 100% !important; box-sizing: border-box !important; }',
+          'html[data-ms-yt-desk-phone="1"] ytd-watch-flexy #secondary { margin: 0 !important; padding: 0 8px !important; min-width: 0 !important; max-width: 100% !important; box-sizing: border-box !important; }',
+          'html[data-ms-yt-desk-phone="1"] ytd-watch-metadata #actions-inner, html[data-ms-yt-desk-phone="1"] ytd-watch-metadata #top-row { flex-wrap: wrap !important; row-gap: 8px !important; }',
+          'html[data-ms-yt-desk-phone="1"] ytd-rich-grid-renderer { --ytd-rich-grid-items-per-row: 1 !important; --ytd-rich-grid-gutter-margin: 10px !important; }'
+        ].join('\n');
+        (document.head || root).appendChild(st);
+      }
+    } catch (_) {}
+  }
+
   function _msComputeDesiredDesktopViewport() {
-    const rawDp = Number(window.__msScreenDp) || 390;
-    const screenDp = Math.max(320, Math.min(rawDp > 700 ? 390 : rawDp, 600));
+    const rawDp = Math.max(320, Number(window.__msScreenDp) || 390);
     const sw = document.documentElement ? document.documentElement.scrollWidth : 0;
     const bw = document.body ? document.body.scrollWidth : 0;
-    const targetW = Math.min(Math.max(1280, sw, bw), 1520);
-    const scale = Math.max(0.22, Math.min(0.95, screenDp / targetW)).toFixed(3);
-    return 'width=' + targetW + ', initial-scale=' + scale + ', minimum-scale=0.15, maximum-scale=5.0, user-scalable=yes';
+    const isYtDesk = _msIsYouTubeDesktopHost();
+
+    // Tablet & landscape large screens: use native tablet width cleanly without crushing to 390dp
+    if (rawDp >= 680) {
+      if (isYtDesk || rawDp >= 980) {
+        return 'width=device-width, initial-scale=1.0, minimum-scale=0.5, maximum-scale=5.0, user-scalable=yes';
+      }
+      const maxContent = Math.max(rawDp, sw, bw);
+      if (maxContent <= rawDp + 40) {
+        return 'width=device-width, initial-scale=1.0, minimum-scale=0.5, maximum-scale=5.0, user-scalable=yes';
+      }
+      const tabletTargetW = Math.min(Math.max(1024, maxContent), 1320);
+      const tabletScale = Math.max(0.55, Math.min(1.0, rawDp / tabletTargetW)).toFixed(3);
+      return 'width=' + tabletTargetW + ', initial-scale=' + tabletScale + ', minimum-scale=0.4, maximum-scale=5.0, user-scalable=yes';
+    }
+
+    // Phone portrait (< 680dp): roomy 640px single-column viewport on YouTube Desktop (~2x larger buttons)
+    if (isYtDesk) {
+      const ytTargetW = 640;
+      const ytScale = Math.max(0.45, Math.min(0.95, rawDp / ytTargetW)).toFixed(3);
+      return 'width=' + ytTargetW + ', initial-scale=' + ytScale + ', minimum-scale=0.35, maximum-scale=5.0, user-scalable=yes';
+    }
+
+    const targetW = Math.min(Math.max(980, sw, bw), 1280);
+    const scale = Math.max(0.26, Math.min(0.95, rawDp / targetW)).toFixed(3);
+    return 'width=' + targetW + ', initial-scale=' + scale + ', minimum-scale=0.2, maximum-scale=5.0, user-scalable=yes';
   }
 
   function _msWriteDesktopViewportOnce() {
     try {
       if (!document.head && !document.documentElement) return;
+      _msApplyDesktopErgonomicCss(Boolean(window.__msDesktopMode));
       let meta = document.querySelector('meta[name="viewport"]');
       if (!window.__msDesktopMode) {
         if (meta && meta.dataset && meta.dataset.msDesktopForced === '1') {
@@ -688,7 +778,7 @@
         if (!window.__msDesktopMode) return;
         const meta = document.querySelector('meta[name="viewport"]');
         const cur = meta ? (meta.getAttribute('content') || '') : '';
-        if (!meta || (cur !== _msLastViewportContent && (/device-width|initial-scale\s*=\s*1(\.0)?/i.test(cur) || !cur))) {
+        if (!meta || (cur !== _msLastViewportContent && (/device-width|initial-scale\s*=\s*1(\.0)?(?:[,;\s]|$)/i.test(cur) || !cur))) {
           _msWriteDesktopViewportOnce();
         }
       });
@@ -714,8 +804,10 @@
     } catch (_) {}
   };
 
+  const _msStrippedObjects = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
   function _msStripYtAds(obj, depth = 0) {
     if (!obj || typeof obj !== 'object' || depth > 7 || window.__msAdBlockEnabled === false) return obj;
+    if (depth === 0 && _msStrippedObjects && _msStrippedObjects.has(obj)) return obj;
     try {
       if (Array.isArray(obj)) {
         for (let i = obj.length - 1; i >= 0; i--) {
@@ -750,6 +842,7 @@
           _msStripYtAds(obj[k], depth + 1);
         }
       }
+      if (depth === 0 && _msStrippedObjects) _msStrippedObjects.add(obj);
     } catch (_) {}
     return obj;
   }
@@ -2077,16 +2170,16 @@
     const origPush = history.pushState;
     history.pushState = function () {
       const r = origPush.apply(this, arguments);
-      setTimeout(() => runScrapers(null, true), 300);
+      setTimeout(() => runScrapers(null, false), 250);
       return r;
     };
     const origReplace = history.replaceState;
     history.replaceState = function () {
       const r = origReplace.apply(this, arguments);
-      setTimeout(() => runScrapers(null, false), 300);
+      setTimeout(() => runScrapers(null, false), 250);
       return r;
     };
-    window.addEventListener('popstate', () => setTimeout(() => runScrapers(null, true), 300));
+    window.addEventListener('popstate', () => setTimeout(() => runScrapers(null, false), 250));
   } catch (_) {}
   setTimeout(runScrapers, 500);
   setTimeout(runScrapers, 1800);
@@ -2130,12 +2223,19 @@
     } catch (_) {}
   }, true);
 
-  // Instant YouTube SPA navigation update
+  // Instant YouTube SPA navigation update (avoid redundant 100KB bridge serializations for the same videoId)
+  let _msYtNavTimer = null;
   for (const ytEvt of ['yt-navigate-start', 'yt-page-data-updated', 'yt-navigate-finish']) {
     document.addEventListener(ytEvt, () => {
-      window._lastSentYtVideoId = null;
-      setTimeout(() => getPlayerResponse(true), 150);
-      setTimeout(() => getPlayerResponse(false), 800);
+      if (window.__msDesktopMode && window.__msFitDesktopViewport) {
+        window.__msFitDesktopViewport(true);
+      }
+      if (_msYtNavTimer) clearTimeout(_msYtNavTimer);
+      _msYtNavTimer = setTimeout(() => {
+        _msYtNavTimer = null;
+        getPlayerResponse(false);
+        _msCleanYouTubeAppUi();
+      }, 150);
     });
   }
 })();
