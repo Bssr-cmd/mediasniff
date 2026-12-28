@@ -113,6 +113,7 @@ class BackgroundPlaybackService : Service() {
     @Volatile private var peakMediaCountWhilePaused = 0
     @Volatile private var ownStreamBaseline = 0
     @Volatile private var stableQuietSinceMs = 0L
+    @Volatile private var isDestroyed = false
 
     private val resumePollRunnable = object : Runnable {
         override fun run() {
@@ -332,7 +333,9 @@ class BackgroundPlaybackService : Service() {
     }
 
     private fun onMetadataUpdated(prevPlaying: Boolean, meta: MediaRegistry.PlaybackMetadata) {
+        if (isDestroyed) return
         mainHandler.post {
+            if (isDestroyed || !isStartingOrRunning) return@post
             meta.title?.takeIf { it.isNotBlank() }?.let { currentTitle = it }
             meta.artist?.takeIf { it.isNotBlank() }?.let { currentArtist = it }
             maybeFetchArtwork(meta.artworkUrl)
@@ -402,15 +405,17 @@ class BackgroundPlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        isDestroyed = true
         isStartingOrRunning = false
+        if (instanceRef === this) instanceRef = null
         stopResumePolling()
+        mainHandler.removeCallbacksAndMessages(null)
         unregisterPlaybackObserver()
         runCatching {
             mediaSession.isActive = false
             mediaSession.release()
         }
         runCatching { artExecutor.shutdownNow() }
-        if (instanceRef === this) instanceRef = null
         super.onDestroy()
     }
 
@@ -485,28 +490,35 @@ class BackgroundPlaybackService : Service() {
         runCatching { audioManager.isMusicActive }.getOrDefault(false)
 
     private fun maybeFetchArtwork(url: String?) {
-        if (url.isNullOrBlank() || url == cachedArtworkUrl) return
+        if (isDestroyed || url.isNullOrBlank() || url == cachedArtworkUrl) return
+        if (artExecutor.isShutdown || artExecutor.isTerminated) return
         cachedArtworkUrl = url
-        artExecutor.execute {
-            val bmp = runCatching {
-                val req = Request.Builder().url(url).build()
-                artHttpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use null
-                    val bytes = resp.body?.bytes() ?: return@use null
-                    val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@use null
-                    scaleBitmap(raw, 360)
-                }
-            }.getOrNull()
-            if (bmp != null) {
-                mainHandler.post {
-                    cachedArtworkBitmap = bmp
-                    syncMediaSession(latestMeta)
-                    updateNotification(
-                        paused = pausedByOtherApp || pausedByUser || !latestMeta.playing,
-                        statusHint = if (pausedByOtherApp) "Paused for other audio" else null
-                    )
+        try {
+            artExecutor.execute {
+                if (isDestroyed) return@execute
+                val bmp = runCatching {
+                    val req = Request.Builder().url(url).build()
+                    artHttpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        val bytes = resp.body?.bytes() ?: return@use null
+                        val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@use null
+                        scaleBitmap(raw, 360)
+                    }
+                }.getOrNull()
+                if (bmp != null && !isDestroyed) {
+                    mainHandler.post {
+                        if (isDestroyed || !isStartingOrRunning) return@post
+                        cachedArtworkBitmap = bmp
+                        syncMediaSession(latestMeta)
+                        updateNotification(
+                            paused = pausedByOtherApp || pausedByUser || !latestMeta.playing,
+                            statusHint = if (pausedByOtherApp) "Paused for other audio" else null
+                        )
+                    }
                 }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // Service is tearing down; ignore late artwork fetch requests safely
         }
     }
 
