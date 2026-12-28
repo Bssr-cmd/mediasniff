@@ -18,13 +18,13 @@ android {
 
     buildTypes {
         release {
-            val keystorePath = System.getenv("RELEASE_KEYSTORE_PATH")
+            val keystorePath = System.getenv("RELEASE_KEYSTORE_PATH")?.trim()
             signingConfig = if (!keystorePath.isNullOrBlank()) {
                 signingConfigs.create("releaseCustom") {
                     storeFile = file(keystorePath)
-                    storePassword = System.getenv("RELEASE_KEYSTORE_PASSWORD") ?: ""
-                    keyAlias = System.getenv("RELEASE_KEY_ALIAS") ?: ""
-                    keyPassword = System.getenv("RELEASE_KEY_PASSWORD") ?: ""
+                    storePassword = (System.getenv("RELEASE_KEYSTORE_PASSWORD") ?: "").trim()
+                    keyAlias = (System.getenv("RELEASE_KEY_ALIAS") ?: "").trim()
+                    keyPassword = (System.getenv("RELEASE_KEY_PASSWORD") ?: "").trim()
                 }
             } else {
                 signingConfigs.getByName("debug")
