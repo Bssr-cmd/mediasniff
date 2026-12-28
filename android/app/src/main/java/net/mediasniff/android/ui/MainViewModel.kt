@@ -629,19 +629,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             if (!manual) {
                 val lastCheck = app.preferences.getLastUpdateCheckMs()
-                if (System.currentTimeMillis() - lastCheck < 12L * 3600_000L) return@launch
+                if (System.currentTimeMillis() - lastCheck < 10L * 60_000L) return@launch
             }
             _isCheckingUpdates.value = true
             try {
-                app.preferences.setLastUpdateCheckMs(System.currentTimeMillis())
                 when (val res = app.appUpdateManager.checkLatestRelease()) {
                     is AppUpdateManager.CheckResult.UpdateAvailable -> {
+                        app.preferences.setLastUpdateCheckMs(System.currentTimeMillis())
                         val skipped = app.preferences.getSkippedUpdateTag()
                         if (manual || res.release.tagName != skipped) {
                             _availableUpdate.value = res.release
                         }
                     }
                     is AppUpdateManager.CheckResult.UpToDate -> {
+                        app.preferences.setLastUpdateCheckMs(System.currentTimeMillis())
                         if (manual) showToast("MediaSniff is up to date (v${BuildConfig.VERSION_NAME})")
                     }
                     is AppUpdateManager.CheckResult.Error -> {
