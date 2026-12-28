@@ -5,9 +5,11 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import net.mediasniff.android.core.AppSettings
 
@@ -25,6 +27,8 @@ class AppPreferences(private val context: Context) {
         val SNIFFER_ENABLED = booleanPreferencesKey("sniffer_enabled")
         val BACKGROUND_PLAY_ENABLED = booleanPreferencesKey("background_play_enabled")
         val YTDLP_VERSION = stringPreferencesKey("ytdlp_version")
+        val SKIPPED_UPDATE_TAG = stringPreferencesKey("skipped_update_tag")
+        val LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -80,5 +84,19 @@ class AppPreferences(private val context: Context) {
 
     suspend fun setYtDlpVersion(version: String) {
         context.dataStore.edit { it[Keys.YTDLP_VERSION] = version }
+    }
+
+    suspend fun getSkippedUpdateTag(): String =
+        context.dataStore.data.map { it[Keys.SKIPPED_UPDATE_TAG] ?: "" }.first()
+
+    suspend fun setSkippedUpdateTag(tag: String) {
+        context.dataStore.edit { it[Keys.SKIPPED_UPDATE_TAG] = tag }
+    }
+
+    suspend fun getLastUpdateCheckMs(): Long =
+        context.dataStore.data.map { it[Keys.LAST_UPDATE_CHECK_MS] ?: 0L }.first()
+
+    suspend fun setLastUpdateCheckMs(ms: Long) {
+        context.dataStore.edit { it[Keys.LAST_UPDATE_CHECK_MS] = ms }
     }
 }

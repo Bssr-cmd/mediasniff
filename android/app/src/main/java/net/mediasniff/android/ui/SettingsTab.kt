@@ -40,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import net.mediasniff.android.BuildConfig
 import net.mediasniff.android.core.AppSettings
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -48,6 +49,7 @@ fun SettingsTab(
     settings: AppSettings,
     blockedCount: Int,
     isUpdatingYtDlp: Boolean,
+    isCheckingAppUpdate: Boolean,
     onQualityChange: (String) -> Unit,
     onAudioFormatChange: (String) -> Unit,
     onCookiesToggle: (Boolean) -> Unit,
@@ -56,7 +58,8 @@ fun SettingsTab(
     onAdBlockToggle: (Boolean) -> Unit,
     onSnifferToggle: (Boolean) -> Unit,
     onBackgroundPlayToggle: (Boolean) -> Unit,
-    onUpdateYtDlp: () -> Unit
+    onUpdateYtDlp: () -> Unit,
+    onCheckAppUpdate: () -> Unit
 ) {
     val sniffColors = MaterialTheme.sniffColors
 
@@ -205,6 +208,64 @@ fun SettingsTab(
                     Spacer(Modifier.width(6.dp))
                     Text(
                         text = if (isUpdatingYtDlp) "Updating..." else "Update",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        // App Version & GitHub Self-Updater Card
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = sniffColors.surfaceCard.copy(alpha = 0.94f),
+            border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.45f)),
+            shadowElevation = 1.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "MediaSniff App Updates",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Installed: v${BuildConfig.VERSION_NAME} • GitHub Releases",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                FilledTonalButton(
+                    onClick = onCheckAppUpdate,
+                    enabled = !isCheckingAppUpdate,
+                    shape = CircleShape,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = sniffColors.primarySoft,
+                        contentColor = sniffColors.onPrimarySoft
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.height(36.dp)
+                ) {
+                    if (isCheckingAppUpdate) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = sniffColors.onPrimarySoft
+                        )
+                    } else {
+                        Icon(Icons.Default.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(15.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (isCheckingAppUpdate) "Checking..." else "Check",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold
                     )

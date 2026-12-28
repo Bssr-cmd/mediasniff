@@ -25,7 +25,7 @@ Modern streaming platforms (YouTube, Instagram, Twitter/X, Vimeo, and video port
 Install MediaSniff natively on **Android 10+ (`arm64-v8a`)** phones—no PC, Chrome extension, or `yt-dlp` setup needed:
 
 1. Open the **[Latest GitHub Release](https://github.com/Bssr-cmd/mediasniff/releases/latest)** on your phone.
-2. Under **Assets**, tap **`MediaSniff-v1.0.0-arm64-v8a.apk`** to download.
+2. Under **Assets**, tap **`MediaSniff-v1.0.1-arm64-v8a.apk`** (or the latest release APK) to download.
 3. Open the downloaded `.apk` file (tap **Allow from this source** once if Android asks) and tap **Install**.
 
 ### What the Android App Includes

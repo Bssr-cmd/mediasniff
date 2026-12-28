@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import net.mediasniff.android.data.AppPreferences
 import net.mediasniff.android.data.DownloadHistoryStore
 import net.mediasniff.android.data.MediaRegistry
+import net.mediasniff.android.engine.AppUpdateManager
 import net.mediasniff.android.engine.DirectDownloader
 import net.mediasniff.android.engine.DownloadEngine
 import net.mediasniff.android.engine.HlsDashEngine
@@ -36,6 +37,8 @@ class MediaSniffApp : Application() {
         private set
     lateinit var directDownloader: DirectDownloader
         private set
+    lateinit var appUpdateManager: AppUpdateManager
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -46,6 +49,7 @@ class MediaSniffApp : Application() {
         registry = MediaRegistry(DownloadHistoryStore(this), hlsDashEngine)
         downloadEngine = DownloadEngine(this, youTubeEngine, hlsDashEngine)
         directDownloader = DirectDownloader()
+        appUpdateManager = AppUpdateManager(this)
 
         createNotificationChannel()
 

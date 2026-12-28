@@ -10,7 +10,7 @@
 ## 📱 Download & Install (APK)
 
 1. Open the **[Latest GitHub Release](https://github.com/Bssr-cmd/mediasniff/releases/latest)** on your Android phone (Android 10 / API 29 or newer, `arm64-v8a`).
-2. Under **Assets**, download **`MediaSniff-v1.0.0-arm64-v8a.apk`**.
+2. Under **Assets**, download the latest **`MediaSniff-v*-arm64-v8a.apk`** (for example, `MediaSniff-v1.0.1-arm64-v8a.apk`).
 3. Open the `.apk` file, allow **"Install unknown apps"** once if prompted, and tap **Install**.
 4. Downloaded videos and audio files are saved cleanly into **`Downloads/MediaSniff/`** via Android `MediaStore`.
 
@@ -93,5 +93,7 @@ cd android
 
 Output APK: `android/app/build/outputs/apk/release/app-arm64-v8a-release.apk`
 
-### CI / GitHub Releases
-Pushing to `main` or pushing a version tag (`v*`) triggers [`.github/workflows/android-apk.yml`](../.github/workflows/android-apk.yml), which builds `assembleRelease` (`arm64-v8a`) and publishes `MediaSniff-<tag>-arm64-v8a.apk` to **GitHub Releases**.
+### CI / GitHub Releases & In-App Self-Updates
+* MediaSniff includes an **In-App GitHub Updater** (`AppUpdateManager`) that checks `releases/latest` every 12 hours (plus manual **Settings → MediaSniff App Updates → Check**), shows release notes in a pop-up dialog, downloads the APK with live progress, and launches Android's installer via `FileProvider`.
+* Pushing a version tag (`v*`) triggers [`.github/workflows/android-apk.yml`](../.github/workflows/android-apk.yml) to build `assembleRelease` (`arm64-v8a`) and publish `MediaSniff-<tag>-arm64-v8a.apk` to **GitHub Releases**.
+* For seamless in-place updates without reinstalling, configure these GitHub Repository Secrets (`Settings → Secrets and variables → Actions`): `RELEASE_KEYSTORE_BASE64`, `RELEASE_KEYSTORE_PASSWORD`, `RELEASE_KEY_ALIAS`, and `RELEASE_KEY_PASSWORD`.

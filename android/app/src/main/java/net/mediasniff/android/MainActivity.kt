@@ -61,6 +61,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         BackgroundPlaybackService.stop(this)
+        viewModel.resumePendingInstallIfReady(this)
     }
 
     override fun onStart() {

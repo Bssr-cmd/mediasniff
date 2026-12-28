@@ -16,6 +16,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -51,6 +53,7 @@ import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -58,6 +61,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -65,6 +69,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -120,6 +125,10 @@ fun MainScreen(
     val zoomToFill by viewModel.zoomToFill.collectAsStateWithLifecycle()
     val isSiteFullscreen by viewModel.isSiteFullscreen.collectAsStateWithLifecycle()
     val pendingSeekMs by viewModel.pendingSeekMs.collectAsStateWithLifecycle()
+    val availableUpdate by viewModel.availableUpdate.collectAsStateWithLifecycle()
+    val isCheckingUpdates by viewModel.isCheckingUpdates.collectAsStateWithLifecycle()
+    val updateDownloadProgress by viewModel.updateDownloadProgress.collectAsStateWithLifecycle()
+    val updateStatusText by viewModel.updateStatusText.collectAsStateWithLifecycle()
 
     var activeTab by remember(initialTab) { mutableIntStateOf(initialTab) }
     var browserTabIsStartPage by remember { mutableStateOf(true) }
@@ -326,6 +335,7 @@ fun MainScreen(
                                 settings = settings,
                                 blockedCount = blockedCount,
                                 isUpdatingYtDlp = isUpdatingYtDlp,
+                                isCheckingAppUpdate = isCheckingUpdates,
                                 onQualityChange = { viewModel.setDefaultQuality(it) },
                                 onAudioFormatChange = { viewModel.setAudioFormat(it) },
                                 onCookiesToggle = { viewModel.setUseWebViewCookies(it) },
@@ -334,7 +344,8 @@ fun MainScreen(
                                 onAdBlockToggle = { viewModel.setAdBlockEnabled(it) },
                                 onSnifferToggle = { viewModel.setSnifferEnabled(it) },
                                 onBackgroundPlayToggle = { viewModel.setBackgroundPlayEnabled(it) },
-                                onUpdateYtDlp = { viewModel.updateYtDlp() }
+                                onUpdateYtDlp = { viewModel.updateYtDlp() },
+                                onCheckAppUpdate = { viewModel.checkForAppUpdate(manual = true) }
                             )
                         }
                     }
@@ -569,6 +580,127 @@ fun MainScreen(
                             modifier = Modifier.weight(1f).height(44.dp)
                         ) {
                             Text("Allow yt-dlp", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    availableUpdate?.let { release ->
+        val downloading = updateDownloadProgress != null
+        val sizeMbText = if (release.sizeBytes > 0L) {
+            String.format(java.util.Locale.US, " • %.1f MB", release.sizeBytes / (1024f * 1024f))
+        } else {
+            ""
+        }
+        Dialog(onDismissRequest = { if (!downloading) viewModel.dismissUpdateDialog() }) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = sniffColors.surfaceCard,
+                border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.5f)),
+                tonalElevation = 6.dp,
+                shadowElevation = 14.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(sniffColors.primarySoft)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.SystemUpdateAlt,
+                                contentDescription = null,
+                                tint = sniffColors.onPrimarySoft,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Update Available (${release.tagName})",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Current v${net.mediasniff.android.BuildConfig.VERSION_NAME}$sizeMbText",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = sniffColors.surfaceContainerLow,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(140.dp)
+                    ) {
+                        Text(
+                            text = release.notes,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .verticalScroll(rememberScrollState())
+                                .padding(12.dp)
+                        )
+                    }
+
+                    if (downloading) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            LinearProgressIndicator(
+                                progress = { (updateDownloadProgress ?: 0f).coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(CircleShape)
+                            )
+                            Text(
+                                text = updateStatusText ?: "Downloading APK...",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = { viewModel.skipAvailableUpdate() },
+                                modifier = Modifier.height(42.dp)
+                            ) {
+                                Text("Skip")
+                            }
+                            FilledTonalButton(
+                                onClick = { viewModel.dismissUpdateDialog() },
+                                shape = RoundedCornerShape(50),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = sniffColors.surfaceContainer,
+                                    contentColor = MaterialTheme.colorScheme.onSurface
+                                ),
+                                modifier = Modifier.weight(1f).height(42.dp)
+                            ) {
+                                Text("Later")
+                            }
+                            Button(
+                                onClick = { viewModel.downloadAndInstallUpdate(context) },
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier.weight(1.15f).height(42.dp)
+                            ) {
+                                Text("Update", fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
                 }

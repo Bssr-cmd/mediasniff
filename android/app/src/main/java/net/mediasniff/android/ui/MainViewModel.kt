@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import net.mediasniff.android.BuildConfig
 import net.mediasniff.android.MediaSniffApp
 import net.mediasniff.android.core.AppSettings
 import net.mediasniff.android.core.AudioOption
@@ -27,6 +28,7 @@ import net.mediasniff.android.core.SmartName
 import net.mediasniff.android.core.StreamFilters
 import net.mediasniff.android.core.StreamType
 import net.mediasniff.android.core.SubtitleOption
+import net.mediasniff.android.engine.AppUpdateManager
 import net.mediasniff.android.engine.DownloadService
 import java.util.UUID
 
@@ -159,6 +161,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _autoOpenStreamOnDetect = MutableStateFlow(false)
     val autoOpenStreamOnDetect: StateFlow<Boolean> = _autoOpenStreamOnDetect.asStateFlow()
 
+    private val _availableUpdate = MutableStateFlow<AppUpdateManager.AppReleaseInfo?>(null)
+    val availableUpdate: StateFlow<AppUpdateManager.AppReleaseInfo?> = _availableUpdate.asStateFlow()
+
+    private val _isCheckingUpdates = MutableStateFlow(false)
+    val isCheckingUpdates: StateFlow<Boolean> = _isCheckingUpdates.asStateFlow()
+
+    private val _updateDownloadProgress = MutableStateFlow<Float?>(null)
+    val updateDownloadProgress: StateFlow<Float?> = _updateDownloadProgress.asStateFlow()
+
+    private val _updateStatusText = MutableStateFlow<String?>(null)
+    val updateStatusText: StateFlow<String?> = _updateStatusText.asStateFlow()
+
+    private var pendingInstallApk: java.io.File? = null
+
     private var lastSeenClipboardUrl: String? = null
     private val promptedFailedTaskIds = mutableSetOf<String>()
 
@@ -189,6 +205,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _selectedStream.value = updated
                 }
             }
+        }
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(1800L)
+            checkForAppUpdate(manual = false)
         }
     }
 
@@ -565,4 +585,101 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAdBlockEnabled(enabled: Boolean) = viewModelScope.launch { app.preferences.setAdBlockEnabled(enabled) }
     fun setSnifferEnabled(enabled: Boolean) = viewModelScope.launch { app.preferences.setSnifferEnabled(enabled) }
     fun setBackgroundPlayEnabled(enabled: Boolean) = viewModelScope.launch { app.preferences.setBackgroundPlayEnabled(enabled) }
+
+    fun checkForAppUpdate(manual: Boolean) {
+        if (_isCheckingUpdates.value) return
+        viewModelScope.launch {
+            if (!manual) {
+                val lastCheck = app.preferences.getLastUpdateCheckMs()
+                if (System.currentTimeMillis() - lastCheck < 12L * 3600_000L) return@launch
+            }
+            _isCheckingUpdates.value = true
+            try {
+                app.preferences.setLastUpdateCheckMs(System.currentTimeMillis())
+                when (val res = app.appUpdateManager.checkLatestRelease()) {
+                    is AppUpdateManager.CheckResult.UpdateAvailable -> {
+                        val skipped = app.preferences.getSkippedUpdateTag()
+                        if (manual || res.release.tagName != skipped) {
+                            _availableUpdate.value = res.release
+                        }
+                    }
+                    is AppUpdateManager.CheckResult.UpToDate -> {
+                        if (manual) showToast("MediaSniff is up to date (v${BuildConfig.VERSION_NAME})")
+                    }
+                    is AppUpdateManager.CheckResult.Error -> {
+                        if (manual) showToast(res.message)
+                    }
+                }
+            } finally {
+                _isCheckingUpdates.value = false
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        if (_updateDownloadProgress.value != null) return
+        _availableUpdate.value = null
+        _updateStatusText.value = null
+    }
+
+    fun skipAvailableUpdate() {
+        val release = _availableUpdate.value ?: return
+        viewModelScope.launch {
+            app.preferences.setSkippedUpdateTag(release.tagName)
+        }
+        _availableUpdate.value = null
+        _updateStatusText.value = null
+    }
+
+    fun downloadAndInstallUpdate(context: Context) {
+        val release = _availableUpdate.value ?: return
+        if (_updateDownloadProgress.value != null) return
+        viewModelScope.launch {
+            _updateDownloadProgress.value = 0f
+            _updateStatusText.value = "Starting download..."
+            try {
+                val apkFile = app.appUpdateManager.downloadApk(release) { pct, dlBytes, totalBytes ->
+                    _updateDownloadProgress.value = pct / 100f
+                    val dlMb = dlBytes / (1024f * 1024f)
+                    val totalMb = if (totalBytes > 0L) totalBytes / (1024f * 1024f) else 0f
+                    _updateStatusText.value = if (totalMb > 0f) {
+                        String.format(java.util.Locale.US, "Downloading %.1f / %.1f MB (%d%%)", dlMb, totalMb, pct.toInt())
+                    } else {
+                        String.format(java.util.Locale.US, "Downloading %.1f MB...", dlMb)
+                    }
+                }
+                _updateDownloadProgress.value = null
+                _updateStatusText.value = null
+                when (app.appUpdateManager.launchInstaller(context, apkFile)) {
+                    AppUpdateManager.InstallLaunchOutcome.LAUNCHED -> {
+                        pendingInstallApk = null
+                        _availableUpdate.value = null
+                    }
+                    AppUpdateManager.InstallLaunchOutcome.PERMISSION_REQUIRED -> {
+                        pendingInstallApk = apkFile
+                        showToast("Allow MediaSniff to install updates, then press Back")
+                    }
+                    AppUpdateManager.InstallLaunchOutcome.FAILED -> {
+                        showToast("Could not open Android package installer")
+                    }
+                }
+            } catch (e: Exception) {
+                _updateDownloadProgress.value = null
+                _updateStatusText.value = null
+                showToast("Update download failed: ${e.message ?: "unknown error"}")
+            }
+        }
+    }
+
+    fun resumePendingInstallIfReady(context: Context) {
+        val apk = pendingInstallApk ?: return
+        if (app.appUpdateManager.canRequestPackageInstalls()) {
+            pendingInstallApk = null
+            when (app.appUpdateManager.launchInstaller(context, apk)) {
+                AppUpdateManager.InstallLaunchOutcome.LAUNCHED -> _availableUpdate.value = null
+                AppUpdateManager.InstallLaunchOutcome.FAILED -> showToast("Could not launch installer")
+                AppUpdateManager.InstallLaunchOutcome.PERMISSION_REQUIRED -> Unit
+            }
+        }
+    }
 }
