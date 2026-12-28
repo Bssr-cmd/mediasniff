@@ -2,6 +2,7 @@ package net.mediasniff.android.ui
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebChromeClient
@@ -60,15 +61,18 @@ import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Merge
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -143,6 +147,7 @@ import net.mediasniff.android.data.BrowserStateStore
 import net.mediasniff.android.data.RecentLinkItem
 import net.mediasniff.android.data.SavedBrowserTab
 import net.mediasniff.android.data.SavedShortcutItem
+import net.mediasniff.android.engine.BrowserDownloadHelper
 import net.mediasniff.android.sniffer.SnifferWebViewFactory
 
 private data class BrowserTabState(
@@ -205,6 +210,7 @@ fun SnifferTab(
     var isEditingAddress by remember { mutableStateOf(false) }
     var showDetectedDrawer by remember { mutableStateOf(false) }
     var showTabSwitcher by remember { mutableStateOf(false) }
+    var contextMenuTarget by remember { mutableStateOf<SnifferWebViewFactory.BrowserContextMenuTarget?>(null) }
 
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     var fabSize by remember { mutableStateOf(IntSize.Zero) }
@@ -282,7 +288,8 @@ fun SnifferTab(
                 }
             },
             onEnterFullscreen = { view, cb -> latestEnterFullscreen.value(view, cb) },
-            onExitFullscreen = { latestExitFullscreen.value() }
+            onExitFullscreen = { latestExitFullscreen.value() },
+            onContextMenu = { target -> contextMenuTarget = target }
         )
         return BrowserTabState(
             id = id,
@@ -1406,6 +1413,206 @@ fun SnifferTab(
                     }
                 }
             }
+        }
+    }
+
+    // Long-press Chrome/Brave-style Context Menu Sheet for images & links
+    contextMenuTarget?.let { target ->
+        val ctxSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { contextMenuTarget = null },
+            sheetState = ctxSheetState,
+            containerColor = sniffColors.surfaceCard
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val previewUrl = target.linkUrl ?: target.imageUrl ?: ""
+                val displayHeader = target.linkTitle?.takeIf { it.isNotBlank() }
+                    ?: if (!target.imageUrl.isNullOrBlank() && target.linkUrl.isNullOrBlank()) "Image" else "Link"
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 4.dp)
+                ) {
+                    if (!target.imageUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = target.imageUrl,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(sniffColors.surfaceContainerLow)
+                        )
+                    } else {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(sniffColors.primarySoft)
+                        ) {
+                            Icon(
+                                Icons.Default.ArrowOutward,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = displayHeader,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (previewUrl.isNotBlank()) {
+                            Text(
+                                text = previewUrl,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = sniffColors.outlineVariant.copy(alpha = 0.35f))
+
+                target.imageUrl?.takeIf { it.isNotBlank() }?.let { imgUrl ->
+                    BrowserContextActionRow(
+                        icon = Icons.Default.Download,
+                        label = "Download image"
+                    ) {
+                        contextMenuTarget = null
+                        if (imgUrl.startsWith("blob:", ignoreCase = true)) {
+                            BrowserDownloadHelper.startBlobDownload(activeTab.holder.webView, imgUrl)
+                        } else {
+                            BrowserDownloadHelper.enqueueDownload(
+                                context = context,
+                                url = imgUrl,
+                                userAgent = target.userAgent,
+                                pageUrl = target.pageUrl
+                            )
+                        }
+                    }
+                    if (imgUrl.startsWith("http", ignoreCase = true)) {
+                        BrowserContextActionRow(
+                            icon = Icons.Default.Image,
+                            label = "Open image in new tab"
+                        ) {
+                            contextMenuTarget = null
+                            val next = createAndSwitchNewTab()
+                            navigateInTab(next, imgUrl)
+                        }
+                    }
+                    BrowserContextActionRow(
+                        icon = Icons.Default.ContentCopy,
+                        label = "Copy image address"
+                    ) {
+                        contextMenuTarget = null
+                        onCopyUrl(imgUrl)
+                    }
+                }
+
+                target.linkUrl?.takeIf { it.isNotBlank() }?.let { linkUrl ->
+                    BrowserContextActionRow(
+                        icon = Icons.Default.OpenInNew,
+                        label = "Open in new tab"
+                    ) {
+                        contextMenuTarget = null
+                        val next = createAndSwitchNewTab()
+                        navigateInTab(next, linkUrl)
+                    }
+                    BrowserContextActionRow(
+                        icon = Icons.Default.Download,
+                        label = "Download link"
+                    ) {
+                        contextMenuTarget = null
+                        if (linkUrl.startsWith("blob:", ignoreCase = true)) {
+                            BrowserDownloadHelper.startBlobDownload(activeTab.holder.webView, linkUrl)
+                        } else {
+                            BrowserDownloadHelper.enqueueDownload(
+                                context = context,
+                                url = linkUrl,
+                                userAgent = target.userAgent,
+                                pageUrl = target.pageUrl
+                            )
+                        }
+                    }
+                    BrowserContextActionRow(
+                        icon = Icons.Default.ContentCopy,
+                        label = "Copy link address"
+                    ) {
+                        contextMenuTarget = null
+                        onCopyUrl(linkUrl)
+                    }
+                }
+
+                val shareUrl = (target.linkUrl ?: target.imageUrl)?.takeIf {
+                    it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+                }
+                if (shareUrl != null) {
+                    BrowserContextActionRow(
+                        icon = Icons.Default.Share,
+                        label = "Share link"
+                    ) {
+                        contextMenuTarget = null
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, shareUrl)
+                        }
+                        runCatching {
+                            context.startActivity(Intent.createChooser(sendIntent, "Share link"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BrowserContextActionRow(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.sniffColors.surfaceContainerLow,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium
+            )
         }
     }
 }

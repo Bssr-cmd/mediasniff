@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -74,6 +75,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import net.mediasniff.android.core.DownloadStatus
 import net.mediasniff.android.core.DownloadTask
+import net.mediasniff.android.engine.BrowserDownloadHelper
 
 @Composable
 fun DownloadsTab(
@@ -109,18 +111,50 @@ fun DownloadsTab(
                 style = MaterialTheme.typography.headlineLarge,
                 fontWeight = FontWeight.Bold
             )
-            Surface(
-                shape = CircleShape,
-                color = sniffColors.surfaceCard.copy(alpha = 0.88f),
-                border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.45f)),
-                shadowElevation = 1.dp
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "Downloads/MediaSniff",
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                )
+                Surface(
+                    shape = CircleShape,
+                    color = sniffColors.primarySoft,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable { BrowserDownloadHelper.openSystemDownloads(context) }
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.FolderOpen,
+                            contentDescription = "System Downloads",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Files",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = sniffColors.surfaceCard.copy(alpha = 0.88f),
+                    border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.45f)),
+                    shadowElevation = 1.dp
+                ) {
+                    Text(
+                        text = "Downloads/MediaSniff",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
             }
         }
 

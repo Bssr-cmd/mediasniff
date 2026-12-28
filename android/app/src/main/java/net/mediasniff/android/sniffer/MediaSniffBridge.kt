@@ -1,5 +1,6 @@
 package net.mediasniff.android.sniffer
 
+import android.content.Context
 import android.webkit.JavascriptInterface
 import net.mediasniff.android.core.AudioOption
 import net.mediasniff.android.core.DetectedStream
@@ -9,6 +10,7 @@ import net.mediasniff.android.core.SmartName
 import net.mediasniff.android.core.StreamFilters
 import net.mediasniff.android.core.StreamType
 import net.mediasniff.android.data.MediaRegistry
+import net.mediasniff.android.engine.BrowserDownloadHelper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -18,11 +20,22 @@ import java.util.Locale
  * Receives MS_* payloads from assets/inject.js on any page/iframe.
  */
 class MediaSniffBridge(
+    private val appContext: Context,
     private val registry: MediaRegistry,
     private val tabId: String = "tab_1",
     private val currentPageUrl: () -> String?,
     private val currentPageTitle: () -> String?
 ) {
+    @JavascriptInterface
+    fun saveBrowserBlobDownload(dataUrl: String, suggestedFilename: String?, mimeType: String?) {
+        if (!dataUrl.startsWith("data:", ignoreCase = true)) return
+        BrowserDownloadHelper.saveDataUrl(
+            context = appContext,
+            dataUrl = dataUrl,
+            suggestedFilename = suggestedFilename?.takeIf { it.isNotBlank() },
+            fallbackMimeType = mimeType?.takeIf { it.isNotBlank() }
+        )
+    }
     @JavascriptInterface
     fun postMessage(rawJson: String) {
         try {

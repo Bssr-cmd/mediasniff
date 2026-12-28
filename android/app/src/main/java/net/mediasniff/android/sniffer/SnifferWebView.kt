@@ -4,6 +4,9 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
@@ -25,6 +28,8 @@ import net.mediasniff.android.core.SmartName
 import net.mediasniff.android.core.StreamFilters
 import net.mediasniff.android.core.StreamType
 import net.mediasniff.android.data.MediaRegistry
+import net.mediasniff.android.engine.BrowserDownloadHelper
+import org.json.JSONObject
 import java.util.Locale
 
 /**
@@ -36,6 +41,14 @@ import java.util.Locale
  * - Supports Desktop vs Mobile User-Agent switching
  */
 object SnifferWebViewFactory {
+    data class BrowserContextMenuTarget(
+        val imageUrl: String?,
+        val linkUrl: String?,
+        val linkTitle: String?,
+        val pageUrl: String?,
+        val userAgent: String
+    )
+
     private val DIRECT_MEDIA_REGEX = Regex("""\.(mp4|webm|mkv|mov|mp3|m4a|aac)(\?|#|$)""", RegexOption.IGNORE_CASE)
     private const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -276,7 +289,8 @@ object SnifferWebViewFactory {
         onPageChanged: (url: String, title: String) -> Unit,
         onLoadingProgress: (Int) -> Unit,
         onEnterFullscreen: (View, WebChromeClient.CustomViewCallback) -> Unit = { _, _ -> },
-        onExitFullscreen: () -> Unit = {}
+        onExitFullscreen: () -> Unit = {},
+        onContextMenu: (BrowserContextMenuTarget) -> Unit = {}
     ): Holder {
         val rawInjectScript = runCatching {
             context.assets.open("inject.js").bufferedReader().use { it.readText() }
@@ -338,12 +352,95 @@ object SnifferWebViewFactory {
             setInitialScale(0)
 
             val bridge = MediaSniffBridge(
+                appContext = context.applicationContext,
                 registry = registry,
                 tabId = tabId,
                 currentPageUrl = { cachedUrl },
                 currentPageTitle = { cachedTitle }
             )
             addJavascriptInterface(bridge, "MediaSniffBridge")
+
+            // Standard Chrome/Brave DownloadListener for PDFs, ZIPs, APKs, docs, images, <a download>, blob: & data:
+            setDownloadListener { dlUrl, ua, contentDisposition, mimeType, _ ->
+                if (dlUrl.isNullOrBlank()) return@setDownloadListener
+                val effectiveUa = ua?.takeIf { it.isNotBlank() } ?: cachedUa
+                if (dlUrl.startsWith("blob:", ignoreCase = true)) {
+                    BrowserDownloadHelper.startBlobDownload(
+                        webView = this,
+                        blobUrl = dlUrl,
+                        suggestedFilename = null,
+                        mimeType = mimeType
+                    )
+                } else {
+                    val quotedUrl = JSONObject.quote(dlUrl)
+                    evaluateJavascript(
+                        "(function(){return window.__msConsumeDownloadFilename?window.__msConsumeDownloadFilename($quotedUrl):'';})()"
+                    ) { jsResult ->
+                        val hintName = jsResult
+                            ?.trim()
+                            ?.removeSurrounding("\"")
+                            ?.takeIf { it.isNotBlank() && it != "null" && it != "undefined" }
+                        BrowserDownloadHelper.enqueueDownload(
+                            context = context,
+                            url = dlUrl,
+                            userAgent = effectiveUa,
+                            contentDisposition = contentDisposition,
+                            mimeType = mimeType,
+                            pageUrl = cachedUrl,
+                            suggestedFilename = hintName
+                        )
+                    }
+                }
+            }
+
+            // Long-press Chrome/Brave context menu for images & links (keeps text selection and 2x video hold untouched)
+            setOnLongClickListener { view ->
+                val wv = (view as? WebView) ?: return@setOnLongClickListener false
+                val hit = wv.hitTestResult
+                when (hit.type) {
+                    WebView.HitTestResult.IMAGE_TYPE -> {
+                        val imgUrl = hit.extra?.takeIf { it.isNotBlank() } ?: return@setOnLongClickListener false
+                        onContextMenu(
+                            BrowserContextMenuTarget(
+                                imageUrl = imgUrl,
+                                linkUrl = null,
+                                linkTitle = null,
+                                pageUrl = cachedUrl,
+                                userAgent = cachedUa
+                            )
+                        )
+                        true
+                    }
+                    WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE,
+                    WebView.HitTestResult.SRC_ANCHOR_TYPE -> {
+                        val expectedType = hit.type
+                        val fallbackExtra = hit.extra
+                        val msgHandler = Handler(Looper.getMainLooper()) { msg ->
+                            val data = msg.data
+                            val linkUrl = data?.getString("url")?.takeIf { it.isNotBlank() }
+                                ?: if (expectedType == WebView.HitTestResult.SRC_ANCHOR_TYPE) fallbackExtra else null
+                            val imgUrl = data?.getString("src")?.takeIf { it.isNotBlank() }
+                                ?: if (expectedType == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) fallbackExtra else null
+                            val linkTitle = data?.getString("title")?.takeIf { it.isNotBlank() }
+                            if (!linkUrl.isNullOrBlank() || !imgUrl.isNullOrBlank()) {
+                                onContextMenu(
+                                    BrowserContextMenuTarget(
+                                        imageUrl = imgUrl,
+                                        linkUrl = linkUrl,
+                                        linkTitle = linkTitle,
+                                        pageUrl = cachedUrl,
+                                        userAgent = cachedUa
+                                    )
+                                )
+                            }
+                            true
+                        }
+                        wv.requestFocusNodeHref(Message.obtain(msgHandler))
+                        true
+                    }
+                    else -> false
+                }
+            }
 
             val hasDocStartScript = injectScript.isNotBlank() &&
                 WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)

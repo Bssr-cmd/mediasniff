@@ -2092,6 +2092,44 @@
   setTimeout(runScrapers, 1800);
   setInterval(runScrapers, 8000);
 
+  // Track <a download="..."> filenames so blob: / data: browser downloads keep the site's filename
+  window.__msLastDownloadHint = null;
+  window.__msConsumeDownloadFilename = function (targetUrl) {
+    try {
+      var hint = window.__msLastDownloadHint;
+      if (hint && (Date.now() - hint.ts) < 15000) {
+        if (!targetUrl || !hint.href || hint.href === targetUrl) {
+          window.__msLastDownloadHint = null;
+          return hint.filename || "";
+        }
+      }
+      if (targetUrl) {
+        var anchors = document.querySelectorAll('a[download]');
+        for (var i = 0; i < anchors.length; i++) {
+          if (anchors[i].href === targetUrl) {
+            return anchors[i].getAttribute('download') || "";
+          }
+        }
+      }
+    } catch (_) {}
+    return "";
+  };
+  document.addEventListener('click', function (ev) {
+    try {
+      var el = ev.target && ev.target.closest ? ev.target.closest('a[download]') : null;
+      if (el) {
+        var dlName = el.getAttribute('download');
+        if (dlName) {
+          window.__msLastDownloadHint = {
+            href: el.href || "",
+            filename: dlName.trim(),
+            ts: Date.now()
+          };
+        }
+      }
+    } catch (_) {}
+  }, true);
+
   // Instant YouTube SPA navigation update
   for (const ytEvt of ['yt-navigate-start', 'yt-page-data-updated', 'yt-navigate-finish']) {
     document.addEventListener(ytEvt, () => {
