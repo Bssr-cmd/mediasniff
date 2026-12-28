@@ -280,13 +280,18 @@ class OnDeviceMuxer(private val context: Context) {
 
         val noBackupBase = File(context.noBackupFilesDir, "youtubedl-android/packages")
         val ffmpegLibDir = File(noBackupBase, "ffmpeg/usr/lib")
-        if (!ffmpegLibDir.exists()) {
-            // Ensure FFmpeg shared libraries are unpacked even if download starts immediately on app launch
-            runCatching { FFmpeg.getInstance().init(context) }
+        val requiredSo = File(ffmpegLibDir, "libavdevice.so.61")
+        if (!requiredSo.exists()) {
+            // Ensure FFmpeg shared libraries from libffmpeg.zip.so are unpacked before executing libffmpeg.so
+            synchronized(OnDeviceMuxer::class.java) {
+                if (!requiredSo.exists()) {
+                    runCatching { FFmpeg.getInstance().init(context) }
+                }
+            }
         }
         val libPaths = listOf(
-            nativeLibDir,
             ffmpegLibDir.absolutePath,
+            nativeLibDir,
             File(noBackupBase, "python/usr/lib").absolutePath
         ).filter { File(it).exists() }.joinToString(":")
 

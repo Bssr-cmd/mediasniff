@@ -43,6 +43,28 @@ object SnifferWebViewFactory {
     @Volatile
     var activeMediaHolder: Holder? = null
 
+    private val trackedHolders = java.util.Collections.synchronizedSet(
+        java.util.Collections.newSetFromMap(java.util.WeakHashMap<Holder, Boolean>())
+    )
+
+    fun onAppForegroundChanged(inForeground: Boolean, keepMediaAlive: Boolean) {
+        val snapshot = synchronized(trackedHolders) { trackedHolders.toList() }
+        if (inForeground) {
+            activeMediaHolder?.webView?.resumeTimers()
+            snapshot.forEach { holder ->
+                val isActive = holder === activeMediaHolder
+                holder.setTabForegroundState(isForegroundTab = isActive, keepAliveInBg = keepMediaAlive)
+            }
+        } else if (!keepMediaAlive) {
+            snapshot.forEach { holder ->
+                holder.setTabForegroundState(isForegroundTab = false, keepAliveInBg = false)
+            }
+            activeMediaHolder?.webView?.pauseTimers()
+        } else {
+            activeMediaHolder?.webView?.resumeTimers()
+        }
+    }
+
     class Holder(
         val webView: WebView,
         private val defaultMobileUa: String,
@@ -513,6 +535,7 @@ object SnifferWebViewFactory {
             initialBackgroundPlayEnabled = initialBackgroundPlayEnabled
         )
         holderRef = created
+        trackedHolders.add(created)
         return created
     }
 

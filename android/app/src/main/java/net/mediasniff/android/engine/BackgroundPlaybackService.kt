@@ -44,6 +44,7 @@ class BackgroundPlaybackService : Service() {
         private const val NOTIF_ID = 2002
         private const val ACTION_START = "net.mediasniff.android.action.BG_PLAY_START"
         private const val ACTION_STOP = "net.mediasniff.android.action.BG_PLAY_STOP"
+        private const val ACTION_DETACH = "net.mediasniff.android.action.BG_PLAY_DETACH"
         private const val ACTION_TOGGLE_PLAY = "net.mediasniff.android.action.BG_PLAY_TOGGLE"
         private const val ACTION_PREV = "net.mediasniff.android.action.BG_PLAY_PREV"
         private const val ACTION_NEXT = "net.mediasniff.android.action.BG_PLAY_NEXT"
@@ -59,6 +60,7 @@ class BackgroundPlaybackService : Service() {
 
         @Volatile private var latestMeta = MediaRegistry.PlaybackMetadata()
         @Volatile private var instanceRef: BackgroundPlaybackService? = null
+        @Volatile private var isStartingOrRunning = false
 
         fun notifyMediaState(meta: MediaRegistry.PlaybackMetadata) {
             val prevPlaying = latestMeta.playing
@@ -67,6 +69,7 @@ class BackgroundPlaybackService : Service() {
         }
 
         fun start(context: Context, title: String) {
+            isStartingOrRunning = true
             val intent = Intent(context, BackgroundPlaybackService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_TITLE, title.ifBlank { latestMeta.title ?: "Background Playback" })
@@ -75,7 +78,13 @@ class BackgroundPlaybackService : Service() {
         }
 
         fun stop(context: Context) {
-            runCatching { context.stopService(Intent(context, BackgroundPlaybackService::class.java)) }
+            if (!isStartingOrRunning && instanceRef == null) return
+            runCatching {
+                val intent = Intent(context, BackgroundPlaybackService::class.java).apply { action = ACTION_DETACH }
+                context.startService(intent)
+            }.onFailure {
+                runCatching { context.stopService(Intent(context, BackgroundPlaybackService::class.java)) }
+            }
         }
     }
 
@@ -240,8 +249,33 @@ class BackgroundPlaybackService : Service() {
         updateNotification(paused = true, statusHint = "Paused")
     }
 
+    private fun promoteToForeground(notif: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIF_ID,
+                notif,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            )
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Satisfy targetSdk 35 startForegroundService() contract unconditionally before any branch/early return
+        val bootTitle = intent?.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() }
+        if (bootTitle != null) currentTitle = bootTitle
+        promoteToForeground(buildNotification(paused = pausedByOtherApp || pausedByUser || !latestMeta.playing, statusHint = null))
+
         when (intent?.action) {
+            ACTION_DETACH -> {
+                isStartingOrRunning = false
+                stopResumePolling()
+                runCatching { mediaSession.isActive = false }
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
             ACTION_STOP -> {
                 stopPlaybackAndService()
                 return START_NOT_STICKY
@@ -280,21 +314,12 @@ class BackgroundPlaybackService : Service() {
 
         syncMediaSession(meta)
         maybeFetchArtwork(meta.artworkUrl)
-
-        val notif = buildNotification(paused = !meta.playing && pausedByOtherApp, statusHint = null)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIF_ID,
-                notif,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            )
-        } else {
-            startForeground(NOTIF_ID, notif)
-        }
+        updateNotification(paused = !meta.playing && pausedByOtherApp, statusHint = null)
         return START_NOT_STICKY
     }
 
     private fun stopPlaybackAndService() {
+        isStartingOrRunning = false
         pausedByUser = true
         pausedByOtherApp = false
         sawOtherAudioActive = false
@@ -377,6 +402,7 @@ class BackgroundPlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        isStartingOrRunning = false
         stopResumePolling()
         unregisterPlaybackObserver()
         runCatching {

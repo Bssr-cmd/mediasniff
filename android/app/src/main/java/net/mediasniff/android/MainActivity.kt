@@ -20,6 +20,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import net.mediasniff.android.core.Protocol
 import net.mediasniff.android.engine.BackgroundPlaybackService
+import net.mediasniff.android.sniffer.SnifferWebViewFactory
 import net.mediasniff.android.ui.MainScreen
 import net.mediasniff.android.ui.MainViewModel
 import net.mediasniff.android.ui.MediaSniffTheme
@@ -65,6 +66,10 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         BackgroundPlaybackService.stop(this)
+        SnifferWebViewFactory.onAppForegroundChanged(
+            inForeground = true,
+            keepMediaAlive = viewModel.settings.value.backgroundPlayEnabled
+        )
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -91,6 +96,11 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         suppressClipboardUntilStop = false
+        val keepPlaying = viewModel.settings.value.backgroundPlayEnabled && viewModel.isMediaPlaying.value
+        SnifferWebViewFactory.onAppForegroundChanged(
+            inForeground = false,
+            keepMediaAlive = keepPlaying
+        )
     }
 
     @Suppress("DEPRECATION")

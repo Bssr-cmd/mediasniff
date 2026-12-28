@@ -56,29 +56,37 @@ class DownloadService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        promoteToForeground()
         when (intent?.action) {
             ACTION_START -> {
-                val jobId = intent.getStringExtra(EXTRA_JOB_ID) ?: return START_NOT_STICKY
-                val task = app.registry.consumePendingTask(jobId) ?: return START_NOT_STICKY
-                activeJobIds.add(jobId)
-                promoteToForeground()
-                startTask(task)
+                val jobId = intent.getStringExtra(EXTRA_JOB_ID)
+                val task = if (jobId != null) app.registry.consumePendingTask(jobId) else null
+                if (jobId != null && task != null) {
+                    activeJobIds.add(jobId)
+                    notificationManager.notify(FOREGROUND_ID, buildSummaryNotification(activeJobIds.size))
+                    startTask(task)
+                } else {
+                    refreshForegroundOrStop()
+                }
             }
             ACTION_CANCEL -> {
-                val jobId = intent.getStringExtra(EXTRA_JOB_ID) ?: return START_NOT_STICKY
-                cancelFlags[jobId]?.set(true)
-                app.downloadEngine.cancel(jobId)
-                app.directDownloader.cancel(jobId)
-                notificationManager.cancel(notifIdForJob(jobId))
-                activeJobIds.remove(jobId)
-                app.registry.updateTask(
-                    jobId = jobId,
-                    status = DownloadStatus.CANCELLED,
-                    statusLine = "Cancelled",
-                    errorType = ErrorType.CANCELLED
-                )
+                val jobId = intent.getStringExtra(EXTRA_JOB_ID)
+                if (jobId != null) {
+                    cancelFlags[jobId]?.set(true)
+                    app.downloadEngine.cancel(jobId)
+                    app.directDownloader.cancel(jobId)
+                    notificationManager.cancel(notifIdForJob(jobId))
+                    activeJobIds.remove(jobId)
+                    app.registry.updateTask(
+                        jobId = jobId,
+                        status = DownloadStatus.CANCELLED,
+                        statusLine = "Cancelled",
+                        errorType = ErrorType.CANCELLED
+                    )
+                }
                 refreshForegroundOrStop()
             }
+            else -> refreshForegroundOrStop()
         }
         return START_NOT_STICKY
     }
