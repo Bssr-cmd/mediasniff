@@ -34,6 +34,8 @@ Install MediaSniff natively on **Android 10+ (`arm64-v8a`)** phones—no PC, Chr
 * **Background Playback & System Media Controls:** Continue audio playback when minimizing or locking your screen, with lockscreen/notification artwork, seekbar, Previous/Play/Pause/Next controls, and auto-pause/resume around other audio apps.
 * **Full Screen Mode & Custom Shortcuts:** Edge-to-edge site fullscreen with draggable Exit capsule, customizable Start Page quick shortcuts, and Recent Links.
 
+See [android/README.md](android/README.md) for full Android architecture, detailed feature documentation, build instructions, and troubleshooting.
+
 ---
 
 ## 💻 Platform & Browser Compatibility (Desktop Extension)
