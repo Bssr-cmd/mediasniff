@@ -205,7 +205,6 @@ object AdBlocker {
         "/adsid/",
         "/adsystem/",
         "/gampad/",
-        "/ptracking",
         "/api/stats/ads",
         "/api/manifest/ads",
         "/pagead/js/adsbygoogle",
@@ -272,17 +271,15 @@ object AdBlocker {
             return true
         }
 
-        // Strict Brave-style YouTube ad & ad-telemetry API blocking (never block content playback)
+        // Strict Brave-style YouTube ad blocking while preserving BotGuard/attestation (/api/stats/atr, /ptracking, log_event)
+        // so Desktop YouTube playback never aborts mid-stream with "Something went wrong. Refresh or try again later."
         if ("youtube.com" in host || "youtube-nocookie.com" in host || "youtu.be" in host) {
             if ("/pagead/" in lower ||
                 "/api/stats/ads" in lower ||
-                "/api/stats/atr" in lower ||
-                "/ptracking" in lower ||
                 "/player/ad_break" in lower ||
                 "/ad_break" in lower ||
                 "/get_midroll_info" in lower ||
                 "/pcs/activeview" in lower ||
-                "/youtubei/v1/log_event" in lower ||
                 "adformat=" in lower ||
                 "ad_type=" in lower ||
                 "ad_break" in lower ||
@@ -300,6 +297,12 @@ object AdBlocker {
         return false
     }
 
-    fun emptyResponse(): WebResourceResponse =
-        WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+    fun emptyResponse(url: String = ""): WebResourceResponse {
+        val lower = url.lowercase(Locale.US)
+        return if ("/ad_break" in lower || "/get_midroll_info" in lower || "/youtubei/" in lower) {
+            WebResourceResponse("application/json", "utf-8", ByteArrayInputStream("{}".toByteArray()))
+        } else {
+            WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+        }
+    }
 }

@@ -590,7 +590,8 @@ object SnifferWebViewFactory {
                     val adEnabled = holderRef?.isAdBlockEnabled ?: initialAdBlockEnabled
                     val sniffEnabled = holderRef?.isSnifferEnabled ?: initialSnifferEnabled
                     val bgEnabled = holderRef?.isBackgroundPlayEnabled ?: initialBackgroundPlayEnabled
-                    val deskEnabled = (view?.settings?.userAgentString?.contains("Windows NT") == true) ||
+                    val deskEnabled = (view?.settings?.userAgentString?.contains("X11; Linux") == true ||
+                        view?.settings?.userAgentString?.contains("Windows NT") == true) ||
                         (holderRef?.isDesktopMode ?: initialDesktopMode)
                     val screenDpNow = view?.let { calcScreenDp(it) } ?: initScreenDp
                     val flagScript = buildString {
@@ -625,7 +626,7 @@ object SnifferWebViewFactory {
                         }
                         if (AdBlocker.shouldBlockRequest(reqUrl, pageHost, req.isForMainFrame)) {
                             registry.incrementBlockedCount()
-                            return AdBlocker.emptyResponse()
+                            return AdBlocker.emptyResponse(reqUrl)
                         }
                     }
                     if ((holderRef?.isSnifferEnabled ?: initialSnifferEnabled)) {
@@ -684,7 +685,7 @@ object SnifferWebViewFactory {
 
     private fun buildDesktopUa(mobileUa: String): String {
         val chromeMatch = Regex("""Chrome/(\S+)""").find(mobileUa)?.value ?: "Chrome/131.0.0.0"
-        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) $chromeMatch Safari/537.36"
+        return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) $chromeMatch Safari/537.36"
     }
 
     private fun applyUserAgentMetadata(settings: WebSettings, mobileUa: String, desktopMode: Boolean) {
@@ -700,9 +701,9 @@ object SnifferWebViewFactory {
             val meta = UserAgentMetadata.Builder()
                 .setBrandVersionList(brands)
                 .setFullVersion(fullVer)
-                .setPlatform(if (desktopMode) "Windows" else "Android")
-                .setPlatformVersion(if (desktopMode) "10.0.0" else "14.0.0")
-                .setArchitecture(if (desktopMode) "x86" else "")
+                .setPlatform(if (desktopMode) "Linux" else "Android")
+                .setPlatformVersion(if (desktopMode) "6.0.0" else "14.0.0")
+                .setArchitecture("")
                 .setBitness(if (desktopMode) 64 else 0)
                 .setMobile(!desktopMode)
                 .build()

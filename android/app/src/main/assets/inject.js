@@ -130,6 +130,62 @@
     document.addEventListener('blur', _blockVis, true);
   } catch (_) {}
 
+  // In Desktop Mode on YouTube, touching the video area shows/hides player controls instead of irritatingly toggling play/pause
+  try {
+    let _msLastTouchEndAt = 0;
+    let _msControlsHideTimer = null;
+    document.addEventListener('touchend', () => { _msLastTouchEndAt = Date.now(); }, true);
+    document.addEventListener('click', (ev) => {
+      try {
+        if (!window.__msDesktopMode || !location.hostname.includes('youtube.com')) return;
+        const isTouch = ev.pointerType === 'touch' || (Date.now() - _msLastTouchEndAt < 700);
+        if (!isTouch) return;
+        const t = ev.target;
+        if (!t || !t.closest) return;
+        const player = t.closest('#movie_player, .html5-video-player');
+        if (!player || player.classList.contains('unstarted-mode')) return;
+        if (t.closest(
+          'button, a, input, [role="button"], [role="slider"], [role="menuitem"], ' +
+          '.ytp-chrome-bottom, .ytp-chrome-top, .ytp-settings-menu, .ytp-popup, .ytp-panel, ' +
+          '.ytp-large-play-button, .ytp-cued-thumbnail-overlay, .ytp-pause-overlay, ' +
+          '.ytp-ce-element, .ytp-cards-teaser, .ytp-endscreen-content, .ytp-autonav-endscreen-countdown-overlay, ' +
+          '.ytp-ad-overlay-container, .ytp-ad-player-overlay, .ytp-ad-skip-button-container'
+        )) {
+          if (_msControlsHideTimer) { clearTimeout(_msControlsHideTimer); _msControlsHideTimer = null; }
+          if (player.classList.contains('ms-show-controls')) {
+            _msControlsHideTimer = setTimeout(() => {
+              player.classList.remove('ms-show-controls');
+              player.classList.add('ytp-autohide');
+            }, 3500);
+          }
+          return;
+        }
+        if (t.matches('video, .html5-video-container, .ytp-iv-video-content, .html5-video-player') ||
+            t.closest('.html5-video-container, .ytp-iv-video-content')) {
+          ev.stopPropagation();
+          ev.stopImmediatePropagation();
+          ev.preventDefault();
+          if (_msControlsHideTimer) { clearTimeout(_msControlsHideTimer); _msControlsHideTimer = null; }
+          const vid = player.querySelector('video');
+          const showing = player.classList.contains('ms-show-controls') || !player.classList.contains('ytp-autohide');
+          if (!showing || (vid && vid.paused)) {
+            player.classList.add('ms-show-controls');
+            player.classList.remove('ytp-autohide');
+            if (!vid || !vid.paused) {
+              _msControlsHideTimer = setTimeout(() => {
+                player.classList.remove('ms-show-controls');
+                player.classList.add('ytp-autohide');
+              }, 3500);
+            }
+          } else {
+            player.classList.remove('ms-show-controls');
+            player.classList.add('ytp-autohide');
+          }
+        }
+      } catch (_) {}
+    }, true);
+  } catch (_) {}
+
   // Ensure YouTube/HTML5 video renders full frame without cropping (NEVER set max-height:100% because .html5-video-container has 0 height!)
   function _msEnsureVideoFitCss() {
     try {
@@ -139,6 +195,12 @@
         st.textContent = [
           'video, .html5-main-video, #movie_player video, .html5-video-player video {',
           '  object-fit: contain !important;',
+          '}',
+          '#movie_player.ms-show-controls .ytp-chrome-bottom,',
+          '#movie_player.ms-show-controls .ytp-chrome-top,',
+          '#movie_player.ms-show-controls .ytp-gradient-bottom,',
+          '#movie_player.ms-show-controls .ytp-gradient-top {',
+          '  opacity: 1 !important; pointer-events: auto !important;',
           '}',
           'ytm-app-promo-banner-renderer, ytm-mealbar-promo-renderer, ytd-mealbar-promo-renderer,',
           'ytd-statement-banner-renderer, ytm-mobile-topbar-renderer a[href*="applink"],',
@@ -650,13 +712,13 @@
     } catch (_) {}
   }
 
-  // Spoof navigator.platform & userAgentData in Desktop mode so sites like JioHotstar match Windows UA without mismatch errors
+  // Keep navigator.platform natural Linux/desktop (never spoof Win32 on YouTube/Google where BotGuard checks platform vs GPU)
   try {
-    if (window.__msDesktopMode) {
+    if (window.__msDesktopMode && !location.hostname.includes('youtube.com') && !location.hostname.includes('google.com')) {
       const origNavPlat = Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform');
       Object.defineProperty(navigator, 'platform', {
         configurable: true,
-        get() { return window.__msDesktopMode ? 'Win32' : (origNavPlat?.get ? origNavPlat.get.call(navigator) : 'Linux armv8l'); }
+        get() { return window.__msDesktopMode ? 'Linux x86_64' : (origNavPlat?.get ? origNavPlat.get.call(navigator) : 'Linux armv8l'); }
       });
     }
   } catch (_) {}
