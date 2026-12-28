@@ -349,7 +349,6 @@ class MediaRegistry(
         if (SmartName.isGenericTitle(cleaned)) return
         updateTabStreams(tabId) { list ->
             list.map { item ->
-                if (item.type == StreamType.YOUTUBE) return@map item
                 if (SmartName.isGenericTitle(item.title) || item.title.endsWith(" Video") || item.title.startsWith("Instagram Reel ")) {
                     item.copy(title = cleaned)
                 } else {
@@ -724,7 +723,7 @@ class MediaRegistry(
                     id = Protocol.generateMediaId("youtube", watchUrl),
                     url = watchUrl,
                     pageUrl = pageUrl ?: watchUrl,
-                    title = titleHint?.takeIf { it.isNotBlank() && it != "YouTube" } ?: "YouTube Video $videoId",
+                    title = titleHint?.takeIf { !SmartName.isGenericTitle(it) } ?: "YouTube Video $videoId",
                     type = StreamType.YOUTUBE,
                     thumbnailUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
                     youtubeId = videoId,

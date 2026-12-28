@@ -60,7 +60,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingSeekMs = MutableStateFlow(0L)
     val pendingSeekMs: StateFlow<Long> = _pendingSeekMs.asStateFlow()
 
+    private val _manualBackgroundPlayActive = MutableStateFlow(false)
+    val manualBackgroundPlayActive: StateFlow<Boolean> = _manualBackgroundPlayActive.asStateFlow()
+
+    private var activeBrowserTabId: String = "tab_1"
+    private var manualBgPlayTabId: String? = null
+
     private var focusSeq = 0
+
+    fun isBackgroundPlayAllowedNow(): Boolean =
+        settings.value.backgroundPlayEnabled || _manualBackgroundPlayActive.value
+
+    fun startBackgroundPlayNow() {
+        _manualBackgroundPlayActive.value = true
+        manualBgPlayTabId = activeBrowserTabId
+        net.mediasniff.android.sniffer.SnifferWebViewFactory.activeMediaHolder?.let { holder ->
+            holder.setBackgroundPlayEnabled(true)
+            holder.markBgTransition()
+            holder.resumePlayback()
+        }
+        net.mediasniff.android.engine.BackgroundPlaybackService.start(
+            app,
+            playingTitle.value ?: "Background Playback"
+        )
+    }
+
+    fun stopManualBackgroundPlay() {
+        _manualBackgroundPlayActive.value = false
+        manualBgPlayTabId = null
+        net.mediasniff.android.sniffer.SnifferWebViewFactory.activeMediaHolder?.setBackgroundPlayEnabled(
+            settings.value.backgroundPlayEnabled
+        )
+        net.mediasniff.android.engine.BackgroundPlaybackService.stop(app)
+    }
 
     fun requestSeekMedia(positionMs: Long) {
         _pendingSeekMs.value = positionMs.coerceAtLeast(0L)
@@ -102,6 +134,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun requestPauseAllMedia() {
+        _manualBackgroundPlayActive.value = false
+        manualBgPlayTabId = null
         focusSeq += 1
         _mediaFocusEvent.value = focusSeq to MediaFocusCommand.STOP_ALL
         app.registry.updateMediaPlayState(false, null)
@@ -532,6 +566,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setActiveBrowserTab(tabId: String) {
+        activeBrowserTabId = tabId
+        if (_manualBackgroundPlayActive.value && manualBgPlayTabId != null && manualBgPlayTabId != tabId) {
+            stopManualBackgroundPlay()
+        }
         app.registry.setActiveTab(tabId)
     }
 

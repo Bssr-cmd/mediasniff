@@ -97,6 +97,7 @@ class DownloadService : Service() {
     }
 
     private fun refreshForegroundOrStop() {
+        isDownloadingActive = activeJobIds.isNotEmpty()
         if (activeJobIds.isEmpty()) {
             releaseWakeLock()
             notificationManager.cancel(FOREGROUND_ID)
@@ -111,6 +112,7 @@ class DownloadService : Service() {
         val cancelFlag = AtomicBoolean(false)
         cancelFlags[task.id] = cancelFlag
         activeJobIds.add(task.id)
+        isDownloadingActive = true
         acquireWakeLock()
 
         val notifId = notifIdForJob(task.id)
@@ -477,12 +479,17 @@ class DownloadService : Service() {
     }
 
     override fun onDestroy() {
+        isDownloadingActive = false
         releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()
     }
 
     companion object {
+        @Volatile
+        var isDownloadingActive: Boolean = false
+            private set
+
         private const val FOREGROUND_ID = 1001
         const val ACTION_START = "net.mediasniff.android.ACTION_START_DOWNLOAD"
         const val ACTION_CANCEL = "net.mediasniff.android.ACTION_CANCEL_DOWNLOAD"

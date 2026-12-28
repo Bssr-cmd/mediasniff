@@ -139,6 +139,6 @@ data class AppSettings(
     val useYtDlpForInstagram: Boolean = true,
     val adBlockEnabled: Boolean = true,
     val snifferEnabled: Boolean = true,
-    val backgroundPlayEnabled: Boolean = true,
+    val backgroundPlayEnabled: Boolean = false,
     val ytDlpVersion: String = "bundled"
 )

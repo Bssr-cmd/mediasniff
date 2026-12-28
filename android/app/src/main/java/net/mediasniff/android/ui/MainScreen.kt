@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.ContentPasteGo
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhoneAndroid
@@ -102,6 +103,7 @@ fun MainScreen(
     initialTab: Int = 0,
     inPipMode: Boolean = false,
     onRequestPip: () -> Unit = {},
+    onMoveToBackground: () -> Unit = {},
     onFullscreenChanged: (videoFullscreen: Boolean, siteFullscreen: Boolean, zoomToFill: Boolean) -> Unit = { _, _, _ -> }
 ) {
     val context = LocalContext.current
@@ -129,6 +131,7 @@ fun MainScreen(
     val isCheckingUpdates by viewModel.isCheckingUpdates.collectAsStateWithLifecycle()
     val updateDownloadProgress by viewModel.updateDownloadProgress.collectAsStateWithLifecycle()
     val updateStatusText by viewModel.updateStatusText.collectAsStateWithLifecycle()
+    val manualBackgroundPlayActive by viewModel.manualBackgroundPlayActive.collectAsStateWithLifecycle()
 
     var activeTab by remember(initialTab) { mutableIntStateOf(initialTab) }
     var browserTabIsStartPage by remember { mutableStateOf(true) }
@@ -223,6 +226,7 @@ fun MainScreen(
                         snifferEnabled = settings.snifferEnabled,
                         desktopMode = settings.desktopUserAgent,
                         isStartPage = browserTabIsStartPage,
+                        manualBackgroundPlayActive = manualBackgroundPlayActive,
                         activeDownloadCount = activeDownloadCount,
                         onSelectTab = { activeTab = it },
                         onToggleDesktopMode = {
@@ -232,6 +236,15 @@ fun MainScreen(
                         onEnterFullscreen = {
                             activeTab = 0
                             viewModel.setSiteFullscreen(true)
+                        },
+                        onToggleBackgroundPlayAction = {
+                            activeTab = 0
+                            if (manualBackgroundPlayActive) {
+                                viewModel.stopManualBackgroundPlay()
+                            } else {
+                                viewModel.startBackgroundPlayNow()
+                                onMoveToBackground()
+                            }
                         },
                         onReloadRescan = {
                             activeTab = 0
@@ -267,7 +280,7 @@ fun MainScreen(
                     desktopMode = settings.desktopUserAgent,
                     adBlockEnabled = settings.adBlockEnabled,
                     snifferEnabled = settings.snifferEnabled,
-                    backgroundPlayEnabled = settings.backgroundPlayEnabled,
+                    backgroundPlayEnabled = settings.backgroundPlayEnabled || manualBackgroundPlayActive,
                     isSiteFullscreen = isSiteFullscreen,
                     blockedCount = blockedCount,
                     defaultQuality = settings.defaultQuality,
@@ -279,12 +292,21 @@ fun MainScreen(
                     pendingNavigateUrl = snifferNavigateUrl,
                     onConsumePendingNavigate = { viewModel.consumeSnifferNavigate() },
                     onConsumeBrowserMenuAction = { browserMenuAction = null },
-                    onActiveTabIsStartPageChanged = { browserTabIsStartPage = it },
+                    onActiveTabIsStartPageChanged = { isStart ->
+                        browserTabIsStartPage = isStart
+                        if (isStart && manualBackgroundPlayActive) {
+                            viewModel.stopManualBackgroundPlay()
+                        }
+                    },
                     onToggleDesktopMode = { viewModel.setDesktopUserAgent(it) },
                     onToggleAdBlock = { viewModel.setAdBlockEnabled(it) },
                     onToggleSniffer = { viewModel.setSnifferEnabled(it) },
                     onToggleBackgroundPlay = { viewModel.setBackgroundPlayEnabled(it) },
                     onToggleSiteFullscreen = { viewModel.setSiteFullscreen(it) },
+                    onStartBackgroundPlay = {
+                        viewModel.startBackgroundPlayNow()
+                        onMoveToBackground()
+                    },
                     onRequestPip = onRequestPip,
                     onEnterFullscreen = { v, cb -> fullscreenEntry = v to cb },
                     onExitFullscreen = { fullscreenEntry = null },
@@ -766,10 +788,12 @@ private fun FloatingNavDeck(
     snifferEnabled: Boolean,
     desktopMode: Boolean,
     isStartPage: Boolean,
+    manualBackgroundPlayActive: Boolean,
     activeDownloadCount: Int,
     onSelectTab: (Int) -> Unit,
     onToggleDesktopMode: () -> Unit,
     onEnterFullscreen: () -> Unit,
+    onToggleBackgroundPlayAction: () -> Unit,
     onReloadRescan: () -> Unit,
     onNewTab: () -> Unit
 ) {
@@ -901,6 +925,16 @@ private fun FloatingNavDeck(
                     }
                 )
                 if (!isStartPage) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(if (manualBackgroundPlayActive) "Stop Background Play" else "Play in Background")
+                        },
+                        leadingIcon = { Icon(Icons.Default.Headphones, contentDescription = null) },
+                        onClick = {
+                            showBottomMenu = false
+                            onToggleBackgroundPlayAction()
+                        }
+                    )
                     DropdownMenuItem(
                         text = { Text(if (snifferEnabled) "Reload & Rescan" else "Reload Page") },
                         leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null) },

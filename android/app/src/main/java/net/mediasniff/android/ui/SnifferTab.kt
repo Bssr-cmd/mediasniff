@@ -182,6 +182,7 @@ fun SnifferTab(
     onToggleSniffer: (Boolean) -> Unit,
     onToggleBackgroundPlay: (Boolean) -> Unit,
     onToggleSiteFullscreen: (Boolean) -> Unit,
+    onStartBackgroundPlay: () -> Unit = {},
     onRequestPip: () -> Unit,
     onEnterFullscreen: (View, WebChromeClient.CustomViewCallback) -> Unit,
     onExitFullscreen: () -> Unit,
@@ -929,7 +930,7 @@ fun SnifferTab(
             }
         }
 
-        // Draggable Exit Full Screen capsule (default bottom-right)
+        // Draggable [BG | Exit] capsule in Site Full Screen (default bottom-right)
         if (isSiteFullscreen) {
             val edgeMarginPx = with(density) { 12.dp.toPx() }
             val bottomMarginPx = with(density) { 18.dp.toPx() }
@@ -960,24 +961,57 @@ fun SnifferTab(
                             exitFsOffsetY = (curY + dragAmount.y).coerceIn(0f, maxExitY)
                         }
                     }
-                    .clip(CircleShape)
-                    .clickable { onToggleSiteFullscreen(false) }
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.FullscreenExit,
-                        contentDescription = "Exit Full Screen",
-                        modifier = Modifier.size(17.dp)
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = "Exit",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    if (!activeTab.isStartPage) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable { onStartBackgroundPlay() }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Headphones,
+                                contentDescription = "Play in Background",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "BG",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(16.dp)
+                                .background(Color.White.copy(alpha = 0.28f))
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable { onToggleSiteFullscreen(false) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.FullscreenExit,
+                            contentDescription = "Exit Full Screen",
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "Exit",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }

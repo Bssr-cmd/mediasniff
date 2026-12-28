@@ -25,7 +25,7 @@ class AppPreferences(private val context: Context) {
         val USE_YTDLP_FOR_INSTAGRAM = booleanPreferencesKey("use_ytdlp_for_instagram")
         val AD_BLOCK_ENABLED = booleanPreferencesKey("ad_block_enabled")
         val SNIFFER_ENABLED = booleanPreferencesKey("sniffer_enabled")
-        val BACKGROUND_PLAY_ENABLED = booleanPreferencesKey("background_play_enabled")
+        val BACKGROUND_PLAY_ENABLED = booleanPreferencesKey("auto_background_play")
         val YTDLP_VERSION = stringPreferencesKey("ytdlp_version")
         val SKIPPED_UPDATE_TAG = stringPreferencesKey("skipped_update_tag")
         val LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
@@ -41,7 +41,7 @@ class AppPreferences(private val context: Context) {
             useYtDlpForInstagram = prefs[Keys.USE_YTDLP_FOR_INSTAGRAM] ?: true,
             adBlockEnabled = prefs[Keys.AD_BLOCK_ENABLED] ?: true,
             snifferEnabled = prefs[Keys.SNIFFER_ENABLED] ?: true,
-            backgroundPlayEnabled = prefs[Keys.BACKGROUND_PLAY_ENABLED] ?: true,
+            backgroundPlayEnabled = prefs[Keys.BACKGROUND_PLAY_ENABLED] ?: false,
             ytDlpVersion = prefs[Keys.YTDLP_VERSION] ?: "bundled"
         )
     }

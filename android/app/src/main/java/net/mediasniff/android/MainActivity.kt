@@ -2,14 +2,21 @@ package net.mediasniff.android
 
 import android.Manifest
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Process
 import android.view.WindowManager
+import kotlin.system.exitProcess
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -19,15 +26,28 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import net.mediasniff.android.core.Protocol
+import net.mediasniff.android.engine.AppTaskGuardService
 import net.mediasniff.android.engine.BackgroundPlaybackService
+import net.mediasniff.android.engine.DownloadService
 import net.mediasniff.android.sniffer.SnifferWebViewFactory
 import net.mediasniff.android.ui.MainScreen
 import net.mediasniff.android.ui.MainViewModel
 import net.mediasniff.android.ui.MediaSniffTheme
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        @Volatile
+        private var liveActivityCount = 0
+    }
+
     private val viewModel: MainViewModel by viewModels()
     private var suppressClipboardUntilStop = false
+    private var taskGuardBound = false
+
+    private val taskGuardConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) = Unit
+        override fun onServiceDisconnected(name: ComponentName?) = Unit
+    }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -35,10 +55,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        liveActivityCount++
         requestNotificationPermissionIfNeeded()
         BackgroundPlaybackService.onStopRequested = {
             viewModel.requestPauseAllMedia()
         }
+        taskGuardBound = runCatching {
+            bindService(Intent(this, AppTaskGuardService::class.java), taskGuardConnection, Context.BIND_AUTO_CREATE)
+        }.getOrDefault(false)
 
         val sharedUrl = extractSharedUrl(intent)
         if (sharedUrl != null) {
@@ -52,6 +76,7 @@ class MainActivity : ComponentActivity() {
                 MainScreen(
                     viewModel = viewModel,
                     initialTab = if (sharedUrl != null) 1 else 0,
+                    onMoveToBackground = { moveTaskToBack(true) },
                     onFullscreenChanged = { videoFs, siteFs, zoomFill -> applyFullscreenWindowState(videoFs, siteFs, zoomFill) }
                 )
             }
@@ -69,7 +94,7 @@ class MainActivity : ComponentActivity() {
         BackgroundPlaybackService.stop(this)
         SnifferWebViewFactory.onAppForegroundChanged(
             inForeground = true,
-            keepMediaAlive = viewModel.settings.value.backgroundPlayEnabled
+            keepMediaAlive = viewModel.isBackgroundPlayAllowedNow()
         )
     }
 
@@ -83,8 +108,8 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         if (!isChangingConfigurations &&
-            viewModel.settings.value.backgroundPlayEnabled &&
-            viewModel.isMediaPlaying.value
+            viewModel.isBackgroundPlayAllowedNow() &&
+            (viewModel.isMediaPlaying.value || viewModel.manualBackgroundPlayActive.value)
         ) {
             viewModel.markBackgroundTransition()
             BackgroundPlaybackService.start(
@@ -97,11 +122,34 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         suppressClipboardUntilStop = false
-        val keepPlaying = viewModel.settings.value.backgroundPlayEnabled && viewModel.isMediaPlaying.value
+        val keepPlaying = viewModel.isBackgroundPlayAllowedNow() &&
+            (viewModel.isMediaPlaying.value || viewModel.manualBackgroundPlayActive.value)
         SnifferWebViewFactory.onAppForegroundChanged(
             inForeground = false,
             keepMediaAlive = keepPlaying
         )
+    }
+
+    override fun onDestroy() {
+        liveActivityCount = (liveActivityCount - 1).coerceAtLeast(0)
+        if (taskGuardBound) {
+            runCatching { unbindService(taskGuardConnection) }
+            taskGuardBound = false
+        }
+        val isUserClosing = !isChangingConfigurations && isFinishing
+        if (isUserClosing) {
+            BackgroundPlaybackService.stop(this)
+            SnifferWebViewFactory.destroyAll()
+        }
+        super.onDestroy()
+        if (isUserClosing && !DownloadService.isDownloadingActive && liveActivityCount == 0) {
+            Handler(Looper.getMainLooper()).post {
+                if (liveActivityCount == 0 && !DownloadService.isDownloadingActive) {
+                    Process.killProcess(Process.myPid())
+                    exitProcess(0)
+                }
+            }
+        }
     }
 
     @Suppress("DEPRECATION")

@@ -404,6 +404,20 @@ class BackgroundPlaybackService : Service() {
         onAudioFocusResumeRequested?.invoke()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        stopPlaybackAndService()
+        if (!DownloadService.isDownloadingActive) {
+            mainHandler.post {
+                SnifferWebViewFactory.destroyAll()
+                if (!DownloadService.isDownloadingActive) {
+                    android.os.Process.killProcess(android.os.Process.myPid())
+                    kotlin.system.exitProcess(0)
+                }
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         isDestroyed = true
         isStartingOrRunning = false

@@ -57,11 +57,29 @@ object SnifferWebViewFactory {
             }
         } else if (!keepMediaAlive) {
             snapshot.forEach { holder ->
+                holder.pauseMedia()
                 holder.setTabForegroundState(isForegroundTab = false, keepAliveInBg = false)
             }
             activeMediaHolder?.webView?.pauseTimers()
         } else {
             activeMediaHolder?.webView?.resumeTimers()
+        }
+    }
+
+    fun destroyAll() {
+        val snapshot = synchronized(trackedHolders) {
+            val copy = trackedHolders.toList()
+            trackedHolders.clear()
+            copy
+        }
+        activeMediaHolder = null
+        snapshot.forEach { holder ->
+            runCatching {
+                holder.webView.stopLoading()
+                holder.webView.onPause()
+                holder.webView.pauseTimers()
+                holder.webView.destroy()
+            }
         }
     }
 

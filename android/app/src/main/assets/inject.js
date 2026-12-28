@@ -1082,9 +1082,15 @@
         response = window.ytInitialPlayerResponse;
       }
 
-      // Skip ad player responses; if movie_player is currently playing an ad, fall back to ytInitialPlayerResponse
-      if (response && (response.adPlacement || response.playerAds || response.adSlots)) {
-        if (window.ytInitialPlayerResponse && !window.ytInitialPlayerResponse.adPlacement && !window.ytInitialPlayerResponse.playerAds) {
+      // Skip real active ad player responses (note: stripped playerAds=[] is truthy in JS, so check length/adPlacement)
+      const hasActiveAds = Boolean(
+        response?.adPlacement ||
+        (Array.isArray(response?.adPlacements) && response.adPlacements.length > 0 && !response.videoDetails?.videoId) ||
+        (Array.isArray(response?.playerAds) && response.playerAds.length > 0 && !response.videoDetails?.videoId) ||
+        (Array.isArray(response?.adSlots) && response.adSlots.length > 0 && !response.videoDetails?.videoId)
+      );
+      if (response && hasActiveAds) {
+        if (window.ytInitialPlayerResponse && !window.ytInitialPlayerResponse.adPlacement && window.ytInitialPlayerResponse.videoDetails?.videoId) {
           response = window.ytInitialPlayerResponse;
         } else {
           return;

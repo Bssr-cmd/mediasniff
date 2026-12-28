@@ -150,8 +150,8 @@ fun SettingsTab(
             )
             HorizontalDivider(color = sniffColors.outlineVariant.copy(alpha = 0.35f))
             ToggleRow(
-                title = "Background Media Playback",
-                subtitle = "Keeps web audio playing when switching apps or locking screen.",
+                title = "Auto Background Playback",
+                subtitle = "Off by default: use \u22ee \u2192 Play in Background per video instead of auto-playing every site.",
                 checked = settings.backgroundPlayEnabled,
                 onCheckedChange = onBackgroundPlayToggle
             )

@@ -24,7 +24,13 @@ object SmartName {
     private val GENERIC_TITLES = setOf(
         "", "untitled", "video", "audio", "hls", "dash", "direct",
         "instagram", "reel", "reels", "live video stream", "hls video",
-        "dash video", "media", "download", "youtube", "vimeo"
+        "dash video", "media", "download", "youtube", "vimeo",
+        "watch", "shorts", "live", "embed", "clip", "player", "feed", "home"
+    )
+    private val GENERIC_URL_SEGMENTS = setOf(
+        "watch", "shorts", "live", "embed", "reel", "reels", "clip", "clips",
+        "video", "videos", "player", "share", "feed", "home", "status", "posts",
+        "index", "playlist", "master", "chunklist", "manifest", "videoplayback"
     )
     private val EXT_REGEX = Regex("""\.(mp4|webm|mkv|avi|mov|mp3|m4a|aac|ogg|flac)(\?|#|$)""", RegexOption.IGNORE_CASE)
 
@@ -33,6 +39,7 @@ object SmartName {
         val t = raw.lowercase(Locale.US)
         if (t in GENERIC_TITLES) return true
         if (t.startsWith("http://") || t.startsWith("https://") || t.startsWith("about:")) return true
+        if (t.startsWith("youtube video ") || t.startsWith("instagram reel ")) return true
         if (GENERIC_STREAM_STEM.matches(t)) return true
         // Hostname-only titles like "openai.com" or "www.instagram.com/reel/..."
         if (Regex("""^(?:www\.|m\.)?[a-z0-9.-]+\.[a-z]{2,6}(?:/.*)?$""").matches(t)) return true
@@ -75,6 +82,7 @@ object SmartName {
                 val decoded = runCatching { URLDecoder.decode(seg, "UTF-8") }.getOrDefault(seg)
                 val stem = decoded.substringBeforeLast('.').replace('_', ' ').replace('-', ' ').trim()
                 if (stem.length in 3..80 &&
+                    stem.lowercase(Locale.US) !in GENERIC_URL_SEGMENTS &&
                     !GENERIC_STREAM_STEM.matches(stem) &&
                     !Regex("""^[a-f0-9-]{16,}$""", RegexOption.IGNORE_CASE).matches(stem) &&
                     !Regex("""^\d+$""").matches(stem)
