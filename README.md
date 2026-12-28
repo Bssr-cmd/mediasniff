@@ -353,7 +353,7 @@ flowchart TD
 
 ---
 
-## 📦 Packaging & Running Tests
+## 📦 Packaging & Distribution
 
 ### Build Release ZIP Archives
 *(Always invoke Python with `-B` so `__pycache__` directories are never created inside the extension folder.)*
@@ -364,21 +364,6 @@ Outputs three archives in `dist/`:
 1. `dist/mediasniff-companion-windows-x64.zip` — Windows companion bundle (`coapp.py`, `platform_bins.py`, portable Python, `yt-dlp.exe`, `ffmpeg.exe`, `install.bat`, `install_coapp.ps1`).
 2. `dist/mediasniff-companion-macos-linux.zip` — macOS & Linux companion bundle (`install.sh`, `uninstall.sh`, `install_coapp.py`, `coapp.py`, `platform_bins.py` with LF line endings and `0755` permissions).
 3. `dist/mediasniff-chrome-extension.zip` — Cross-platform Chrome/Chromium extension bundle.
-
-### Run Automated Tests
-```bash
-# V8/Chrome JS syntax checks & YouTube downloader / ADTS unit tests
-python3 -B tests/test_youtube_mux_js.py
-
-# Cross-platform binary URLs, POSIX paths, shell LF endings, and zip permissions
-python3 -B tests/test_crossplatform.py
-
-# Routing classification, synthetic HLS muxing, native host stdio correlation, and cookie cleanup
-python3 -B tests/test_phase_c.py
-
-# Full E2E installer & native download verification (manifest/registration, ping/pong, downloads, cancellation, uninstall)
-python3 -B tests/test_installer_and_downloads_e2e.py
-```
 
 ---
 
