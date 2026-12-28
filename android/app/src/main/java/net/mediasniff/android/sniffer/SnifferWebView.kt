@@ -3,6 +3,7 @@ package net.mediasniff.android.sniffer
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.Build
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
@@ -38,6 +39,9 @@ object SnifferWebViewFactory {
     private val DIRECT_MEDIA_REGEX = Regex("""\.(mp4|webm|mkv|mov|mp3|m4a|aac)(\?|#|$)""", RegexOption.IGNORE_CASE)
     private const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    @Volatile
+    var activeMediaHolder: Holder? = null
 
     class Holder(
         val webView: WebView,
@@ -95,13 +99,6 @@ object SnifferWebViewFactory {
             webView.evaluateJavascript("window.__msBackgroundPlayEnabled = $enabled;", null)
         }
 
-        fun setPipMode(enabled: Boolean) {
-            webView.evaluateJavascript(
-                "if (window.__msSetPipMode) { window.__msSetPipMode($enabled); }",
-                null
-            )
-        }
-
         fun setZoomToFill(enabled: Boolean) {
             webView.evaluateJavascript(
                 "if (window.__msSetZoomToFill) { window.__msSetZoomToFill($enabled); }",
@@ -111,9 +108,89 @@ object SnifferWebViewFactory {
 
         fun pauseMedia() {
             webView.evaluateJavascript(
-                "document.querySelectorAll('video,audio').forEach(m=>{try{m.pause()}catch(_){}});",
+                "if(window.__msPauseByUser){window.__msPauseByUser();}else{window.__msPausedByFocus=false;document.querySelectorAll('video,audio').forEach(m=>{try{m.pause()}catch(_){}});}",
                 null
             )
+        }
+
+        fun resumePlayback() {
+            webView.evaluateJavascript(
+                "if(window.__msResumePlayback){window.__msResumePlayback();}",
+                null
+            )
+        }
+
+        fun pauseForAudioFocus() {
+            webView.evaluateJavascript(
+                "if(window.__msPauseForAudioFocus){window.__msPauseForAudioFocus();}",
+                null
+            )
+        }
+
+        fun resumeFromAudioFocus() {
+            webView.evaluateJavascript(
+                "if(window.__msResumeFromAudioFocus){window.__msResumeFromAudioFocus();}",
+                null
+            )
+        }
+
+        fun setAudioDuck(ducked: Boolean) {
+            webView.evaluateJavascript(
+                "if(window.__msSetAudioDuck){window.__msSetAudioDuck($ducked);}",
+                null
+            )
+        }
+
+        fun markBgTransition() {
+            webView.evaluateJavascript(
+                "if(window.__msMarkBgTransition){window.__msMarkBgTransition();}",
+                null
+            )
+        }
+
+        fun seekMediaTo(positionMs: Long) {
+            webView.evaluateJavascript(
+                "if(window.__msSeekMediaTo){window.__msSeekMediaTo($positionMs);}",
+                null
+            )
+        }
+
+        fun skipNextMedia() {
+            webView.evaluateJavascript(
+                "if(window.__msNextMedia){window.__msNextMedia();}",
+                null
+            )
+        }
+
+        fun skipPrevMedia() {
+            webView.evaluateJavascript(
+                "if(window.__msPrevMedia){window.__msPrevMedia();}",
+                null
+            )
+        }
+
+        fun setTabForegroundState(isForegroundTab: Boolean, keepAliveInBg: Boolean) {
+            if (isForegroundTab) {
+                webView.onResume()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    runCatching {
+                        webView.setRendererPriorityPolicy(
+                            WebView.RENDERER_PRIORITY_IMPORTANT,
+                            !keepAliveInBg
+                        )
+                    }
+                }
+            } else {
+                webView.onPause()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    runCatching {
+                        webView.setRendererPriorityPolicy(
+                            WebView.RENDERER_PRIORITY_WAIVED,
+                            true
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -127,6 +204,22 @@ object SnifferWebViewFactory {
                 super.onWindowVisibilityChanged(View.VISIBLE)
             } else {
                 super.onWindowVisibilityChanged(visibility)
+            }
+        }
+
+        override fun onVisibilityAggregated(isVisible: Boolean) {
+            if (keepPlayingInBackground() && !isVisible) {
+                super.onVisibilityAggregated(true)
+            } else {
+                super.onVisibilityAggregated(isVisible)
+            }
+        }
+
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+            if (keepPlayingInBackground() && !hasWindowFocus) {
+                super.onWindowFocusChanged(true)
+            } else {
+                super.onWindowFocusChanged(hasWindowFocus)
             }
         }
     }
@@ -172,7 +265,8 @@ object SnifferWebViewFactory {
 
             defaultMobileUa = settings.userAgentString.replace("; wv", "")
             val desktopUa = buildDesktopUa(defaultMobileUa)
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            // Use direct hardware Surface compositing (LAYER_TYPE_NONE) instead of an extra offscreen FBO layer
+            setLayerType(View.LAYER_TYPE_NONE, null)
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -382,16 +476,28 @@ object SnifferWebViewFactory {
                             return AdBlocker.emptyResponse()
                         }
                     }
-                    if ((holderRef?.isSnifferEnabled ?: initialSnifferEnabled) && !StreamFilters.shouldIgnoreUrl(reqUrl)) {
-                        inspectRequestUrl(
-                            registry = registry,
-                            tabId = tabId,
-                            requestUrl = reqUrl,
-                            headers = req.requestHeaders.orEmpty(),
-                            pageUrl = cachedUrl,
-                            pageTitle = cachedTitle,
-                            userAgent = cachedUa
-                        )
+                    if ((holderRef?.isSnifferEnabled ?: initialSnifferEnabled)) {
+                        val qIdx = reqUrl.indexOf('?')
+                        val pathLower = (if (qIdx >= 0) reqUrl.substring(0, qIdx) else reqUrl).lowercase(Locale.US)
+                        val isPureStaticAsset = (
+                            pathLower.endsWith(".jpg") || pathLower.endsWith(".jpeg") ||
+                                pathLower.endsWith(".png") || pathLower.endsWith(".webp") ||
+                                pathLower.endsWith(".gif") || pathLower.endsWith(".svg") ||
+                                pathLower.endsWith(".ico") || pathLower.endsWith(".woff2") ||
+                                pathLower.endsWith(".woff") || pathLower.endsWith(".ttf") ||
+                                pathLower.endsWith(".css")
+                            ) && "googlevideo.com" !in pathLower && "vimeocdn.com" !in pathLower && "cdninstagram.com" !in pathLower
+                        if (!isPureStaticAsset && !StreamFilters.shouldIgnoreUrl(reqUrl)) {
+                            inspectRequestUrl(
+                                registry = registry,
+                                tabId = tabId,
+                                requestUrl = reqUrl,
+                                headers = req.requestHeaders.orEmpty(),
+                                pageUrl = cachedUrl,
+                                pageTitle = cachedTitle,
+                                userAgent = cachedUa
+                            )
+                        }
                     }
                     return null
                 }

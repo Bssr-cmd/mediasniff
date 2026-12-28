@@ -20,7 +20,23 @@ Modern streaming platforms (YouTube, Instagram, Twitter/X, Vimeo, and video port
 
 ---
 
-## 💻 Platform & Browser Compatibility
+## 📱 Android App (MediaSniff Browser & Downloader APK)
+
+Install MediaSniff natively on **Android 10+ (`arm64-v8a`)** phones—no PC, Chrome extension, or `yt-dlp` setup needed:
+
+1. Open the **[Latest GitHub Release](https://github.com/Bssr-cmd/mediasniff/releases/latest)** on your phone.
+2. Under **Assets**, tap **`MediaSniff-v1.0.0-arm64-v8a.apk`** to download.
+3. Open the downloaded `.apk` file (tap **Allow from this source** once if Android asks) and tap **Install**.
+
+### What the Android App Includes
+* **Sniffer Browser with Multi-Tab Persistence & Ad/Tracker Shields:** Browse YouTube, Instagram, Vimeo, X/Twitter, or embedded video sites cleanly with automatic stream sniffing (or turn Sniffer OFF to browse normally).
+* **On-Device Downloader & ISO BMFF/MPEG-TS Muxer + Optional `yt-dlp`:** Download & mux adaptive HLS/DASH/MP4 video + selectable audio tracks locally on device, with smart naming, duration/thumbnail preview, and Share Sheet / Paste Link support.
+* **Background Playback & System Media Controls:** Continue audio playback when minimizing or locking your screen, with lockscreen/notification artwork, seekbar, Previous/Play/Pause/Next controls, and auto-pause/resume around other audio apps.
+* **Full Screen Mode & Custom Shortcuts:** Edge-to-edge site fullscreen with draggable Exit capsule, customizable Start Page quick shortcuts, and Recent Links.
+
+---
+
+## 💻 Platform & Browser Compatibility (Desktop Extension)
 
 | Operating System | Architectures | Supported Browsers | Native Companion Launcher |
 | :--- | :--- | :--- | :--- |

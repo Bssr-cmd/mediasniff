@@ -10,14 +10,25 @@ android {
 
     defaultConfig {
         applicationId = "net.mediasniff.android"
-        minSdk = 24
+        minSdk = 29
         targetSdk = 35
-        versionCode = 1
+        versionCode = 2
         versionName = "1.0.0"
     }
 
     buildTypes {
         release {
+            val keystorePath = System.getenv("RELEASE_KEYSTORE_PATH")
+            signingConfig = if (!keystorePath.isNullOrBlank()) {
+                signingConfigs.create("releaseCustom") {
+                    storeFile = file(keystorePath)
+                    storePassword = System.getenv("RELEASE_KEYSTORE_PASSWORD") ?: ""
+                    keyAlias = System.getenv("RELEASE_KEY_ALIAS") ?: ""
+                    keyPassword = System.getenv("RELEASE_KEY_PASSWORD") ?: ""
+                }
+            } else {
+                signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -30,7 +41,7 @@ android {
         abi {
             isEnable = true
             reset()
-            include("arm64-v8a", "armeabi-v7a")
+            include("arm64-v8a")
             isUniversalApk = false
         }
     }
@@ -79,6 +90,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.okhttp)
     implementation(libs.coil.compose)
+    implementation(libs.androidx.media)
 
     implementation(libs.youtubedl.library)
     implementation(libs.youtubedl.ffmpeg)

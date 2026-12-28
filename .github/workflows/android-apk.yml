@@ -1,11 +1,15 @@
-name: Build Android APK
+name: Build & Publish Android APK
 
 on:
   workflow_dispatch:
   push:
-    paths:
-      - "android/**"
-      - ".github/workflows/android-apk.yml"
+    branches:
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -34,11 +38,30 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
-      - name: Build Debug APKs
-        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Build Release APK (Android 10+ arm64-v8a)
+        run: gradle assembleRelease --no-daemon --stacktrace
 
-      - name: Upload APK artifacts
+      - name: Prepare Release Filename
+        working-directory: .
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME:-v1.0.0}"
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+            TAG_NAME="v1.0.0"
+          fi
+          mkdir -p release-out
+          cp android/app/build/outputs/apk/release/app-arm64-v8a-release.apk "release-out/MediaSniff-${TAG_NAME}-arm64-v8a.apk"
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mediasniff-android-apks
-          path: android/app/build/outputs/apk/debug/*.apk
+          name: mediasniff-android-arm64-apk
+          path: release-out/*.apk
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.0.0' }}
+          name: "MediaSniff Android ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.0.0' }}"
+          files: release-out/*.apk
+          generate_release_notes: true

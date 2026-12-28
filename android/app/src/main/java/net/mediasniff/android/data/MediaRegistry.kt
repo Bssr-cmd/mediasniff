@@ -44,16 +44,58 @@ class MediaRegistry(
     private val _blockedCount = MutableStateFlow(0)
     val blockedCount: StateFlow<Int> = _blockedCount.asStateFlow()
 
+    data class PlaybackMetadata(
+        val playing: Boolean = false,
+        val ended: Boolean = false,
+        val byUser: Boolean = false,
+        val title: String? = null,
+        val artist: String? = null,
+        val artworkUrl: String? = null,
+        val durationMs: Long = 0L,
+        val positionMs: Long = 0L,
+        val playbackSpeed: Float = 1f,
+        val pageUrl: String? = null
+    )
+
     private val _isMediaPlaying = MutableStateFlow(false)
     val isMediaPlaying: StateFlow<Boolean> = _isMediaPlaying.asStateFlow()
 
     private val _playingTitle = MutableStateFlow<String?>(null)
     val playingTitle: StateFlow<String?> = _playingTitle.asStateFlow()
 
-    fun updateMediaPlayState(playing: Boolean, title: String?) {
+    private val _playbackMetadata = MutableStateFlow(PlaybackMetadata())
+    val playbackMetadata: StateFlow<PlaybackMetadata> = _playbackMetadata.asStateFlow()
+
+    fun updateMediaPlayState(
+        playing: Boolean,
+        title: String?,
+        ended: Boolean = false,
+        byUser: Boolean = false,
+        artist: String? = null,
+        artworkUrl: String? = null,
+        durationMs: Long = -1L,
+        positionMs: Long = -1L,
+        playbackSpeed: Float = 1f,
+        pageUrl: String? = null
+    ) {
         _isMediaPlaying.value = playing
-        if (!title.isNullOrBlank()) {
-            _playingTitle.value = title
+        val cleanTitle = title?.takeIf { it.isNotBlank() }
+        if (cleanTitle != null) {
+            _playingTitle.value = cleanTitle
+        }
+        _playbackMetadata.update { cur ->
+            cur.copy(
+                playing = playing,
+                ended = ended,
+                byUser = byUser,
+                title = cleanTitle ?: cur.title,
+                artist = artist?.takeIf { it.isNotBlank() } ?: cur.artist,
+                artworkUrl = artworkUrl?.takeIf { it.startsWith("http", ignoreCase = true) } ?: cur.artworkUrl,
+                durationMs = if (durationMs >= 0L) durationMs else cur.durationMs,
+                positionMs = if (positionMs >= 0L) positionMs else cur.positionMs,
+                playbackSpeed = if (playbackSpeed > 0f) playbackSpeed else 1f,
+                pageUrl = pageUrl?.takeIf { it.isNotBlank() } ?: cur.pageUrl
+            )
         }
     }
 

@@ -38,6 +38,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val blockedCount: StateFlow<Int> = app.registry.blockedCount
     val isMediaPlaying: StateFlow<Boolean> = app.registry.isMediaPlaying
     val playingTitle: StateFlow<String?> = app.registry.playingTitle
+    val playbackMetadata: StateFlow<net.mediasniff.android.data.MediaRegistry.PlaybackMetadata> = app.registry.playbackMetadata
     val downloads: StateFlow<List<DownloadTask>> = app.registry.downloads
 
     private val _isFullscreenActive = MutableStateFlow(false)
@@ -49,8 +50,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _zoomToFill = MutableStateFlow(false)
     val zoomToFill: StateFlow<Boolean> = _zoomToFill.asStateFlow()
 
-    private val _pauseMediaTrigger = MutableStateFlow(0)
-    val pauseMediaTrigger: StateFlow<Int> = _pauseMediaTrigger.asStateFlow()
+    enum class MediaFocusCommand { STOP_ALL, PAUSE_FOR_FOCUS, RESUME_FROM_FOCUS, DUCK, UNDUCK, MARK_BG_TRANSITION, TRIM_MEMORY, SEEK_TO, SKIP_NEXT, SKIP_PREV }
+
+    private val _mediaFocusEvent = MutableStateFlow<Pair<Int, MediaFocusCommand>?>(null)
+    val mediaFocusEvent: StateFlow<Pair<Int, MediaFocusCommand>?> = _mediaFocusEvent.asStateFlow()
+
+    private val _pendingSeekMs = MutableStateFlow(0L)
+    val pendingSeekMs: StateFlow<Long> = _pendingSeekMs.asStateFlow()
+
+    private var focusSeq = 0
+
+    fun requestSeekMedia(positionMs: Long) {
+        _pendingSeekMs.value = positionMs.coerceAtLeast(0L)
+        focusSeq += 1
+        _mediaFocusEvent.value = focusSeq to MediaFocusCommand.SEEK_TO
+    }
+
+    fun requestSkipNext() {
+        focusSeq += 1
+        _mediaFocusEvent.value = focusSeq to MediaFocusCommand.SKIP_NEXT
+    }
+
+    fun requestSkipPrev() {
+        focusSeq += 1
+        _mediaFocusEvent.value = focusSeq to MediaFocusCommand.SKIP_PREV
+    }
 
     fun setFullscreenActive(active: Boolean) {
         _isFullscreenActive.value = active
@@ -65,9 +89,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _zoomToFill.value = enabled
     }
 
+    fun markBackgroundTransition() {
+        focusSeq += 1
+        _mediaFocusEvent.value = focusSeq to MediaFocusCommand.MARK_BG_TRANSITION
+    }
+
+    fun requestMemoryTrim() {
+        focusSeq += 1
+        _mediaFocusEvent.value = focusSeq to MediaFocusCommand.TRIM_MEMORY
+    }
+
     fun requestPauseAllMedia() {
-        _pauseMediaTrigger.value += 1
+        focusSeq += 1
+        _mediaFocusEvent.value = focusSeq to MediaFocusCommand.STOP_ALL
         app.registry.updateMediaPlayState(false, null)
+    }
+
+    fun requestAudioFocusPause() {
+        focusSeq += 1
+        _mediaFocusEvent.value = focusSeq to MediaFocusCommand.PAUSE_FOR_FOCUS
+    }
+
+    fun requestAudioFocusResume() {
+        focusSeq += 1
+        _mediaFocusEvent.value = focusSeq to MediaFocusCommand.RESUME_FROM_FOCUS
+    }
+
+    fun requestAudioFocusDuck(ducked: Boolean) {
+        focusSeq += 1
+        _mediaFocusEvent.value = focusSeq to (if (ducked) MediaFocusCommand.DUCK else MediaFocusCommand.UNDUCK)
     }
     val engineReady: StateFlow<Boolean> = app.registry.engineReady
     val engineError: StateFlow<String?> = app.registry.engineError
@@ -113,6 +163,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val promptedFailedTaskIds = mutableSetOf<String>()
 
     init {
+        viewModelScope.launch {
+            playbackMetadata.collect { meta ->
+                net.mediasniff.android.engine.BackgroundPlaybackService.notifyMediaState(meta)
+            }
+        }
         viewModelScope.launch {
             downloads.collect { list ->
                 val newlyFailed = list.firstOrNull {

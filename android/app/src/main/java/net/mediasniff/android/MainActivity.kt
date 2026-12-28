@@ -1,7 +1,6 @@
 package net.mediasniff.android
 
 import android.Manifest
-import android.app.PictureInPictureParams
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -10,15 +9,11 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
-import android.util.Rational
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -32,7 +27,6 @@ import net.mediasniff.android.ui.MediaSniffTheme
 class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
     private var suppressClipboardUntilStop = false
-    private var inPipMode by mutableStateOf(false)
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -57,8 +51,6 @@ class MainActivity : ComponentActivity() {
                 MainScreen(
                     viewModel = viewModel,
                     initialTab = if (sharedUrl != null) 1 else 0,
-                    inPipMode = inPipMode,
-                    onRequestPip = { enterPipMode() },
                     onFullscreenChanged = { videoFs, siteFs, zoomFill -> applyFullscreenWindowState(videoFs, siteFs, zoomFill) }
                 )
             }
@@ -82,28 +74,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onUserLeaveHint() {
-        super.onUserLeaveHint()
-        if (viewModel.isFullscreenActive.value && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            enterPipMode()
-        }
-    }
-
-    override fun onPictureInPictureModeChanged(
-        isInPictureInPictureMode: Boolean,
-        newConfig: Configuration
-    ) {
-        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        inPipMode = isInPictureInPictureMode
-    }
-
     override fun onPause() {
         super.onPause()
-        val nowInPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) isInPictureInPictureMode else false
-        if (!isChangingConfigurations && !inPipMode && !nowInPip &&
+        if (!isChangingConfigurations &&
             viewModel.settings.value.backgroundPlayEnabled &&
             viewModel.isMediaPlaying.value
         ) {
+            viewModel.markBackgroundTransition()
             BackgroundPlaybackService.start(
                 this,
                 viewModel.playingTitle.value ?: "YouTube / Media Playback"
@@ -116,20 +93,16 @@ class MainActivity : ComponentActivity() {
         suppressClipboardUntilStop = false
     }
 
-    private fun enterPipMode() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level == TRIM_MEMORY_RUNNING_LOW ||
+            level == TRIM_MEMORY_RUNNING_CRITICAL ||
+            level == TRIM_MEMORY_MODERATE ||
+            level == TRIM_MEMORY_COMPLETE ||
+            level == TRIM_MEMORY_BACKGROUND
         ) {
-            runCatching {
-                val params = PictureInPictureParams.Builder()
-                    .setAspectRatio(Rational(16, 9))
-                    .build()
-                enterPictureInPictureMode(params)
-            }.onFailure {
-                viewModel.showToast("Could not enter Popup mode")
-            }
-        } else {
-            viewModel.showToast("Popup (PiP) requires Android 8.0 or newer")
+            viewModel.requestMemoryTrim()
         }
     }
 
@@ -140,22 +113,40 @@ class MainActivity : ComponentActivity() {
         } else {
             ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
+        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
-                layoutInDisplayCutoutMode = when {
-                    videoFullscreen && zoomToFill -> WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                    else -> WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
-                }
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
-        val hideSystemBars = videoFullscreen || siteFullscreen
-        WindowCompat.setDecorFitsSystemWindows(window, !hideSystemBars)
+        val edgeToEdge = videoFullscreen || siteFullscreen
+        WindowCompat.setDecorFitsSystemWindows(window, !edgeToEdge)
         val controller = WindowInsetsControllerCompat(window, window.decorView)
-        if (hideSystemBars) {
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
-        } else {
-            controller.show(WindowInsetsCompat.Type.systemBars())
+        @Suppress("DEPRECATION")
+        when {
+            videoFullscreen -> {
+                window.statusBarColor = android.graphics.Color.BLACK
+                window.navigationBarColor = android.graphics.Color.BLACK
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            }
+            siteFullscreen -> {
+                // Keep top status bar visible (time, Wi-Fi/5G, battery) styled like official YouTube dark top strip
+                window.statusBarColor = android.graphics.Color.parseColor("#0F0F0F")
+                window.navigationBarColor = android.graphics.Color.BLACK
+                controller.isAppearanceLightStatusBars = false
+                controller.isAppearanceLightNavigationBars = false
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.show(WindowInsetsCompat.Type.statusBars())
+                controller.hide(WindowInsetsCompat.Type.navigationBars())
+            }
+            else -> {
+                window.statusBarColor = android.graphics.Color.parseColor(if (isNight) "#11131B" else "#FAF8FF")
+                window.navigationBarColor = android.graphics.Color.parseColor(if (isNight) "#11131B" else "#FAF8FF")
+                controller.isAppearanceLightStatusBars = !isNight
+                controller.isAppearanceLightNavigationBars = !isNight
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
         }
     }
 

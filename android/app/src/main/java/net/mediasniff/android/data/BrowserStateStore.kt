@@ -18,10 +18,20 @@ data class RecentLinkItem(
     val visitedAt: Long
 )
 
+data class SavedShortcutItem(
+    val id: String,
+    val name: String,
+    val url: String,
+    val subtitle: String,
+    val brandKey: String = "",
+    val colorArgb: Long = 0L
+)
+
 /**
  * Synchronous SharedPreferences store for browser session persistence:
  * - Preserves open tabs + active tab ID across app restarts (zero startup flicker)
- * - Stores last 4 visited URLs for display below Quick Shortcuts on the Start Page
+ * - Stores last 4 visited URLs for display on the Start Page
+ * - Persists user-editable Quick Shortcuts
  */
 class BrowserStateStore(context: Context) {
     private val prefs = context.getSharedPreferences("mediasniff_browser_state", Context.MODE_PRIVATE)
@@ -30,7 +40,19 @@ class BrowserStateStore(context: Context) {
         private const val KEY_TABS_JSON = "saved_tabs_json"
         private const val KEY_ACTIVE_TAB_ID = "active_tab_id"
         private const val KEY_RECENT_LINKS_JSON = "recent_links_json"
+        private const val KEY_SHORTCUTS_JSON = "quick_shortcuts_json"
         private const val MAX_RECENT_LINKS = 4
+
+        fun defaultShortcuts(): List<SavedShortcutItem> = listOf(
+            SavedShortcutItem("yt", "YouTube", "https://m.youtube.com", "Videos & Music", "youtube", 0xFFDC2626),
+            SavedShortcutItem("ig", "Instagram", "https://www.instagram.com", "Reels & Posts", "instagram", 0xFF712AE2),
+            SavedShortcutItem("vimeo", "Vimeo", "https://vimeo.com", "HD & Adaptive", "vimeo", 0xFF1AB7EA),
+            SavedShortcutItem("x", "X / Twitter", "https://x.com", "Clips & Media", "x", 0xFF14171A),
+            SavedShortcutItem("fb", "Facebook", "https://m.facebook.com", "Watch & Reels", "facebook", 0xFF1877F2),
+            SavedShortcutItem("reddit", "Reddit", "https://www.reddit.com", "DASH & GIFs", "reddit", 0xFFFF4500),
+            SavedShortcutItem("dm", "Dailymotion", "https://www.dailymotion.com", "Web Videos", "dailymotion", 0xFF0066DC),
+            SavedShortcutItem("sc", "SoundCloud", "https://m.soundcloud.com", "Audio & Tracks", "soundcloud", 0xFFFF5500)
+        )
     }
 
     fun loadTabs(): Pair<List<SavedBrowserTab>, String> {
@@ -112,6 +134,52 @@ class BrowserStateStore(context: Context) {
     fun clearRecentLinks(): List<RecentLinkItem> {
         prefs.edit().remove(KEY_RECENT_LINKS_JSON).apply()
         return emptyList()
+    }
+
+    fun loadShortcuts(): List<SavedShortcutItem> {
+        if (!prefs.contains(KEY_SHORTCUTS_JSON)) {
+            return defaultShortcuts()
+        }
+        val raw = prefs.getString(KEY_SHORTCUTS_JSON, null).orEmpty()
+        if (raw.isBlank()) return defaultShortcuts()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+                    val name = obj.optString("name").takeIf { it.isNotBlank() } ?: continue
+                    val url = obj.optString("url").takeIf { it.isNotBlank() } ?: continue
+                    val sub = obj.optString("subtitle")
+                    val brandKey = obj.optString("brandKey")
+                    val colorArgb = obj.optLong("colorArgb", 0L)
+                    add(SavedShortcutItem(id, name, url, sub, brandKey, colorArgb))
+                }
+            }
+        }.getOrElse { defaultShortcuts() }
+    }
+
+    fun saveShortcuts(list: List<SavedShortcutItem>) {
+        val arr = JSONArray()
+        for (item in list) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", item.id)
+                    put("name", item.name)
+                    put("url", item.url)
+                    put("subtitle", item.subtitle)
+                    put("brandKey", item.brandKey)
+                    put("colorArgb", item.colorArgb)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_SHORTCUTS_JSON, arr.toString()).apply()
+    }
+
+    fun resetShortcuts(): List<SavedShortcutItem> {
+        val defaults = defaultShortcuts()
+        saveShortcuts(defaults)
+        return defaults
     }
 
     private fun saveRecentLinks(list: List<RecentLinkItem>) {

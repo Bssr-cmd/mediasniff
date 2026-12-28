@@ -40,10 +40,24 @@ class MediaSniffBridge(
                 }
                 "MS_PAGE_THUMBNAIL" -> Unit
                 "MS_BLOCKED_AD" -> registry.incrementBlockedCount()
-                "MS_MEDIA_PLAY_STATE" -> registry.updateMediaPlayState(
-                    playing = payload.optBoolean("playing", false),
-                    title = rawTitle ?: pageTitle
-                )
+                "MS_MEDIA_PLAY_STATE" -> {
+                    val mediaTitle = payload.optString("title").takeIf { it.isNotBlank() }
+                        ?: rawTitle?.takeIf { it.isNotBlank() }
+                        ?: pageTitle
+                    val fallbackArt = pageThumb ?: extractActiveYouTubeId(pageUrl)?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
+                    registry.updateMediaPlayState(
+                        playing = payload.optBoolean("playing", false),
+                        title = mediaTitle,
+                        ended = payload.optBoolean("ended", false),
+                        byUser = payload.optBoolean("byUser", false),
+                        artist = payload.optString("artist").takeIf { it.isNotBlank() },
+                        artworkUrl = payload.optString("artworkUrl").takeIf { it.startsWith("http", ignoreCase = true) } ?: fallbackArt,
+                        durationMs = payload.optLong("durationMs", -1L),
+                        positionMs = payload.optLong("positionMs", -1L),
+                        playbackSpeed = payload.optDouble("playbackSpeed", 1.0).toFloat().coerceAtLeast(0.25f),
+                        pageUrl = pageUrl
+                    )
+                }
                 "MS_MANIFEST_DETECTED" -> handleManifest(payload, pageUrl, pageTitle, pageThumb)
                 "MS_YT_RESPONSE" -> handleYouTube(payload, pageUrl, pageTitle)
                 "MS_VIMEO_RESPONSE" -> handleVimeo(payload, pageUrl, pageTitle)
