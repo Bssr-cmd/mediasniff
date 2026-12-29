@@ -363,9 +363,13 @@ def handle_ytdlp_download(msg):
     if not ffmpeg_bin:
         ffmpeg_bin = auto_download_ffmpeg(job_id=job_id)
 
+    audio_only = bool(msg.get("audioOnly"))
     quality = msg.get("quality") or msg.get("ytQuality")
     sort_spec = "ext:mp4:m4a"
-    if quality:
+    if audio_only:
+        format_spec = "bestaudio[ext=m4a]/bestaudio/best"
+        sort_spec = "acodec:aac,ext:m4a"
+    elif quality:
         q_match = re.search(r'\d+', str(quality))
         if q_match:
             qh = int(q_match.group(0))
@@ -377,7 +381,7 @@ def handle_ytdlp_download(msg):
         format_spec = "bestvideo+bestaudio/best"
 
     merge_fmt = "webm" if output_path.lower().endswith(".webm") else "mp4"
-    report("progress", percent=3, status_label="Starting yt-dlp...")
+    report("progress", percent=3, status_label="Starting yt-dlp (audio only)..." if audio_only else "Starting yt-dlp...")
     cmd = [
         ytdlp_bin,
         "--no-playlist",
@@ -386,9 +390,14 @@ def handle_ytdlp_download(msg):
         "--retries", "2",
         "-f", format_spec,
         "-S", sort_spec,
-        "--merge-output-format", merge_fmt,
-        "-o", output_path
     ]
+    if audio_only:
+        audio_ext = "mp3" if output_path.lower().endswith(".mp3") else "m4a"
+        if ffmpeg_bin:
+            cmd.extend(["-x", "--audio-format", audio_ext, "--audio-quality", "0"])
+    else:
+        cmd.extend(["--merge-output-format", merge_fmt])
+    cmd.extend(["-o", output_path])
     if sys.platform == 'win32':
         cmd.append("--windows-filenames")
 

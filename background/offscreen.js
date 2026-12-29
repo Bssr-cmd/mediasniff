@@ -2,6 +2,7 @@ import { SegmentDownloader } from '../lib/segment-downloader.js';
 import { Transmuxer } from '../lib/transmuxer.js';
 import { WASMMuxer } from '../lib/muxer.js';
 import { TSToMP4Converter } from '../lib/ts-converter.js';
+import { FMP4ToMP4Converter } from '../lib/fmp4-converter.js';
 import { YouTubeDownloader } from '../lib/youtube-downloader.js';
 import { MediaEligibilityDetector, StreamValidator } from '../lib/media-eligibility.js';
 
@@ -119,7 +120,9 @@ class DownloadTask {
   async start() {
     try {
       this.reportProgress(0, 'Preparing...', '');
-      if (this.downloadType === 'youtube') {
+      if (this.downloadType === 'audio') {
+        await this.downloadAudioOnly();
+      } else if (this.downloadType === 'youtube') {
         await this.downloadYouTube();
       } else if (this.downloadType === 'ytdlp') {
         await this.downloadYTDLP();
@@ -168,6 +171,291 @@ class DownloadTask {
       throw new Error(`Failed to fetch playlist (${resp.status} ${resp.statusText || 'Error'})`);
     }
     return await resp.text();
+  }
+
+  async downloadAudioOnly() {
+    const referer = this.options.referer || this.item.referer || null;
+    const rawBase = (this.options.filename || this.item.title || this.item.filename || 'audio').replace(/\.[^.]+$/, '');
+    const audioFilename = `${rawBase}.m4a`;
+
+    // ─── 1. YouTube Audio-Only Path ───────────────────────────────────
+    const isYouTube = this.item.source === 'youtube' || (this.item.url && (this.item.url.includes('youtube.com') || this.item.url.includes('googlevideo.com')));
+    if (isYouTube) {
+      this.reportProgress(5, 'Resolving YouTube audio stream...', '');
+      const targetWatchUrl = this.item.url || this.item.pageUrl || (this.item.youtubeId ? `https://www.youtube.com/watch?v=${this.item.youtubeId}` : null);
+      const candidates = [];
+      const seen = new Set();
+      const addAudioCand = (url, fetchOptions = {}) => {
+        if (!url || seen.has(url)) return;
+        seen.add(url);
+        candidates.push({ url, fetchOptions });
+      };
+
+      try {
+        try {
+          const ytRes = await YouTubeDownloader.getDownloadUrl(targetWatchUrl, '1080', {
+            preferMp4: true,
+            hintVisitorData: this.item.visitorData || null
+          });
+          if (ytRes?.audioUrl) {
+            addAudioCand(ytRes.audioUrl, {
+              userAgent: ytRes.clientUserAgent || null,
+              origin: ytRes.clientOrigin || null,
+              referer: ytRes.clientReferer || null
+            });
+          } else if (ytRes?.hlsManifestUrl) {
+            addAudioCand(ytRes.hlsManifestUrl, {
+              isHls: true,
+              userAgent: ytRes.clientUserAgent || null,
+              origin: ytRes.clientOrigin || null,
+              referer: ytRes.clientReferer || null
+            });
+          }
+        } catch (_) {}
+
+        const directAud = this._cleanGoogleVideoUrl(this.getBestDirectAudioUrl(false));
+        if (directAud) {
+          addAudioCand(directAud, { origin: 'https://www.youtube.com', referer: 'https://www.youtube.com/' });
+        }
+
+        if (this.item.rawAdaptiveFormats?.length > 0) {
+          let decipher = null;
+          if (this.item.jsUrl && this.item.rawAdaptiveFormats.some(f => f.signatureCipher || f.cipher)) {
+            try { decipher = await YouTubeDownloader.getDecipherFunction(this.item.jsUrl); } catch (_) {}
+          }
+          const audioFmts = this.item.rawAdaptiveFormats
+            .filter(f => f.mimeType?.startsWith('audio/'))
+            .sort((a, b) => {
+              const aMp4 = a.mimeType?.includes('mp4') ? 1 : 0;
+              const bMp4 = b.mimeType?.includes('mp4') ? 1 : 0;
+              if (aMp4 !== bMp4) return bMp4 - aMp4;
+              return (b.bitrate || 0) - (a.bitrate || 0);
+            });
+          for (const f of audioFmts) {
+            let resolved = f.url || null;
+            if (!resolved && (f.signatureCipher || f.cipher)) {
+              const p = parseCipher(f.signatureCipher || f.cipher);
+              if (p.url && !p.s) resolved = p.url;
+              else if (p.url && p.s && decipher) {
+                try {
+                  const u = new URL(p.url);
+                  u.searchParams.set(p.sp, decipher(p.s));
+                  u.searchParams.set('ratebypass', 'yes');
+                  resolved = u.href;
+                } catch (_) {}
+              }
+            }
+            if (resolved) addAudioCand(resolved, { origin: 'https://www.youtube.com', referer: 'https://www.youtube.com/' });
+          }
+        }
+
+        if (candidates.length === 0) {
+          throw new Error('No YouTube audio stream found.');
+        }
+
+        let lastErr = null;
+        for (const cand of candidates) {
+          try {
+            if (cand.fetchOptions?.isHls) {
+              const hlsMaster = await this.fetchPlaylist(cand.url, null);
+              const { HLSParser } = await import(chrome.runtime.getURL('lib/hls-parser.js'));
+              const parsed = HLSParser.parse(hlsMaster, cand.url);
+              const aTrack = parsed.audioTracks?.[0];
+              if (aTrack?.uri || aTrack?.url) {
+                const aPlaylistUrl = aTrack.uri || aTrack.url;
+                const aText = await this.fetchPlaylist(aPlaylistUrl, null);
+                const aParsed = HLSParser.parse(aText, aPlaylistUrl);
+                if (aParsed.segments?.length > 0) {
+                  const dl = new SegmentDownloader({
+                    concurrency: 6,
+                    onProgress: (p) => this.reportProgress(Math.round(10 + p.percent * 0.8), `Audio: ${p.completed}/${p.total}`, p.speedLabel)
+                  });
+                  dl.abortController = this.abortController;
+                  const res = await dl.downloadAll(aParsed.segments, aParsed.initSegment || null);
+                  const outBuf = aParsed.initSegment
+                    ? FMP4ToMP4Converter.extractAudioOnly(Transmuxer.mergeToArrayBuffer(res.init, res.segments))
+                    : await TSToMP4Converter.convertMuxToArrayBuffer(null, res.segments);
+                  this.reportProgress(96, 'Saving audio...', '');
+                  await this.triggerSave(new Blob([outBuf], { type: 'audio/mp4' }), audioFilename);
+                  this.reportStatus('complete', 'Audio saved!');
+                  return;
+                }
+              }
+            }
+
+            let audioBuf = await YouTubeDownloader.downloadStreamBuffer(
+              cand.url,
+              (p) => this.reportProgress(Math.round(10 + p.percent * 0.8), `Audio: ${p.sizeLabel}`, p.speedLabel),
+              this.abortController.signal,
+              cand.fetchOptions
+            );
+            const fmt = WASMMuxer.detectFormat(audioBuf);
+            const isWebm = fmt === 'webm' || cand.url.includes('mime=audio%2Fwebm') || cand.url.includes('mime=audio/webm');
+            if (!isWebm && fmt === 'mp4') {
+              const boxes = WASMMuxer.parseBoxes(new Uint8Array(audioBuf));
+              if (boxes.some(b => b.type === 'moof')) {
+                this.reportProgress(92, 'Finalizing M4A...', '');
+                audioBuf = FMP4ToMP4Converter.extractAudioOnly(audioBuf);
+              }
+            }
+            const outExt = isWebm ? '.webm' : '.m4a';
+            const outName = rawBase + outExt;
+            const outMime = isWebm ? 'audio/webm' : 'audio/mp4';
+            this.reportProgress(97, 'Saving audio...', '');
+            await this.triggerSave(new Blob([audioBuf], { type: outMime }), outName);
+            this.reportStatus('complete', 'Audio saved!');
+            return;
+          } catch (e) {
+            if (e.name === 'AbortError' || this.abortController.signal.aborted) throw e;
+            lastErr = e;
+          }
+        }
+        throw lastErr || new Error('YouTube audio download failed.');
+      } finally {
+        await YouTubeDownloader._clearClientHeaders();
+      }
+    }
+
+    // ─── 2. Direct Progressive Audio / Video File ─────────────────────
+    const audioIndex = this.options.audioIndex !== undefined ? parseInt(this.options.audioIndex, 10) : 0;
+    const audioRendition = this.item.audioRenditions?.[audioIndex] || this.item.audioRenditions?.[0] || null;
+    if (!audioRendition && this.item.streamType === 'direct' && (!this.item.variants || this.item.variants.length === 0)) {
+      this.reportProgress(10, 'Downloading audio track...', '');
+      const resp = await fetch(this.item.url, { signal: this.abortController.signal, credentials: 'include' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const buf = await resp.arrayBuffer();
+      const fmt = WASMMuxer.detectFormat(buf);
+      if (fmt === 'mp4') {
+        const boxes = WASMMuxer.parseBoxes(new Uint8Array(buf));
+        if (boxes.some(b => b.type === 'moov')) {
+          const outBuf = FMP4ToMP4Converter.extractAudioOnly(buf);
+          await this.triggerSave(new Blob([outBuf], { type: 'audio/mp4' }), audioFilename);
+          this.reportStatus('complete', 'Audio saved!');
+          return;
+        }
+      }
+      const extMatch = (this.item.mimeType || '').includes('mp3') ? '.mp3' : (this.item.mimeType || '').includes('webm') ? '.webm' : '.m4a';
+      await this.triggerSave(new Blob([buf], { type: this.item.mimeType || 'audio/mp4' }), rawBase + extMatch);
+      this.reportStatus('complete', 'Audio saved!');
+      return;
+    }
+
+    // ─── 3. Separate Audio Rendition (HLS/DASH) ───────────────────────
+    if (audioRendition) {
+      let audioSegments = audioRendition.segments;
+      let audioInitUrl = audioRendition.initUrl;
+      const aUrl = audioRendition.url || audioRendition.uri;
+
+      if ((!audioSegments || audioSegments.length === 0) && aUrl && (audioRendition.isDash || audioRendition.isDirect || this.item.source === 'instagram')) {
+        this.reportProgress(15, 'Downloading audio track...', '');
+        const resp = await fetch(aUrl, { signal: this.abortController.signal });
+        if (!resp.ok) throw new Error(`Audio track failed: HTTP ${resp.status}`);
+        let buf = await resp.arrayBuffer();
+        const fmt = WASMMuxer.detectFormat(buf);
+        if (fmt === 'mp4') {
+          buf = FMP4ToMP4Converter.extractAudioOnly(buf);
+        } else if (fmt === 'ts') {
+          buf = await TSToMP4Converter.convertMuxToArrayBuffer(null, [buf]);
+        }
+        await this.triggerSave(new Blob([buf], { type: 'audio/mp4' }), audioFilename);
+        this.reportStatus('complete', 'Audio saved!');
+        return;
+      }
+
+      if ((!audioSegments || audioSegments.length === 0) && aUrl) {
+        this.reportProgress(8, 'Fetching audio playlist...', '');
+        const text = await this.fetchPlaylist(aUrl, referer);
+        const { HLSParser } = await import(chrome.runtime.getURL('lib/hls-parser.js'));
+        const parsed = HLSParser.parse(text, aUrl);
+        if (parsed.segments?.length > 0) {
+          audioSegments = parsed.segments;
+          audioInitUrl = parsed.initSegment || null;
+        } else if (parsed.variants?.[0]) {
+          const vUrl = parsed.variants[0].url || parsed.variants[0].uri;
+          const vParsed = HLSParser.parse(await this.fetchPlaylist(vUrl, referer), vUrl);
+          audioSegments = vParsed.segments;
+          audioInitUrl = vParsed.initSegment || null;
+        }
+      }
+      if (!audioSegments || audioSegments.length === 0) {
+        throw new Error('No audio segments found in audio rendition.');
+      }
+
+      const dl = new SegmentDownloader({
+        concurrency: 8,
+        referer,
+        onProgress: (p) => this.reportProgress(Math.round(10 + p.percent * 0.78), `Audio: ${p.completed}/${p.total}`, p.speedLabel)
+      });
+      dl.abortController = this.abortController;
+      const res = await dl.downloadAll(audioSegments, audioInitUrl || null);
+      this.reportProgress(90, 'Converting audio to M4A...', '');
+      const fmt = Transmuxer.detectFormat(res.init, res.segments[0]);
+      const outBuf = (fmt === 'ts' && !res.init)
+        ? await TSToMP4Converter.convertMuxToArrayBuffer(null, res.segments, (p) => this.reportProgress(Math.round(90 + p * 8), 'Converting audio to M4A...', ''))
+        : FMP4ToMP4Converter.extractAudioOnly(Transmuxer.mergeToArrayBuffer(res.init, res.segments), (p) => this.reportProgress(Math.round(90 + p * 8), 'Finalizing M4A...', ''));
+      await this.triggerSave(new Blob([outBuf], { type: 'audio/mp4' }), audioFilename);
+      this.reportStatus('complete', 'Audio saved!');
+      return;
+    }
+
+    // ─── 4. Muxed Stream without Separate Audio Track (e.g. Wistia MPEG-TS HLS) ─
+    // Pick smallest variant (least video overhead while retaining identical audio track)
+    let segments = null;
+    let initUrl = null;
+    let targetUrl = this.item.url;
+    if (this.item.variants?.length > 0) {
+      const variants = [...this.item.variants].sort((a, b) => (a.bandwidth || 0) - (b.bandwidth || 0));
+      const smallVar = variants[0];
+      targetUrl = smallVar.url || smallVar.uri;
+      segments = smallVar.segments;
+      initUrl = smallVar.initUrl;
+    } else if (this.item.segments?.length > 0) {
+      segments = this.item.segments;
+      initUrl = this.item.initUrl;
+    }
+    if (!segments || segments.length === 0) {
+      this.reportProgress(8, 'Parsing stream for audio...', '');
+      const text = await this.fetchPlaylist(targetUrl, referer);
+      const { HLSParser } = await import(chrome.runtime.getURL('lib/hls-parser.js'));
+      const parsed = HLSParser.parse(text, targetUrl);
+      if (parsed.audioTracks?.length > 0) {
+        const aUrl = parsed.audioTracks[0].uri || parsed.audioTracks[0].url;
+        if (aUrl) {
+          const aParsed = HLSParser.parse(await this.fetchPlaylist(aUrl, referer), aUrl);
+          segments = aParsed.segments;
+          initUrl = aParsed.initSegment || null;
+        }
+      }
+      if (!segments?.length) {
+        if (parsed.segments?.length > 0) {
+          segments = parsed.segments;
+          initUrl = parsed.initSegment || null;
+        } else if (parsed.variants?.length > 0) {
+          const lowest = [...parsed.variants].sort((a, b) => (a.bandwidth || 0) - (b.bandwidth || 0))[0];
+          const vParsed = HLSParser.parse(await this.fetchPlaylist(lowest.url, referer), lowest.url);
+          segments = vParsed.segments;
+          initUrl = vParsed.initSegment || null;
+        }
+      }
+    }
+    if (!segments || segments.length === 0) {
+      throw new Error('No audio or media segments found.');
+    }
+
+    const dl = new SegmentDownloader({
+      concurrency: 8,
+      referer,
+      onProgress: (p) => this.reportProgress(Math.round(10 + p.percent * 0.78), `Extracting audio: ${p.completed}/${p.total}`, p.speedLabel)
+    });
+    dl.abortController = this.abortController;
+    const res = await dl.downloadAll(segments, initUrl);
+    this.reportProgress(90, 'Extracting audio track (.m4a)...', '');
+    const fmt = Transmuxer.detectFormat(res.init, res.segments[0]);
+    const outBuf = (fmt === 'ts' && !res.init)
+      ? await TSToMP4Converter.convertMuxToArrayBuffer(null, res.segments, (p) => this.reportProgress(Math.round(90 + p * 8), 'Extracting audio track (.m4a)...', ''))
+      : FMP4ToMP4Converter.extractAudioOnly(Transmuxer.mergeToArrayBuffer(res.init, res.segments), (p) => this.reportProgress(Math.round(90 + p * 8), 'Extracting audio track (.m4a)...', ''));
+    await this.triggerSave(new Blob([outBuf], { type: 'audio/mp4' }), audioFilename);
+    this.reportStatus('complete', 'Audio saved!');
   }
   async downloadStream() {
     // If the stream has separate audio renditions and video variants, delegate to downloadMux
@@ -1329,8 +1617,8 @@ function sanitizeFilename(rawName, fallbackExt = '') {
     return fallbackExt ? `download${fallbackExt.startsWith('.') ? fallbackExt : '.' + fallbackExt}` : null;
   }
 
-  // Trim whitespace and trailing dots from input
-  const raw = rawName.trim().replace(/^[\s.]+|[\s.]+$/g, '');
+  // Trim whitespace and trailing dots from input, normalize Unicode NFC
+  const raw = rawName.normalize('NFC').trim().replace(/^[\s.]+|[\s.]+$/g, '');
   if (!raw) {
     return fallbackExt ? `download${fallbackExt.startsWith('.') ? fallbackExt : '.' + fallbackExt}` : null;
   }

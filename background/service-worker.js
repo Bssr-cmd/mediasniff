@@ -263,6 +263,10 @@ let idCounter = 0;
 
 const tabLastOrigin = new Map();
 const tabLastTitle = new Map();
+const tabLastMeta = new Map(); // tabId -> { title, rawTitle, thumbnail, hasEmeMediaKeys, pageUrl }
+const requestHeadersCache = new Map(); // normalizedUrl -> { timeStamp, headers }
+const pendingDownloadFilenames = new Map(); // downloadId -> filename
+const pendingDownloadUrlFilenames = new Map(); // url -> { filename, expiresAt }
 const pendingYouTubeAudio = new Map(); // `${tabId}_${videoId}` -> { mp4, webm, default }
 const pendingYouTubeVideo = new Map(); // `${tabId}_${videoId}` -> { [heightStr]: url, default: url }
 
@@ -382,8 +386,109 @@ const IGNORE_PATTERNS = [
   /doubleclick\.net/i,
   /googlesyndication\.com/i,
 ];
-const MIN_CONTENT_LENGTH = 50000; // 50KB minimum for direct files
+const MIN_CONTENT_LENGTH = 50000; // 50KB minimum for direct audio files
+const MIN_VIDEO_LENGTH = 500000; // 500KB minimum for direct video files (VDH 5e5 threshold)
+const HEADERS_CACHE_TTL_MS = 10 * 60 * 1000; // 600s cache TTL (VDH Zb parity)
+
+function storeRequestHeaders(url, headersArr) {
+  if (!url || !Array.isArray(headersArr) || headersArr.length === 0) return;
+  const now = Date.now();
+  const entry = { timeStamp: now, headers: headersArr.map(h => ({ name: h.name, value: h.value })) };
+  requestHeadersCache.set(url, entry);
+  // Bounded cleanup of stale entries
+  if (requestHeadersCache.size > 500) {
+    for (const [k, v] of requestHeadersCache.entries()) {
+      if (now - v.timeStamp > HEADERS_CACHE_TTL_MS) {
+        requestHeadersCache.delete(k);
+      }
+    }
+  }
+}
+
+function getCapturedRequestHeaders(url) {
+  if (!url) return null;
+  const now = Date.now();
+  const direct = requestHeadersCache.get(url);
+  if (direct && now - direct.timeStamp <= HEADERS_CACHE_TTL_MS) {
+    return direct.headers;
+  }
+  const canonical = getCanonicalMediaKey(url);
+  for (const [k, v] of requestHeadersCache.entries()) {
+    if (now - v.timeStamp > HEADERS_CACHE_TTL_MS) {
+      requestHeadersCache.delete(k);
+      continue;
+    }
+    if (getCanonicalMediaKey(k) === canonical) {
+      return v.headers;
+    }
+  }
+  return null;
+}
+
+function registerDownloadFilename(url, filename) {
+  const clean = sanitizeFilename(filename, '.mp4');
+  if (url && clean) {
+    pendingDownloadUrlFilenames.set(url, { filename: clean, expiresAt: Date.now() + 120000 });
+  }
+  return clean;
+}
+
+function downloadWithFilename(dlOptions, callback) {
+  const cleanName = registerDownloadFilename(dlOptions.url, dlOptions.filename);
+  const opts = { ...dlOptions, filename: cleanName, conflictAction: dlOptions.conflictAction || 'uniquify' };
+  chrome.downloads.download(opts, (downloadId) => {
+    if (downloadId && cleanName) {
+      pendingDownloadFilenames.set(downloadId, cleanName);
+      setTimeout(() => pendingDownloadFilenames.delete(downloadId), 120000);
+    }
+    if (callback) callback(downloadId);
+  });
+}
+
+if (chrome.downloads?.onDeterminingFilename) {
+  chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
+    let resolvedName = pendingDownloadFilenames.get(downloadItem.id);
+    if (!resolvedName) {
+      const now = Date.now();
+      for (const candidateUrl of [downloadItem.url, downloadItem.finalUrl].filter(Boolean)) {
+        const entry = pendingDownloadUrlFilenames.get(candidateUrl);
+        if (entry && entry.expiresAt >= now) {
+          resolvedName = entry.filename;
+          pendingDownloadUrlFilenames.delete(candidateUrl);
+          break;
+        }
+      }
+    } else {
+      pendingDownloadFilenames.delete(downloadItem.id);
+    }
+    if (resolvedName) {
+      suggest({ filename: resolvedName, conflictAction: 'uniquify' });
+    }
+  });
+}
+
 // ─── Request Monitoring ─────────────────────────────────────────────
+try {
+  chrome.webRequest.onSendHeaders.addListener(
+    (details) => {
+      if (details.tabId >= 0 && details.requestHeaders) {
+        storeRequestHeaders(details.url, details.requestHeaders);
+      }
+    },
+    { urls: ['<all_urls>'], types: ['media', 'xmlhttprequest', 'other', 'main_frame', 'sub_frame'] },
+    ['requestHeaders', 'extraHeaders']
+  );
+} catch (_) {
+  chrome.webRequest.onSendHeaders.addListener(
+    (details) => {
+      if (details.tabId >= 0 && details.requestHeaders) {
+        storeRequestHeaders(details.url, details.requestHeaders);
+      }
+    },
+    { urls: ['<all_urls>'], types: ['media', 'xmlhttprequest', 'other', 'main_frame', 'sub_frame'] },
+    ['requestHeaders']
+  );
+}
 chrome.webRequest.onCompleted.addListener(
   handleRequest,
   { urls: ['<all_urls>'], types: ['media', 'xmlhttprequest', 'other'] },
@@ -856,25 +961,37 @@ async function handleRequest(details) {
     streamType = 'dash';
     mimeType = 'application/dash+xml';
   }
+  const contentRangeTotal = parseContentRangeTotal(headers['content-range']);
+  const effectiveLength = contentRangeTotal || contentLength;
+  const isRangeUrl = /[?&](?:bytestart|byteend|range|sq)=/i.test(url);
+  const tabMedia = getTabMedia(details.tabId);
+  const hasManifestOnTab = Array.from(tabMedia.values()).some(
+    m => m.streamType === 'hls' || m.streamType === 'dash' || (m.variants && m.variants.length > 0)
+  );
+
   // 3. Check for direct video files
-  else if (MEDIA_EXTENSIONS.test(url) || contentType.startsWith('video/')) {
-    const isPartialChunk = (contentLength > 0 && contentLength < MIN_CONTENT_LENGTH) && (
-      headers['content-range'] ||
-      details.statusCode === 206 ||
-      /[?&](?:bytestart|byteend|range|sq)=/i.test(url)
+  if (MEDIA_EXTENSIONS.test(url) || contentType.startsWith('video/')) {
+    const isSmallChunk = isRangeUrl || (
+      (headers['content-range'] || details.statusCode === 206) &&
+      (!contentRangeTotal || contentRangeTotal < MIN_VIDEO_LENGTH) &&
+      contentLength > 0 && contentLength < MIN_VIDEO_LENGTH
     );
-    if (!isPartialChunk && (contentLength > MIN_CONTENT_LENGTH || (contentLength === 0 && contentType.startsWith('video/')))) {
+    const passesSize = effectiveLength >= MIN_VIDEO_LENGTH ||
+      (effectiveLength === 0 && contentType.startsWith('video/') && !isRangeUrl && !hasManifestOnTab);
+    if (!isSmallChunk && passesSize) {
       mediaType = 'video';
     }
   }
   // 4. Check for audio files
   else if (AUDIO_EXTENSIONS.test(url) || contentType.startsWith('audio/')) {
-    const isPartialChunk = (contentLength > 0 && contentLength < MIN_CONTENT_LENGTH) && (
-      headers['content-range'] ||
-      details.statusCode === 206 ||
-      /[?&](?:bytestart|byteend|range|sq)=/i.test(url)
+    const isSmallChunk = isRangeUrl || (
+      (headers['content-range'] || details.statusCode === 206) &&
+      (!contentRangeTotal || contentRangeTotal < MIN_CONTENT_LENGTH) &&
+      contentLength > 0 && contentLength < MIN_CONTENT_LENGTH
     );
-    if (!isPartialChunk && (contentLength > MIN_CONTENT_LENGTH || (contentLength === 0 && contentType.startsWith('audio/')))) {
+    const passesSize = effectiveLength >= MIN_CONTENT_LENGTH ||
+      (effectiveLength === 0 && contentType.startsWith('audio/') && !isRangeUrl && !hasManifestOnTab);
+    if (!isSmallChunk && passesSize) {
       mediaType = 'audio';
     }
   }
@@ -892,32 +1009,92 @@ async function handleRequest(details) {
   }
   if (!mediaType) return;
 
-  // Prevent internal YouTube/youtu.be requests (such as /s/search/audio/failure.mp3 or assets)
-  // or stray media requests on YouTube pages from creating phantom media cards
+  // Platform gating (VDH sD pattern): avoid duplicate generic cards on specialized platforms
   try {
     const reqUrlObj = new URL(url);
     if (reqUrlObj.hostname.includes('youtube.com') || reqUrlObj.hostname.includes('youtu.be')) {
-      return; // Never create generic media card for internal youtube.com requests
+      return;
     }
   } catch (_) {}
 
-  if (details.initiator && (details.initiator.includes('youtube.com') || details.initiator.includes('youtu.be'))) {
-    return; // On a YouTube tab, real media is handled only via the YouTube googlevideo pipeline
+  const tabOriginUrl = tabLastOrigin.get(details.tabId) || details.initiator || details.documentUrl || '';
+  if (
+    tabOriginUrl.includes('youtube.com') ||
+    tabOriginUrl.includes('youtu.be') ||
+    tabOriginUrl.includes('instagram.com')
+  ) {
+    return;
+  }
+  if (
+    mediaType !== 'subtitle' &&
+    Array.from(tabMedia.values()).some(m => m.source === 'vimeo' && m.variants?.length > 0) &&
+    (tabOriginUrl.includes('vimeo.com') || url.includes('vimeocdn.com'))
+  ) {
+    return;
   }
 
-  // ─── Smart deduplication ──────────────────────────────────────────
-  const tabMedia = getTabMedia(details.tabId);
+  // Suppress small progressive video chunks (< 20MB) on the same initiator/tab when a DASH/master HLS manifest already exists
+  if (
+    (mediaType === 'video' || mediaType === 'audio') &&
+    streamType === 'direct' &&
+    hasManifestOnTab &&
+    (effectiveLength === 0 || effectiveLength < 20000000)
+  ) {
+    try {
+      const uHost = new URL(url).hostname;
+      const sameManifestHostOrPage = Array.from(tabMedia.values()).some(m => {
+        if (m.streamType !== 'dash' && m.streamType !== 'hls') return false;
+        try {
+          return new URL(m.url).hostname === uHost || (tabOriginUrl && new URL(tabOriginUrl).hostname === uHost);
+        } catch {
+          return false;
+        }
+      });
+      if (sameManifestHostOrPage || effectiveLength < 2000000) {
+        return;
+      }
+    } catch (_) {}
+  }
+
   const baseUrl = getBaseUrl(url);
-  const isDuplicate = Array.from(tabMedia.values()).some(m => {
-    // Exact URL match
+  const canonicalKey = getCanonicalMediaKey(url);
+  const existingMatch = Array.from(tabMedia.values()).find(m => {
     if (m.url === url) return true;
-    // Same base URL (ignore query params / CDN cache-busting)
-    if (getBaseUrl(m.url) === baseUrl) return true;
-    // Check if this URL is already a variant of an existing master playlist
-    if (m.variants && m.variants.some(v => v.url === url || getBaseUrl(v.url) === baseUrl)) return true;
+    if (getBaseUrl(m.url) === baseUrl || getCanonicalMediaKey(m.url) === canonicalKey) return true;
+    try {
+      const mu = new URL(m.url);
+      const u = new URL(url);
+      if (mu.pathname.length > 1 && mu.pathname === u.pathname && (mu.hostname === u.hostname || mu.pathname.split('/').filter(Boolean).length >= 2)) {
+        return true;
+      }
+    } catch (_) {}
+    if (m.variants && m.variants.some(v => v.url === url || getBaseUrl(v.url) === baseUrl || getCanonicalMediaKey(v.url) === canonicalKey)) return true;
+    if (m.audioRenditions && m.audioRenditions.some(a => a.url === url || getBaseUrl(a.url) === baseUrl || getCanonicalMediaKey(a.url) === canonicalKey)) return true;
+    if (m.subtitles && m.subtitles.some(s => s.url === url || getBaseUrl(s.url) === baseUrl || getCanonicalMediaKey(s.url) === canonicalKey)) return true;
     return false;
   });
-  if (isDuplicate) return;
+  if (existingMatch) {
+    const reqHdrs = getCapturedRequestHeaders(url);
+    if (reqHdrs && !existingMatch.requestHeaders) {
+      existingMatch.requestHeaders = reqHdrs;
+      debouncedPersist(details.tabId);
+    }
+    return;
+  }
+
+  const dispFilename = parseContentDisposition(headers['content-disposition']);
+  const detectedExt = mimeToExtension(mimeType);
+  let urlFilename = dispFilename || extractFilename(url, mimeType);
+  if (dispFilename && detectedExt && !/\.[a-z0-9]{2,5}$/i.test(urlFilename)) {
+    urlFilename += `.${detectedExt}`;
+  } else if (!dispFilename && detectedExt && !/\.[a-z0-9]{2,5}$/i.test(urlFilename) && streamType === 'direct') {
+    urlFilename += `.${detectedExt}`;
+  }
+
+  const tabMeta = tabLastMeta.get(details.tabId);
+  const rawTabTitle = tabLastTitle.get(details.tabId);
+  const resolvedPageTitle = [tabMeta?.title, rawTabTitle].find(t => t && !isBoilerplateTitle(t)) || null;
+  const capturedReqHeaders = getCapturedRequestHeaders(url);
   const id = `media_${++idCounter}`;
   const item = {
     id,
@@ -925,9 +1102,13 @@ async function handleRequest(details) {
     type: mediaType,
     streamType,
     mimeType,
-    contentLength,
-    sizeLabel: formatSize(contentLength),
-    filename: extractFilename(url, mimeType),
+    contentLength: effectiveLength,
+    sizeLabel: formatSize(effectiveLength),
+    filename: urlFilename,
+    contentDispositionFilename: dispFilename || null,
+    title: dispFilename || resolvedPageTitle || null,
+    metaTitle: resolvedPageTitle || null,
+    thumbnail: tabMeta?.thumbnail || null,
     quality: streamType === 'hls' ? 'HLS Stream' : streamType === 'dash' ? 'DASH Stream' : null,
     variants: [],
     audioRenditions: [],
@@ -938,6 +1119,7 @@ async function handleRequest(details) {
     segmentCount: 0,
     parsed: false,
     referer: details.initiator || details.documentUrl || null,
+    requestHeaders: capturedReqHeaders || null,
     source: (url.includes('youtube.com') || url.includes('googlevideo.com')) ? 'youtube' : undefined,
     pageUrl: (url.includes('youtube.com') || url.includes('googlevideo.com')) ? (details.initiator || details.documentUrl || null) : undefined,
     timestamp: Date.now()
@@ -950,6 +1132,7 @@ async function handleRequest(details) {
   }
   // Register media item immediately so it is instantly visible in the popup (0ms delay)
   tabMedia.set(id, item);
+  pruneDuplicateTabMedia(details.tabId, item);
   updateBadge(details.tabId);
   notifyPopup(details.tabId);
 
@@ -957,16 +1140,17 @@ async function handleRequest(details) {
   if (streamType === 'hls' || streamType === 'dash') {
     (async () => {
       try {
-        const manifestContent = await fetchManifest(url, item.referer);
+        const manifestContent = await fetchManifest(url, item.referer, item.requestHeaders);
         if (manifestContent) {
           if (streamType === 'hls') {
             await parseHLSManifest(item, manifestContent, url, details.tabId);
           } else {
-            await parseDASHManifest(item, manifestContent, url);
+            await parseDASHManifest(item, manifestContent, url, details.tabId);
           }
           item.parsed = true;
           if (tabMedia.has(id)) {
             tabMedia.set(id, item);
+            pruneDuplicateTabMedia(details.tabId, item);
           }
           updateBadge(details.tabId);
           notifyPopup(details.tabId);
@@ -1116,9 +1300,10 @@ function handleSegmentRequest(details, url, contentType) {
   const tabMedia = getTabMedia(details.tabId);
   const segUrl = url;
 
-  // 1. Check if an existing HLS stream on this tab belongs to this CDN/host
+  // VDH dD() rule: NEVER create standalone cards for raw .ts/.m4s/.m2ts/range segments.
+  // Only attach segment URLs if a non-master HLS playlist card already owns the CDN host/path.
   for (const m of tabMedia.values()) {
-    if (m.streamType === 'hls') {
+    if (m.streamType === 'hls' && (!m.variants || m.variants.length === 0)) {
       try {
         const segHost = new URL(segUrl).hostname;
         const streamHost = new URL(m.url).hostname;
@@ -1136,69 +1321,6 @@ function handleSegmentRequest(details, url, contentType) {
       } catch (_) {}
     }
   }
-
-  // 2. Check for duplicate directory path to group segments cleanly
-  let dirKey = '';
-  try {
-    const u = new URL(url);
-    dirKey = u.origin + u.pathname.replace(/\/[^/]+$/, '');
-  } catch (_) {}
-
-  const existingPathItem = Array.from(tabMedia.values()).find(m => {
-    try {
-      const u = new URL(m.url);
-      const mDir = u.origin + u.pathname.replace(/\/[^/]+$/, '');
-      return dirKey && mDir === dirKey;
-    } catch (_) {
-      return false;
-    }
-  });
-
-  if (existingPathItem) {
-    if (!existingPathItem.segments) existingPathItem.segments = [];
-    if (!existingPathItem.segments.includes(segUrl)) {
-      existingPathItem.segments.push(segUrl);
-      existingPathItem.segmentCount = existingPathItem.segments.length;
-      if (!existingPathItem.quality || existingPathItem.quality === 'HLS Stream') {
-        existingPathItem.quality = `${existingPathItem.segments.length} segments`;
-      }
-      updateBadge(details.tabId);
-      notifyPopup(details.tabId, 5000);
-    }
-    return;
-  }
-
-  // 3. Register newly discovered live HLS stream from intercepted segment
-  const id = `media_${++idCounter}`;
-  const filename = extractFilename(url, 'application/x-mpegurl').replace(/\.(ts|m4s)$/i, '') || 'Live Video Stream';
-  const item = {
-    id,
-    url: segUrl,
-    type: 'stream',
-    streamType: 'hls',
-    mimeType: 'application/x-mpegurl',
-    contentLength: 0,
-    sizeLabel: 'HLS',
-    filename: filename,
-    quality: '1 segment detected',
-    variants: [],
-    audioRenditions: [],
-    subtitles: [],
-    isEncrypted: false,
-    isLive: true,
-    totalDuration: 0,
-    segmentCount: 1,
-    segments: [segUrl],
-    parsed: false,
-    referer: details.initiator || details.documentUrl || null,
-    timestamp: Date.now()
-  };
-
-  tabMedia.set(id, item);
-  updateBadge(details.tabId);
-  notifyPopup(details.tabId);
-
-  tryUpgradeSegmentToPlaylist(item, segUrl, details.tabId).catch(() => {});
 }
 
 async function tryUpgradeSegmentToPlaylist(item, segUrl, tabId) {
@@ -1283,6 +1405,80 @@ async function tryUpgradeSegmentToPlaylist(item, segUrl, tabId) {
   }
 }
 // ─── HLS Manifest Parsing ───────────────────────────────────────────
+async function estimateHLSVariantSizeBytes(variant, parsedMedia, totalDuration, referer = null, requestHeaders = null) {
+  const segs = parsedMedia?.segments || variant?.segments || [];
+  if (segs.length > 0) {
+    let byteRangeTotal = 0;
+    let byteRangeCount = 0;
+    for (const seg of segs) {
+      const br = typeof seg === 'object' ? seg.byteRange : null;
+      if (typeof br === 'string' && br.includes('@')) {
+        const len = parseInt(br.split('@')[0], 10);
+        if (len > 0) {
+          byteRangeTotal += len;
+          byteRangeCount++;
+        }
+      }
+    }
+    if (byteRangeCount === segs.length && byteRangeTotal > 0) {
+      return { bytes: byteRangeTotal, exact: true };
+    }
+  }
+
+  // Prefer RFC 8216 AVERAGE-BANDWIDTH over peak BANDWIDTH (which overstates VBR size 2-3x)
+  if (variant?.averageBandwidth > 0 && totalDuration > 0) {
+    return { bytes: Math.round((variant.averageBandwidth * totalDuration) / 8), exact: false };
+  }
+
+  // Sample up to 5 evenly-spaced segments via lightweight HEAD requests to measure true VBR size
+  if (segs.length > 0 && totalDuration > 0) {
+    if (referer || requestHeaders) {
+      try { await setDownloadHeadersRule(segs[0]?.url || segs[0], referer, [], requestHeaders); } catch (_) {}
+    }
+    const sampleCount = Math.min(5, segs.length);
+    const indices = new Set();
+    for (let i = 0; i < sampleCount; i++) {
+      const idx = sampleCount === 1 ? 0 : Math.round((i * (segs.length - 1)) / (sampleCount - 1));
+      indices.add(idx);
+    }
+
+    let sampledBytes = 0;
+    let sampledDuration = 0;
+    let hits = 0;
+
+    await Promise.all(Array.from(indices).map(async (idx) => {
+      const seg = segs[idx];
+      const segUrl = typeof seg === 'string' ? seg : seg?.url;
+      const segDur = (typeof seg === 'object' && seg?.duration > 0) ? seg.duration : (totalDuration / segs.length);
+      if (!segUrl || segDur <= 0) return;
+      try {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 3500) : null;
+        let resp;
+        try {
+          resp = await fetch(segUrl, { method: 'HEAD', credentials: 'include', signal: controller?.signal });
+        } catch (_) {
+          resp = await fetch(segUrl, { method: 'HEAD', signal: controller?.signal });
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+        const cl = parseInt(resp?.headers?.get?.('content-length') || '0', 10);
+        if (resp?.ok && cl > 0) {
+          sampledBytes += cl;
+          sampledDuration += segDur;
+          hits++;
+        }
+      } catch (_) {}
+    }));
+
+    if (hits > 0 && sampledDuration > 0 && sampledBytes > 0) {
+      return { bytes: Math.round((sampledBytes / sampledDuration) * totalDuration), exact: false };
+    }
+  }
+
+  return { bytes: 0, exact: false };
+}
+
 async function parseHLSManifest(item, content, url, tabId = null) {
   if (!content) return;
   const trimmed = content.trim();
@@ -1330,6 +1526,7 @@ async function parseHLSManifest(item, content, url, tabId = null) {
     item.variants = parsed.variants.map(v => ({
       url: v.url,
       bandwidth: v.bandwidth,
+      averageBandwidth: v.averageBandwidth || null,
       resolution: v.resolution,
       width: v.width,
       height: v.height,
@@ -1362,17 +1559,63 @@ async function parseHLSManifest(item, content, url, tabId = null) {
     item.parsed = true;
     item.eligibility = MediaEligibilityDetector.classify(item, parsed);
 
-    // Deduplicate: If any standalone media cards already exist in this tab that are child variants of this master playlist, remove them!
-    if (tabId) {
-      const tabMedia = getTabMedia(tabId);
-      for (const [existingId, existingItem] of tabMedia.entries()) {
-        if (existingId !== item.id) {
-          const isChildVariant = item.variants.some(v => v.url === existingItem.url || getBaseUrl(v.url) === getBaseUrl(existingItem.url));
-          if (isChildVariant) {
-            tabMedia.delete(existingId);
+    // Deduplicate: remove standalone child/DOM/small progressive cards on this tab
+    if (tabId != null) {
+      pruneDuplicateTabMedia(tabId, item);
+    }
+
+    // Master playlists do not contain #EXTINF durations; probe top variant once in background
+    // so video duration, segment count, and measured VBR size display in the popup card.
+    const topVariant = item.variants[0];
+    if (!item.contentLength && topVariant?.averageBandwidth > 0 && item.totalDuration > 0 &&
+        (!item.sizeLabel || item.sizeLabel === 'Unknown' || item.sizeLabel === 'HLS')) {
+      const estBytes = Math.round((topVariant.averageBandwidth * item.totalDuration) / 8);
+      item.sizeLabel = '~' + formatSize(estBytes);
+    }
+    if (topVariant?.url && (!item.totalDuration || !item.segmentCount || !item.contentLength)) {
+      (async () => {
+        try {
+          let subParsed = null;
+          if (!item.totalDuration || !item.segmentCount || !topVariant.segments?.length) {
+            const subText = await fetchManifest(topVariant.url, item.referer, item.requestHeaders);
+            if (!subText || !subText.includes('#EXTINF')) return;
+            subParsed = HLSParser.parse(subText, topVariant.url);
           }
-        }
-      }
+          if (subParsed && subParsed.segmentCount > 0) {
+            topVariant.segments = subParsed.segments;
+            topVariant.initUrl = subParsed.initSegment || null;
+            item.segmentCount = subParsed.segmentCount;
+            if (subParsed.totalDuration > 0) {
+              item.totalDuration = subParsed.totalDuration;
+            }
+            item.isLive = Boolean(subParsed.isLive);
+            if (subParsed.isProtected) item.isProtected = true;
+            if (subParsed.isEncrypted || subParsed.isProtected) item.isEncrypted = true;
+            if (subParsed.encryptionMethod) item.encryptionMethod = subParsed.encryptionMethod;
+            item.eligibility = MediaEligibilityDetector.classify(item, subParsed);
+          }
+          if (!item.contentLength && item.totalDuration > 0 && (!item.sizeLabel || item.sizeLabel === 'Unknown' || item.sizeLabel === 'HLS')) {
+            const { bytes, exact } = await estimateHLSVariantSizeBytes(
+              topVariant,
+              subParsed || { segments: topVariant.segments || item.segments || [] },
+              item.totalDuration,
+              item.referer,
+              item.requestHeaders
+            );
+            if (bytes > 0) {
+              item.sizeLabel = (exact ? '' : '~') + formatSize(bytes);
+            }
+          }
+          if (tabId != null) {
+            const tabMedia = getTabMedia(tabId);
+            if (tabMedia.has(item.id)) {
+              tabMedia.set(item.id, item);
+            }
+            updateBadge(tabId);
+            notifyPopup(tabId, 100);
+          }
+        } catch (_) {}
+      })();
     }
   } else {
     // Media playlist
@@ -1472,6 +1715,9 @@ async function tryUpgradeToMasterPlaylist(item, url, tabId = null) {
           item.parsed = true;
           item.quality = item.variants[0].label;
           item.isLive = false;
+          if (!item.requestHeaders) {
+            item.requestHeaders = getCapturedRequestHeaders(cand) || getCapturedRequestHeaders(cand.split('?')[0]);
+          }
           console.log(`[MediaSniff] Successfully upgraded playlist to master: ${cand}`);
           break;
         }
@@ -1480,7 +1726,7 @@ async function tryUpgradeToMasterPlaylist(item, url, tabId = null) {
   }
 }
 // ─── DASH Manifest Parsing ──────────────────────────────────────────
-async function parseDASHManifest(item, content, url) {
+async function parseDASHManifest(item, content, url, tabId = null) {
   let parsed = DASHParser.parse(content, url);
   
   if (parsed.needsOffscreenParsing) {
@@ -1570,6 +1816,9 @@ async function parseDASHManifest(item, content, url) {
   }
   item.parsed = true;
   item.eligibility = MediaEligibilityDetector.classify(item, parsed);
+  if (tabId != null) {
+    pruneDuplicateTabMedia(tabId, item);
+  }
 }
 // ─── Content Script Messages ────────────────────────────────────────
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -1622,7 +1871,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               const targetMap = mediaRegistry.get(tabId) || new Map();
               targetMap.set(fallbackItem.id, fallbackItem);
               mediaRegistry.set(tabId, targetMap);
-              saveTabMedia(tabId, targetMap);
+              debouncedPersist(tabId);
               updateBadge(tabId);
               items = Array.from(targetMap.values());
             }
@@ -1678,6 +1927,53 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     });
     return true;
   }
+  if (message.type === 'PAGE_METADATA' && sender.tab) {
+    const tabId = sender.tab.id;
+    const prev = tabLastMeta.get(tabId) || {};
+    const cleanIncomingTitle = (message.title && !isBoilerplateTitle(message.title)) ? message.title : '';
+    const cleanRawTitle = (message.rawTitle && !isBoilerplateTitle(message.rawTitle)) ? message.rawTitle : '';
+    const nextMeta = {
+      title: cleanIncomingTitle || prev.title || '',
+      rawTitle: cleanRawTitle || prev.rawTitle || '',
+      thumbnail: message.thumbnail || prev.thumbnail || null,
+      hasEmeMediaKeys: Boolean(message.hasEmeMediaKeys),
+      duration: Number(message.duration) > 0 ? Number(message.duration) : (prev.duration || 0),
+      pageUrl: message.pageUrl || sender.tab.url || prev.pageUrl || ''
+    };
+    tabLastMeta.set(tabId, nextMeta);
+    if (nextMeta.rawTitle) tabLastTitle.set(tabId, nextMeta.rawTitle);
+
+    const tabMedia = mediaRegistry.get(tabId);
+    if (tabMedia && tabMedia.size > 0) {
+      let updated = false;
+      for (const m of tabMedia.values()) {
+        if (!m || m.source === 'youtube' || m.source === 'instagram' || m.source === 'vimeo') continue;
+        if (nextMeta.title && !m.contentDispositionFilename && !m.elementTitle && (!m.title || isBoilerplateTitle(m.title) || m.title === m.metaTitle || m.metaTitle !== nextMeta.title)) {
+          m.metaTitle = nextMeta.title;
+          m.title = nextMeta.title;
+          updated = true;
+        }
+        if (nextMeta.thumbnail && !m.thumbnail) {
+          m.thumbnail = nextMeta.thumbnail;
+          updated = true;
+        }
+        if (nextMeta.duration > 0 && !m.totalDuration && tabMedia.size === 1) {
+          m.totalDuration = nextMeta.duration;
+          updated = true;
+        }
+        if (nextMeta.hasEmeMediaKeys && !m.isProtected) {
+          m.isProtected = true;
+          m.eligibility = MediaEligibilityDetector.classify(m);
+          updated = true;
+        }
+      }
+      if (updated) {
+        debouncedPersist(tabId);
+        notifyPopup(tabId, 200);
+      }
+    }
+    return;
+  }
   if (message.type === 'MANIFEST_DETECTED') {
   if (sender.tab) {
     const tabId = sender.tab.id;
@@ -1687,7 +1983,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       content: message.content,
       manifestType: message.manifestType || 'hls',
       pageUrl: message.pageUrl || sender.tab.url,
-      title: message.title
+      title: message.title,
+      thumbnail: message.thumbnail
     });
   }
   return;
@@ -1697,12 +1994,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (sender.tab) {
       const tabId = sender.tab.id;
       const tabUrl = sender.tab.url || '';
-      // Drop all generic DOM_MEDIA messages on Instagram (handled exclusively by Instagram pipeline)
-      if (tabUrl.includes('instagram.com')) {
+      // Platform gating: ignore generic DOM elements on specialized platforms
+      if (tabUrl.includes('instagram.com') || tabUrl.includes('youtube.com') || tabUrl.includes('youtu.be')) {
         return;
       }
+      const tabMedia = getTabMedia(tabId);
+      const hasVimeoMaster = Array.from(tabMedia.values()).some(m => m.source === 'vimeo' && m.variants?.length > 0);
+      if (hasVimeoMaster && tabUrl.includes('vimeo.com')) {
+        return;
+      }
+      const tabMeta = tabLastMeta.get(tabId);
+      const rawTabTitle = tabLastTitle.get(tabId);
+      const pageMetaTitle = [message.title, tabMeta?.title, rawTabTitle].find(t => t && !isBoilerplateTitle(t)) || null;
+      const pageThumb = message.thumbnail || tabMeta?.thumbnail || null;
+      const urlMeta = message.urlMeta || {};
+
       for (const mediaUrl of message.urls) {
-        if (INSTAGRAM_CDN_PATTERN.test(mediaUrl) || /[?&](?:bytestart|byteend)=/i.test(mediaUrl)) {
+        const ctxMeta = urlMeta[mediaUrl] || null;
+        const itemTitle = (ctxMeta?.title && !isBoilerplateTitle(ctxMeta.title)) ? ctxMeta.title : pageMetaTitle;
+        const itemThumb = ctxMeta?.thumbnail || pageThumb;
+
+        if (INSTAGRAM_CDN_PATTERN.test(mediaUrl) || /[?&](?:bytestart|byteend|sq)=/i.test(mediaUrl) || SEGMENT_PATTERNS.test(mediaUrl)) {
           continue;
         }
         if (mediaUrl.toLowerCase().includes('.m3u8')) {
@@ -1710,7 +2022,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             tabId,
             url: mediaUrl,
             manifestType: 'hls',
-            pageUrl: sender.tab.url
+            pageUrl: sender.tab.url,
+            title: itemTitle,
+            thumbnail: itemThumb
           });
           continue;
         }
@@ -1719,23 +2033,55 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             tabId,
             url: mediaUrl,
             manifestType: 'dash',
-            pageUrl: sender.tab.url
+            pageUrl: sender.tab.url,
+            title: itemTitle,
+            thumbnail: itemThumb
           });
           continue;
         }
-        const tabMedia = getTabMedia(tabId);
-        const isDuplicate = Array.from(tabMedia.values()).some(m => m.url === mediaUrl);
-        if (!isDuplicate) {
-          const id = `media_${++idCounter}`;
-          tabMedia.set(id, {
-            id, url: mediaUrl, type: 'video', streamType: 'direct',
-            mimeType: 'video/unknown', contentLength: 0, sizeLabel: 'Unknown',
-            filename: extractFilename(mediaUrl, ''), quality: 'DOM Element',
-            variants: [], audioRenditions: [], subtitles: [], isEncrypted: false, isLive: false,
-            totalDuration: 0, segmentCount: 0, parsed: false,
-            source: 'dom', timestamp: Date.now()
-          });
+        const canonical = getCanonicalMediaKey(mediaUrl);
+        const existingItem = Array.from(tabMedia.values()).find(m => {
+          if (m.url === mediaUrl || getBaseUrl(m.url) === getBaseUrl(mediaUrl) || getCanonicalMediaKey(m.url) === canonical) return true;
+          if (m.variants?.some(v => v.url === mediaUrl || getCanonicalMediaKey(v.url) === canonical)) return true;
+          if (m.audioRenditions?.some(a => a.url === mediaUrl || getCanonicalMediaKey(a.url) === canonical)) return true;
+          // Suppress DOM stub if a parsed manifest or verified direct video already owns this host
+          try {
+            const mHost = new URL(m.url).hostname;
+            const uHost = new URL(mediaUrl).hostname;
+            if (mHost === uHost && (m.streamType === 'hls' || m.streamType === 'dash' || (m.contentLength > 0 && m.url === mediaUrl))) return true;
+          } catch (_) {}
+          return false;
+        });
+        if (existingItem) {
+          // Enrich already-captured webRequest item with per-video element caption/poster if available
+          if (ctxMeta?.title && !existingItem.elementTitle && !existingItem.contentDispositionFilename) {
+            existingItem.elementTitle = ctxMeta.title;
+            existingItem.title = ctxMeta.title;
+          }
+          if (ctxMeta?.thumbnail && !existingItem.thumbnail) {
+            existingItem.thumbnail = ctxMeta.thumbnail;
+          }
+          if (ctxMeta?.duration > 0 && !existingItem.totalDuration) {
+            existingItem.totalDuration = ctxMeta.duration;
+          }
+          continue;
         }
+        const id = `media_${++idCounter}`;
+        tabMedia.set(id, {
+          id, url: mediaUrl, type: 'video', streamType: 'direct',
+          mimeType: 'video/unknown', contentLength: 0, sizeLabel: 'Unknown',
+          filename: extractFilename(mediaUrl, ''),
+          title: itemTitle || null,
+          elementTitle: ctxMeta?.title || null,
+          metaTitle: pageMetaTitle || null,
+          thumbnail: itemThumb || null,
+          quality: 'DOM Element',
+          variants: [], audioRenditions: [], subtitles: [], isEncrypted: false, isLive: false,
+          totalDuration: ctxMeta?.duration || 0, segmentCount: 0, parsed: false,
+          referer: sender.tab.url || null,
+          requestHeaders: getCapturedRequestHeaders(mediaUrl),
+          source: 'dom', timestamp: Date.now()
+        });
       }
       updateBadge(tabId);
       notifyPopup(tabId);
@@ -2061,9 +2407,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       if (masterHlsUrl) {
         fetchManifest(masterHlsUrl, pageUrl).then(async (manifestContent) => {
-          await parseHLSManifest(item, manifestContent, masterHlsUrl);
+          await parseHLSManifest(item, manifestContent, masterHlsUrl, tabId);
           item.parsed = true;
           tabMedia.set(id, item);
+          pruneDuplicateTabMedia(tabId, item);
           updateBadge(tabId);
           notifyPopup(tabId);
         }).catch((err) => {
@@ -2243,7 +2590,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message.type === 'DOWNLOAD_DIRECT') {
     let saveFilename = sanitizeFilename(message.filename, '.mp4');
-    chrome.downloads.download({
+    downloadWithFilename({
       url: message.url,
       filename: saveFilename,
       saveAs: true
@@ -2255,7 +2602,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // The popup sends us base64 data + filename; we create a proper data URL
     const dataUrl = message.dataUrl;
     const filename = sanitizeFilename(message.filename, '.mp4');
-    chrome.downloads.download({
+    downloadWithFilename({
       url: dataUrl,
       filename: filename,
       saveAs: true
@@ -2316,7 +2663,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // Handle requests from offscreen to trigger downloads (since offscreen cannot call downloads API)
   if (message.type === 'TRIGGER_DOWNLOAD_SAVE') {
     let saveFilename = sanitizeFilename(message.filename, '.mp4');
-    chrome.downloads.download({
+    downloadWithFilename({
       url: message.url,
       filename: saveFilename,
       saveAs: false
@@ -2409,9 +2756,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const selectedVariant = item.variants?.[qualityIndex] || item.variants?.[0] || null;
         const selectedAudio = item.audioRenditions?.[audioIndex] || item.audioRenditions?.[0] || null;
         const involvedUrls = [item.url, selectedVariant?.url || selectedVariant?.uri, selectedAudio?.url || selectedAudio?.uri].filter(Boolean);
+        const capturedHeaders = item.requestHeaders || getCapturedRequestHeaders(item.url);
 
-        if (referer) {
-          await setDownloadHeadersRule(item.url || selectedVariant?.url, referer, involvedUrls);
+        if (referer || capturedHeaders) {
+          await setDownloadHeadersRule(item.url || selectedVariant?.url, referer, involvedUrls, capturedHeaders);
         }
 
         if (selectedVariant && (!selectedVariant.segments || selectedVariant.segments.length === 0)) {
@@ -2559,8 +2907,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const selectedAudio = item?.audioRenditions?.[audioIndex];
       if (selectedAudio?.url) involvedUrls.push(selectedAudio.url);
 
-      if (referer) {
-        await setDownloadHeadersRule(item?.url || selectedVariant?.url, referer, involvedUrls);
+      if (referer || item?.requestHeaders) {
+        await setDownloadHeadersRule(item?.url || selectedVariant?.url, referer, involvedUrls, item?.requestHeaders || getCapturedRequestHeaders(item?.url));
       }
 
       // Check if any card on this tab or any tab already has segments for variant
@@ -2772,7 +3120,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             jobId: itemId,
             url: targetUrl,
             quality: targetQuality,
-            filename: options.filename || 'download.mp4',
+            audioOnly: Boolean(downloadType === 'audio' || options?.audioOnly),
+            filename: options.filename || (options?.audioOnly ? 'audio.m4a' : 'download.mp4'),
             headers: {
               'User-Agent': navigator.userAgent,
               'Referer': isInstagram ? 'https://www.instagram.com/' : (item.pageUrl || item.url || 'https://www.youtube.com/')
@@ -2793,7 +3142,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 if (item.availableQualities?.length > 0) {
                   dlUrl = item.availableQualities[0].url;
                 }
-                chrome.downloads.download({
+                downloadWithFilename({
                   url: dlUrl,
                   filename: sanitizeFilename(options.filename || item.filename) || 'download.mp4',
                   saveAs: true
@@ -2801,7 +3150,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 broadcastProgress('complete', 100, 'Downloaded via direct MP4 fallback');
                 return;
               }
-              const fallbackType = isYouTube ? 'youtube' : (downloadType === 'mux' || selectedAudio ? 'mux' : 'stream');
+              const fallbackType = (downloadType === 'audio' || options?.audioOnly)
+                ? 'audio'
+                : (isYouTube ? 'youtube' : (downloadType === 'mux' || selectedAudio ? 'mux' : 'stream'));
               triggerBrowserFallback(errorMsg, fallbackType);
             }
           });
@@ -2813,7 +3164,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (item.availableQualities?.length > 0) {
               dlUrl = item.availableQualities[0].url;
             }
-            chrome.downloads.download({
+            downloadWithFilename({
               url: dlUrl,
               filename: sanitizeFilename(options.filename || item.filename) || 'download.mp4',
               saveAs: true
@@ -2832,7 +3183,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       //    → existing browser/WASM path
       await ensureOffscreen();
       await new Promise(r => setTimeout(r, 200));
-      const offscreenType = isYouTube ? 'youtube' : downloadType;
+      const offscreenType = (downloadType === 'audio' || options?.audioOnly)
+        ? 'audio'
+        : (isYouTube ? 'youtube' : downloadType);
       console.log('[MediaSniff SW] Dispatching START_BACKGROUND_DOWNLOAD to offscreen:', { itemId, downloadType: offscreenType, options });
       chrome.runtime.sendMessage({
         type: 'START_BACKGROUND_DOWNLOAD',
@@ -2971,6 +3324,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   mediaRegistry.delete(tabId);
   tabLastOrigin.delete(tabId);
   tabLastTitle.delete(tabId);
+  tabLastMeta.delete(tabId);
   for (const key of pendingYouTubeAudio.keys()) {
     if (key.startsWith(`${tabId}_`)) pendingYouTubeAudio.delete(key);
   }
@@ -3023,11 +3377,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
           }
         }
         mediaRegistry.delete(tabId);
+        tabLastMeta.delete(tabId);
         clearTabMediaStorage(tabId);
         if (preservedYt) {
           const restoredMap = new Map([[preservedYt.id, preservedYt]]);
           mediaRegistry.set(tabId, restoredMap);
-          saveTabMedia(tabId, restoredMap);
+          debouncedPersist(tabId);
         }
         for (const key of pendingYouTubeAudio.keys()) {
           if (key.startsWith(`${tabId}_`)) pendingYouTubeAudio.delete(key);
@@ -3310,10 +3665,11 @@ async function clearYouTubeHeadersSessionRule() {
   } catch (_) {}
 }
 
-async function fetchManifest(url, referer = null) {
-  if (referer) {
+async function fetchManifest(url, referer = null, capturedHeaders = null) {
+  const hdrs = capturedHeaders || getCapturedRequestHeaders(url);
+  if (referer || hdrs) {
     try {
-      await setDownloadHeadersRule(url, referer);
+      await setDownloadHeadersRule(url, referer, [], hdrs);
     } catch (_) {}
   }
 
@@ -3337,17 +3693,52 @@ async function fetchManifest(url, referer = null) {
   }
 }
 
-// ─── Declarative Net Request Header Rules ───────────────────────────
+// ─── Declarative Net Request Header Rules (Session-Scoped) ──────────
 let dnrTaskCounter = 0;
+const ALLOWED_CAPTURED_HEADERS = new Set([
+  'authorization',
+  'cookie',
+  'origin',
+  'referer',
+  'user-agent',
+  'accept-language',
+  'x-playback-session-id',
+  'x-requested-with'
+]);
 
-async function setDownloadHeadersRule(url, referer, extraUrls = []) {
-  if (!chrome.declarativeNetRequest || !referer) return;
+function buildDnrModifyHeaders(referer, capturedHeaders) {
+  const map = new Map();
+  if (Array.isArray(capturedHeaders)) {
+    for (const h of capturedHeaders) {
+      const lower = (h.name || '').toLowerCase();
+      if (!lower || h.value == null) continue;
+      if (ALLOWED_CAPTURED_HEADERS.has(lower) || lower.startsWith('x-')) {
+        map.set(lower, { header: h.name, operation: 'set', value: String(h.value) });
+      }
+    }
+  }
+  if (referer) {
+    let origin = referer;
+    try { origin = new URL(referer).origin; } catch (_) {}
+    if (!map.has('referer')) {
+      map.set('referer', { header: 'Referer', operation: 'set', value: referer });
+    }
+    if (!map.has('origin') && origin.startsWith('http')) {
+      map.set('origin', { header: 'Origin', operation: 'set', value: origin });
+    }
+  }
+  return Array.from(map.values());
+}
+
+async function setDownloadHeadersRule(url, referer, extraUrls = [], capturedHeaders = null) {
+  if (!chrome.declarativeNetRequest) return;
+  const reqHeaders = buildDnrModifyHeaders(referer, capturedHeaders || getCapturedRequestHeaders(url));
+  if (reqHeaders.length === 0) return;
+
   try {
     dnrTaskCounter++;
     const ruleBase = 1000 + (dnrTaskCounter % 100) * 20;
     const ruleIds = Array.from({ length: 20 }, (_, i) => ruleBase + i);
-    let origin = referer;
-    try { origin = new URL(referer).origin; } catch (_) {}
 
     const domains = new Set();
     const addDomain = (u) => {
@@ -3360,7 +3751,6 @@ async function setDownloadHeadersRule(url, referer, extraUrls = []) {
       extraUrls.forEach(addDomain);
     }
 
-    // Include major video CDN domains if any domain or referer touches them
     const allDomainsStr = Array.from(domains).join(' ') + ' ' + (referer || '');
     if (allDomainsStr.includes('vimeo')) {
       domains.add('vimeocdn.com');
@@ -3377,22 +3767,27 @@ async function setDownloadHeadersRule(url, referer, extraUrls = []) {
         priority: 1,
         action: {
           type: 'modifyHeaders',
-          requestHeaders: [
-            { header: 'Referer', operation: 'set', value: referer },
-            { header: 'Origin', operation: 'set', value: origin }
-          ]
+          requestHeaders: reqHeaders
         },
         condition: {
           urlFilter: `||${domain}^`,
+          tabIds: [-1],
           resourceTypes: ['xmlhttprequest', 'media', 'other']
         }
       });
     }
 
-    await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds: ruleIds,
-      addRules: rules
-    });
+    if (chrome.declarativeNetRequest.updateSessionRules) {
+      await chrome.declarativeNetRequest.updateSessionRules({
+        removeRuleIds: ruleIds,
+        addRules: rules
+      });
+    } else {
+      await chrome.declarativeNetRequest.updateDynamicRules({
+        removeRuleIds: ruleIds,
+        addRules: rules
+      });
+    }
   } catch (e) {
     console.warn('[MediaSniff] Failed to set declarativeNetRequest rule:', e.message);
   }
@@ -3402,9 +3797,12 @@ async function clearDownloadHeadersRule() {
   if (!chrome.declarativeNetRequest) return;
   try {
     const allIds = Array.from({ length: 2000 }, (_, i) => 1000 + i);
+    if (chrome.declarativeNetRequest.updateSessionRules) {
+      await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: allIds }).catch(() => {});
+    }
     await chrome.declarativeNetRequest.updateDynamicRules({
       removeRuleIds: allIds
-    });
+    }).catch(() => {});
   } catch (_) {}
 }
 
@@ -3509,7 +3907,7 @@ async function processVimeoConfig(config, tabId, pageUrl, defaultTitle = '') {
   if (masterHlsUrl) {
     try {
       const manifestContent = await fetchManifest(masterHlsUrl, pageUrl);
-      await parseHLSManifest(item, manifestContent, masterHlsUrl);
+      await parseHLSManifest(item, manifestContent, masterHlsUrl, tabId);
       item.parsed = true;
     } catch (err) {
       console.warn('[MediaSniff] Failed to fetch/parse Vimeo master manifest:', err.message);
@@ -3532,18 +3930,30 @@ async function processVimeoConfig(config, tabId, pageUrl, defaultTitle = '') {
   }
 
   tabMedia.set(id, item);
+  pruneDuplicateTabMedia(tabId, item);
   updateBadge(tabId);
   notifyPopup(tabId);
 }
 
 // ─── Universal Manifest Handler ──────────────────────────────────────
-async function handleManifestDetected({ tabId, url, content, manifestType, pageUrl, title }) {
+async function handleManifestDetected({ tabId, url, content, manifestType, pageUrl, title, thumbnail = null }) {
   if (!tabId || !url) return;
   const tabMedia = getTabMedia(tabId);
+  const tabUrl = tabLastOrigin.get(tabId) || pageUrl || '';
+
+  // Platform gating: prevent duplicate generic manifests on YouTube / Instagram / parsed Vimeo tabs
+  if (tabUrl.includes('youtube.com') || tabUrl.includes('youtu.be') || tabUrl.includes('instagram.com')) {
+    return;
+  }
+  if (Array.from(tabMedia.values()).some(m => m.source === 'vimeo' && m.variants?.length > 0) &&
+      (tabUrl.includes('vimeo.com') || url.includes('vimeocdn.com'))) {
+    return;
+  }
 
   const isSamePlaylistEarly = (url1, url2) => {
     if (!url1 || !url2) return false;
     if (url1 === url2) return true;
+    if (getCanonicalMediaKey(url1) === getCanonicalMediaKey(url2)) return true;
     try {
       const u1 = new URL(url1);
       const u2 = new URL(url2);
@@ -3560,8 +3970,10 @@ async function handleManifestDetected({ tabId, url, content, manifestType, pageU
     return;
   }
 
+  const tabMeta = tabLastMeta.get(tabId);
   const id = existing ? existing.id : `media_${++idCounter}`;
-  const smartFilename = sanitizeFilename(title) || extractFilename(url, manifestType === 'hls' ? 'application/x-mpegurl' : 'application/dash+xml');
+  const metaTitle = [title, tabMeta?.title, tabLastTitle.get(tabId)].find(t => t && !isBoilerplateTitle(t)) || '';
+  const smartFilename = sanitizeFilename(metaTitle) || extractFilename(url, manifestType === 'hls' ? 'application/x-mpegurl' : 'application/dash+xml');
 
   const item = existing || {
     id,
@@ -3572,6 +3984,9 @@ async function handleManifestDetected({ tabId, url, content, manifestType, pageU
     contentLength: 0,
     sizeLabel: manifestType.toUpperCase(),
     filename: smartFilename,
+    title: metaTitle || null,
+    metaTitle: metaTitle || null,
+    thumbnail: thumbnail || tabMeta?.thumbnail || null,
     quality: manifestType === 'hls' ? 'HLS Stream' : 'DASH Stream',
     variants: [],
     audioRenditions: [],
@@ -3582,14 +3997,18 @@ async function handleManifestDetected({ tabId, url, content, manifestType, pageU
     segmentCount: 0,
     parsed: false,
     referer: pageUrl || null,
+    requestHeaders: getCapturedRequestHeaders(url),
     timestamp: Date.now()
   };
 
   item.referer = pageUrl || item.referer;
+  if (metaTitle && !item.title) item.title = metaTitle;
+  if (metaTitle && !item.metaTitle) item.metaTitle = metaTitle;
+  if ((thumbnail || tabMeta?.thumbnail) && !item.thumbnail) item.thumbnail = thumbnail || tabMeta.thumbnail;
 
   // Check if this new URL is a child of an existing master playlist
   let earlyIsChild = false;
-  for (const [mId, m] of tabMedia.entries()) {
+  for (const [, m] of tabMedia.entries()) {
     if (m.variants?.length > 0) {
       const isVariant = m.variants.some(v => isSamePlaylistEarly(v.url, item.url));
       const isAudio = m.audioRenditions?.some(a => isSamePlaylistEarly(a.url, item.url));
@@ -3614,18 +4033,18 @@ async function handleManifestDetected({ tabId, url, content, manifestType, pageU
   if (manifestContent) {
     try {
       if (manifestType === 'hls') {
-        await parseHLSManifest(item, manifestContent, url);
+        await parseHLSManifest(item, manifestContent, url, tabId);
       } else {
-        await parseDASHManifest(item, manifestContent, url);
+        await parseDASHManifest(item, manifestContent, url, tabId);
       }
       item.parsed = true;
 
-      // Link any pre-sniffed segments into matching variants
+      // Link any pre-sniffed segments into matching variants, then remove redundant child cards
       if (item.variants?.length > 0) {
         for (const [mId, m] of tabMedia.entries()) {
           if (mId !== item.id && (!m.variants || m.variants.length === 0)) {
             if (m.segments?.length > 0) {
-              const matchVariant = item.variants.find(v => v.url && m.url && (v.url === m.url || getBaseUrl(v.url) === getBaseUrl(m.url) || m.url.includes(v.url.split('?')[0]) || v.url.includes(m.url.split('?')[0])));
+              const matchVariant = item.variants.find(v => isSamePlaylistEarly(v.url, m.url));
               if (matchVariant && !matchVariant.segments) {
                 matchVariant.segments = m.segments;
                 matchVariant.initUrl = m.initUrl;
@@ -3636,6 +4055,7 @@ async function handleManifestDetected({ tabId, url, content, manifestType, pageU
       }
 
       tabMedia.set(id, item);
+      pruneDuplicateTabMedia(tabId, item);
       updateBadge(tabId);
       notifyPopup(tabId);
     } catch (err) {
@@ -3645,12 +4065,12 @@ async function handleManifestDetected({ tabId, url, content, manifestType, pageU
     // Asynchronously fetch manifest in background without blocking UI
     (async () => {
       try {
-        const fetchedContent = await fetchManifest(url, pageUrl);
+        const fetchedContent = await fetchManifest(url, pageUrl, item.requestHeaders);
         if (fetchedContent) {
           if (manifestType === 'hls') {
-            await parseHLSManifest(item, fetchedContent, url);
+            await parseHLSManifest(item, fetchedContent, url, tabId);
           } else {
-            await parseDASHManifest(item, fetchedContent, url);
+            await parseDASHManifest(item, fetchedContent, url, tabId);
           }
           item.parsed = true;
 
@@ -3688,8 +4108,8 @@ async function handleManifestDetected({ tabId, url, content, manifestType, pageU
             for (const [mId, m] of tabMedia.entries()) {
               if (mId !== item.id && m.variants?.length > 0) {
                 const isVariant = m.variants.some(v => isSamePlaylistEarly(v.url, item.url));
-                const isAudio = m.audioRenditions?.some(a => isSamePlaylistEarly(a.url, item.url));
-                const isSub = m.subtitles?.some(s => isSamePlaylistEarly(s.url, item.url));
+                const isAudio = m.audioRenditions.some(a => isSamePlaylistEarly(a.url, item.url));
+                const isSub = m.subtitles.some(s => isSamePlaylistEarly(s.url, item.url));
                 if (isVariant || isAudio || isSub) {
                   isChild = true;
                   break;
@@ -3705,6 +4125,7 @@ async function handleManifestDetected({ tabId, url, content, manifestType, pageU
           }
 
           tabMedia.set(id, item);
+          pruneDuplicateTabMedia(tabId, item);
           updateBadge(tabId);
           notifyPopup(tabId);
         }
@@ -3723,6 +4144,179 @@ function parseHeaders(headers) {
     }
   }
   return result;
+}
+
+function isBoilerplateTitle(raw) {
+  if (!raw || typeof raw !== 'string') return true;
+  const s = raw.trim().toLowerCase();
+  return !s ||
+    s === 'create next app' ||
+    s === 'next.js app' ||
+    s === 'react app' ||
+    s === 'vite app' ||
+    s === 'vite + react' ||
+    s === 'vue app' ||
+    s === 'angular' ||
+    s === 'document' ||
+    s === 'untitled' ||
+    s === 'loading...' ||
+    s === 'loading';
+}
+
+function parseContentRangeTotal(contentRange) {
+  if (!contentRange || typeof contentRange !== 'string') return 0;
+  const match = contentRange.match(/\/\s*(\d+)\s*$/);
+  return match ? (parseInt(match[1], 10) || 0) : 0;
+}
+
+function parseContentDisposition(headerVal) {
+  if (!headerVal || typeof headerVal !== 'string') return null;
+  try {
+    // Prefer RFC 5987 filename*=UTF-8''...
+    const starMatch = headerVal.match(/filename\*\s*=\s*(?:UTF-8''|utf-8''|['"])?([^;\r\n"']+)/i);
+    if (starMatch && starMatch[1]) {
+      return decodeURIComponent(starMatch[1].replace(/^['"]|['"]$/g, '').trim());
+    }
+    const quotedMatch = headerVal.match(/filename\s*=\s*"([^"]+)"/i);
+    if (quotedMatch && quotedMatch[1]) {
+      return decodeURIComponent(quotedMatch[1].trim());
+    }
+    const bareMatch = headerVal.match(/filename\s*=\s*([^;\r\n]+)/i);
+    if (bareMatch && bareMatch[1]) {
+      return decodeURIComponent(bareMatch[1].trim());
+    }
+  } catch (_) {}
+  return null;
+}
+
+function mimeToExtension(mimeType) {
+  if (!mimeType || typeof mimeType !== 'string') return '';
+  const m = mimeType.split(';')[0].trim().toLowerCase();
+  const table = {
+    'video/mp4': 'mp4',
+    'video/webm': 'webm',
+    'video/x-matroska': 'mkv',
+    'video/quicktime': 'mov',
+    'video/x-flv': 'flv',
+    'video/x-msvideo': 'avi',
+    'video/3gpp': '3gp',
+    'video/ogg': 'ogv',
+    'audio/mp4': 'm4a',
+    'audio/x-m4a': 'm4a',
+    'audio/mpeg': 'mp3',
+    'audio/mp3': 'mp3',
+    'audio/aac': 'aac',
+    'audio/webm': 'webm',
+    'audio/ogg': 'ogg',
+    'audio/flac': 'flac',
+    'audio/wav': 'wav',
+    'text/vtt': 'vtt',
+    'application/x-subrip': 'srt'
+  };
+  return table[m] || '';
+}
+
+function getCanonicalMediaKey(urlStr) {
+  if (!urlStr || typeof urlStr !== 'string') return '';
+  try {
+    const u = new URL(urlStr);
+    const ephemeralParams = new Set([
+      'range', 'sq', 'rn', 'rbuf', 'bytestart', 'byteend',
+      'token', 'sig', 'signature', 'expires', 'expire', 'hdnts', 'hdnea',
+      'policy', 'key-pair-id', 'hmac', '_', 'ts', 't', 'cb', 'cachebust'
+    ]);
+    const cleanParams = new URLSearchParams();
+    for (const [k, v] of u.searchParams.entries()) {
+      if (!ephemeralParams.has(k.toLowerCase())) {
+        cleanParams.set(k, v);
+      }
+    }
+    const qs = cleanParams.toString();
+    return `${u.origin}${u.pathname}${qs ? '?' + qs : ''}`;
+  } catch {
+    return urlStr;
+  }
+}
+
+/**
+ * VDH g1()/wA()/cD() parity: prune redundant child playlists, DOM element stubs,
+ * and small progressive HTTP chunks on a tab once a master HLS or DASH stream is present.
+ */
+function pruneDuplicateTabMedia(tabId, anchorItem = null) {
+  const tabMedia = mediaRegistry.get(tabId);
+  if (!tabMedia || tabMedia.size <= 1) return;
+
+  const masters = Array.from(tabMedia.values()).filter(
+    m => m && (m.streamType === 'dash' || (m.streamType === 'hls' && m.variants?.length > 0))
+  );
+  if (masters.length === 0) return;
+
+  const childKeys = new Set();
+  const childPaths = new Set();
+  const masterHosts = new Set();
+
+  for (const master of masters) {
+    try { masterHosts.add(new URL(master.url).hostname); } catch (_) {}
+    for (const v of (master.variants || [])) {
+      if (!v?.url) continue;
+      childKeys.add(getCanonicalMediaKey(v.url));
+      try { childPaths.add(new URL(v.url).pathname); } catch (_) {}
+    }
+    for (const a of (master.audioRenditions || [])) {
+      const aUrl = a?.url || a?.uri;
+      if (!aUrl) continue;
+      childKeys.add(getCanonicalMediaKey(aUrl));
+      try { childPaths.add(new URL(aUrl).pathname); } catch (_) {}
+    }
+    for (const s of (master.subtitles || [])) {
+      if (!s?.url) continue;
+      childKeys.add(getCanonicalMediaKey(s.url));
+      try { childPaths.add(new URL(s.url).pathname); } catch (_) {}
+    }
+  }
+
+  const hasDash = masters.some(m => m.streamType === 'dash');
+  const masterIds = new Set(masters.map(m => m.id));
+
+  for (const [mId, m] of tabMedia.entries()) {
+    if (!m || masterIds.has(mId)) continue;
+    if (m.source === 'youtube' || m.source === 'instagram' || m.source === 'vimeo') continue;
+    if (anchorItem && mId === anchorItem.id && m.variants?.length > 0) continue;
+
+    const mKey = getCanonicalMediaKey(m.url);
+    let mPath = '';
+    let mHost = '';
+    try {
+      const mu = new URL(m.url);
+      mPath = mu.pathname;
+      mHost = mu.hostname;
+    } catch (_) {}
+
+    // 1. Delete standalone child variant / audio rendition / subtitle cards owned by a master playlist
+    if (childKeys.has(mKey) || (mPath && childPaths.has(mPath))) {
+      tabMedia.delete(mId);
+      continue;
+    }
+
+    // 2. Delete DOM Element stubs when a parsed master stream owns the same CDN host or lacks real file size
+    if (m.source === 'dom' && (masterHosts.has(mHost) || !m.contentLength || m.contentLength < 5000000)) {
+      tabMedia.delete(mId);
+      continue;
+    }
+
+    // 3. Delete small HTTP progressive media (<20MB on DASH/same-host, or <500KB/unknown) on adaptive tabs (VDH cD/wA)
+    if (m.streamType === 'direct' && m.type !== 'subtitle') {
+      const sz = m.contentLength || 0;
+      if (sz === 0 || sz < MIN_VIDEO_LENGTH) {
+        tabMedia.delete(mId);
+        continue;
+      }
+      if ((hasDash || masterHosts.has(mHost)) && sz < 20000000) {
+        tabMedia.delete(mId);
+        continue;
+      }
+    }
+  }
 }
 function extractFilename(url, mimeType) {
   try {
@@ -3769,8 +4363,8 @@ function sanitizeFilename(rawName, fallbackExt = '') {
     return fallbackExt ? `download${fallbackExt.startsWith('.') ? fallbackExt : '.' + fallbackExt}` : null;
   }
 
-  // Trim whitespace and trailing dots from input
-  const raw = rawName.trim().replace(/^[\s.]+|[\s.]+$/g, '');
+  // Trim whitespace and trailing dots from input, normalize Unicode NFC (VDH Wt parity)
+  const raw = rawName.normalize('NFC').trim().replace(/^[\s.]+|[\s.]+$/g, '');
   if (!raw) {
     return fallbackExt ? `download${fallbackExt.startsWith('.') ? fallbackExt : '.' + fallbackExt}` : null;
   }

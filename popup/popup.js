@@ -31,6 +31,7 @@ const toastEl = document.getElementById('toast');
 const ICONS = {
   video: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23,7 16,12 23,17"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>`,
   audio: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`,
+  audioSmall: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`,
   subtitle: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 15h4M13 15h4M7 11h10"/></svg>`,
   download: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7,10 12,15 17,10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`,
   copy: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>`,
@@ -101,12 +102,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       const dlBtn = document.getElementById(`dl-${itemId}`);
       const muxBtn = document.getElementById(`mux-${itemId}`);
       const ytdlpBtn = document.getElementById(`ytdlp-${itemId}`);
+      const audioBtn = document.getElementById(`audioBtn-${itemId}`);
 
       if (status === 'complete' || status === 'failed' || status === 'cancelled') {
         if (progressEl) progressEl.classList.remove('active');
         if (dlBtn) dlBtn.disabled = false;
         if (muxBtn) muxBtn.disabled = false;
         if (ytdlpBtn) ytdlpBtn.disabled = false;
+        if (audioBtn) audioBtn.disabled = false;
         if (status === 'complete') {
           showToast(statusLabel);
         } else if (status === 'failed') {
@@ -119,6 +122,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (dlBtn) dlBtn.disabled = true;
         if (muxBtn) muxBtn.disabled = true;
         if (ytdlpBtn) ytdlpBtn.disabled = true;
+        if (audioBtn) audioBtn.disabled = true;
         if (fillEl) fillEl.style.width = `${percent}%`;
         if (percentEl) percentEl.textContent = `${percent}%`;
         if (statusEl) statusEl.textContent = (statusLabel || 'Downloading...') + (speedLabel ? ' · ' + speedLabel : '');
@@ -266,12 +270,14 @@ function restoreDownloadUI(dl) {
   const dlBtn = document.getElementById(`dl-${itemId}`);
   const muxBtn = document.getElementById(`mux-${itemId}`);
   const ytdlpBtn = document.getElementById(`ytdlp-${itemId}`);
+  const audioBtn = document.getElementById(`audioBtn-${itemId}`);
 
   if (progressEl) {
     progressEl.classList.add('active');
     if (dlBtn) dlBtn.disabled = true;
     if (muxBtn) muxBtn.disabled = true;
     if (ytdlpBtn) ytdlpBtn.disabled = true;
+    if (audioBtn) audioBtn.disabled = true;
     if (fillEl) fillEl.style.width = `${dl.percent}%`;
     if (percentEl) percentEl.textContent = `${dl.percent}%`;
     if (statusEl) statusEl.textContent = (dl.statusLabel || 'Downloading...') + (dl.speedLabel ? ' · ' + dl.speedLabel : '');
@@ -353,6 +359,20 @@ function renderMediaList() {
 }
 
 function updateMediaCard(card, item) {
+  // Update duration badge if available
+  const badgesContainer = card.querySelector('.card-badges');
+  if (item.totalDuration > 0 && badgesContainer) {
+    const durText = formatDuration(item.totalDuration);
+    let durBadge = card.querySelector('.badge.duration');
+    if (durBadge) {
+      if (durBadge.textContent !== durText) durBadge.textContent = durText;
+    } else if (durText) {
+      const span = document.createElement('span');
+      span.className = 'badge duration';
+      span.textContent = durText;
+      badgesContainer.appendChild(span);
+    }
+  }
   // Update segment count badge if changed
   let segBadge = card.querySelector('.badge.segments');
   if (item.segmentCount > 0) {
@@ -361,21 +381,34 @@ function updateMediaCard(card, item) {
       if (segBadge.textContent !== text) {
         segBadge.textContent = text;
       }
-    } else {
-      const badgesContainer = card.querySelector('.card-badges');
-      if (badgesContainer) {
-        const span = document.createElement('span');
-        span.className = 'badge segments';
-        span.textContent = text;
-        badgesContainer.appendChild(span);
+    } else if (badgesContainer) {
+      const span = document.createElement('span');
+      span.className = 'badge segments';
+      span.textContent = text;
+      badgesContainer.appendChild(span);
+    }
+  }
+  // Update displayed filename if metadata/title improved and user hasn't manually renamed
+  if (!item.customFilename) {
+    const filenameEl = card.querySelector(`#filename-text-${item.id}`);
+    if (filenameEl && document.activeElement?.tagName !== 'INPUT') {
+      const updatedName = getSmartName(item);
+      if (updatedName && filenameEl.textContent !== updatedName) {
+        filenameEl.textContent = updatedName;
+        filenameEl.title = updatedName;
       }
     }
   }
   // Update size badge if available
-  if (item.sizeLabel && item.sizeLabel !== 'Unknown') {
+  if (item.sizeLabel && item.sizeLabel !== 'Unknown' && item.sizeLabel.toUpperCase() !== item.streamType?.toUpperCase() && badgesContainer) {
     let sizeBadge = card.querySelector('.badge.size');
-    if (sizeBadge && sizeBadge.textContent !== item.sizeLabel) {
-      sizeBadge.textContent = item.sizeLabel;
+    if (sizeBadge) {
+      if (sizeBadge.textContent !== item.sizeLabel) sizeBadge.textContent = item.sizeLabel;
+    } else {
+      const span = document.createElement('span');
+      span.className = 'badge size';
+      span.textContent = item.sizeLabel;
+      badgesContainer.appendChild(span);
     }
   }
 }
@@ -519,6 +552,11 @@ function createMediaCard(item) {
           ${ICONS.mux} Mux
         </button>
       ` : ''}
+      ${item.type !== 'subtitle' && item.type !== 'audio' ? `
+        <button class="btn btn-secondary" id="audioBtn-${item.id}" title="Download audio only (.m4a)">
+          ${ICONS.audioSmall} Audio
+        </button>
+      ` : ''}
       <button class="btn btn-secondary" id="streamToDisk-${item.id}" title="Stream to disk using File System API (Saves Memory)">
         Stream to Disk
       </button>
@@ -589,6 +627,7 @@ function createMediaCard(item) {
       
       const saveName = () => {
         const newName = input.value.trim() || currentName;
+        item.customFilename = newName;
         item.filename = newName;
         filenameText.textContent = newName;
         filenameText.title = newName;
@@ -616,6 +655,17 @@ function createMediaCard(item) {
       muxBtn.addEventListener('click', () => handleYouTubeMux(item));
     } else {
       muxBtn.addEventListener('click', () => handleMuxDownload(item));
+    }
+  }
+
+  // Audio-only button
+  const audioBtn = card.querySelector(`#audioBtn-${item.id}`);
+  if (audioBtn) {
+    if (isDrm) {
+      audioBtn.disabled = true;
+      audioBtn.title = 'Protected by DRM';
+    } else {
+      audioBtn.addEventListener('click', () => handleAudioOnlyDownload(item));
     }
   }
 
@@ -669,10 +719,12 @@ function createMediaCard(item) {
     const dlBtn = card.querySelector(`#dl-${item.id}`);
     const muxBtn = card.querySelector(`#mux-${item.id}`);
     const ytdlpBtn = card.querySelector(`#ytdlp-${item.id}`);
+    const audioBtn = card.querySelector(`#audioBtn-${item.id}`);
     if (progressEl) progressEl.classList.remove('active');
     if (dlBtn) dlBtn.disabled = false;
     if (muxBtn) muxBtn.disabled = false;
     if (ytdlpBtn) ytdlpBtn.disabled = false;
+    if (audioBtn) audioBtn.disabled = false;
     showToast('Download cancelled');
   });
 
@@ -686,11 +738,13 @@ function createMediaCard(item) {
     const dlBtn = card.querySelector(`#dl-${item.id}`);
     const muxBtn = card.querySelector(`#mux-${item.id}`);
     const ytdlpBtn = card.querySelector(`#ytdlp-${item.id}`);
+    const audioBtn = card.querySelector(`#audioBtn-${item.id}`);
 
     if (progressEl) progressEl.classList.add('active');
     if (dlBtn) dlBtn.disabled = true;
     if (muxBtn) muxBtn.disabled = true;
     if (ytdlpBtn) ytdlpBtn.disabled = true;
+    if (audioBtn) audioBtn.disabled = true;
     if (fillEl) fillEl.style.width = `${initialActiveDl.percent}%`;
     if (percentEl) percentEl.textContent = `${initialActiveDl.percent}%`;
     if (statusEl) statusEl.textContent = (initialActiveDl.statusLabel || 'Downloading...') + (initialActiveDl.speedLabel ? ' · ' + initialActiveDl.speedLabel : '');
@@ -699,39 +753,68 @@ function createMediaCard(item) {
   return card;
 }
 
-// ─── Smart Context Naming ───────────────────────────────────────────
+// ─── Smart Context Naming (VDH Priority & Unicode-safe) ─────────────
 function getSmartName(item) {
   let name = '';
 
   const isGeneric = (str) => {
-    if (!str) return true;
-    const s = str.toLowerCase().trim();
-    return s === 'live video stream' || s === 'hls video' || s === 'dash video' ||
-           s === 'media' || s === 'download' || s === 'video' || s === 'audio' ||
-           /^(?:master|index|playlist|chunklist|video|audio|media|\d+p|\d+k)(?:\.(?:m3u8|mpd|ts|mp4|webm|m4s|m4a))?$/i.test(s);
+    if (!str || typeof str !== 'string') return true;
+    const stem = str.trim().replace(/\.(mp4|webm|mkv|ts|m4s|m4a|mp3|vtt|srt|m3u8|mpd|aac|flv|mov)$/i, '').trim();
+    const s = stem.toLowerCase();
+    if (!s) return true;
+    if (
+      s === 'live video stream' || s === 'hls video' || s === 'hls stream' ||
+      s === 'dash video' || s === 'dash stream' || s === 'media' ||
+      s === 'download' || s === 'video' || s === 'audio' || s === 'untitled' ||
+      s === 'create next app' || s === 'next.js app' || s === 'react app' ||
+      s === 'vite app' || s === 'vite + react' || s === 'vue app' || s === 'document' ||
+      /^(?:master|index|playlist|chunklist|manifest|stream|prog|output|file|clip|segment|seg|video|audio|media|v?\d+p|\d+k|\d+x\d+)$/i.test(s)
+    ) {
+      return true;
+    }
+    // Opaque hex/UUID/hash identifiers with no whitespace (e.g. CDN file hashes)
+    if (/^[0-9a-f]{12,}$/i.test(s)) return true;
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return true;
+    if (!/\s/.test(stem) && stem.length >= 18 && /[0-9]/.test(stem) && /[a-zA-Z]/.test(stem) && /^[A-Za-z0-9_-]+$/.test(stem)) {
+      return true;
+    }
+    return false;
   };
 
-  // Clean page title if available
-  let cleanPageTitle = '';
-  if (pageTitle) {
-    cleanPageTitle = pageTitle
+  const cleanTitleString = (raw) => {
+    if (!raw || typeof raw !== 'string') return '';
+    return raw
+      .normalize('NFC')
       .replace(/\s*[-–—|]\s*(YouTube|Vimeo|Dailymotion|Twitch|Facebook|Twitter|X).*$/i, '')
       .replace(/\s*[-–—|]\s*Watch.*$/i, '')
       // Strip domain prefix like "web.classplusapp.com/" or "https://domain.com/"
       .replace(/^(?:https?:\/\/)?(?:[a-z0-9-]+\.)+[a-z]{2,6}(?:\/|\s+|$)/i, '')
-      .replace(/[/\\_]+/g, ' ')
+      .replace(/[/\\]+/g, ' ')
+      .replace(/_/g, ' ')
       .replace(/[<>:"|?*\x00-\x1f]/g, '')
       .replace(/\s+/g, ' ')
       .trim();
-  }
+  };
 
-  // 1. If item has its own non-generic sniffed filename, prioritize that
-  if (item.filename && !isGeneric(item.filename)) {
-    name = item.filename;
-  } else if (item.title && !isGeneric(item.title)) {
-    name = item.title;
+  const cleanPageTitle = cleanTitleString(item.metaTitle || pageTitle);
+  const semanticTitle = cleanTitleString(item.title);
+  const dispFilename = cleanTitleString(item.contentDispositionFilename);
+
+  // VDH Mn() priority:
+  // 1. User explicit rename (customFilename)
+  // 2. Semantic media title (YouTube/Vimeo/Instagram title or Content-Disposition meaningful name)
+  // 3. Clean tab/meta title (from meta[property*=':title'] / og:title / document.title)
+  // 4. Meaningful non-hash sniffed filename
+  if (item.customFilename && item.customFilename.trim()) {
+    name = item.customFilename.trim();
+  } else if (semanticTitle && !isGeneric(semanticTitle)) {
+    name = semanticTitle;
+  } else if (dispFilename && !isGeneric(dispFilename)) {
+    name = dispFilename;
   } else if (cleanPageTitle && !isGeneric(cleanPageTitle)) {
     name = cleanPageTitle;
+  } else if (item.filename && !isGeneric(item.filename)) {
+    name = item.filename;
   }
 
   // Fallback to URL-based name
@@ -793,8 +876,9 @@ function getSmartName(item) {
     name = name.replace(new RegExp(`\\s*[(_-]*${qualEscaped}[)]*\\s*$`, 'i'), '');
   }
 
-  // Clean name: replace slashes/underscores with spaces, remove illegal filesystem chars, collapse whitespace
-  name = name
+  // Clean name: normalize NFC Unicode, replace slashes/underscores with spaces, remove illegal filesystem chars
+  name = String(name)
+    .normalize('NFC')
     .replace(/[/\\_]+/g, ' ')
     .replace(/&/g, 'and')
     .replace(/[<>:"|?*\x00-\x1f]/g, '')
@@ -838,11 +922,13 @@ function setCardDownloadStarting(itemId, label = 'Starting download...') {
   const dlBtn = document.getElementById(`dl-${itemId}`);
   const muxBtn = document.getElementById(`mux-${itemId}`);
   const ytdlpBtn = document.getElementById(`ytdlp-${itemId}`);
+  const audioBtn = document.getElementById(`audioBtn-${itemId}`);
 
   if (progressEl) progressEl.classList.add('active');
   if (dlBtn) dlBtn.disabled = true;
   if (muxBtn) muxBtn.disabled = true;
   if (ytdlpBtn) ytdlpBtn.disabled = true;
+  if (audioBtn) audioBtn.disabled = true;
   if (fillEl) fillEl.style.width = '0%';
   if (percentEl) percentEl.textContent = '0%';
   if (statusEl) statusEl.textContent = label;
@@ -1048,6 +1134,39 @@ async function handleMuxDownload(item) {
     item,
     downloadType: 'mux',
     options: { filename, qualityIndex, audioIndex }
+  });
+}
+
+async function handleAudioOnlyDownload(item) {
+  const eligibility = getItemEligibility(item);
+  if (eligibility.showWarning) {
+    showToast(`⚠️ ${eligibility.warning}`);
+  }
+
+  const qualitySelect = document.getElementById(`quality-${item.id}`);
+  const audioSelect = document.getElementById(`audio-${item.id}`);
+  const qualityIndex = qualitySelect ? parseInt(qualitySelect.value, 10) : 0;
+  const audioIndex = audioSelect ? parseInt(audioSelect.value, 10) : 0;
+
+  // Strip video resolution tags like "(976p)" from audio-only filename
+  const rawName = getSmartName(item)
+    .replace(/\s*\(\d{3,4}p(?:\s*·[^)]+)?\)(?=\.[^.]+$)/i, '')
+    .replace(/\.[^.]+$/, '');
+  const filename = `${rawName || 'audio'}.m4a`;
+
+  setCardDownloadStarting(item.id, 'Extracting audio only...');
+
+  chrome.runtime.sendMessage({
+    type: 'START_DOWNLOAD',
+    itemId: item.id,
+    item,
+    downloadType: 'audio',
+    options: {
+      filename,
+      audioOnly: true,
+      qualityIndex: isNaN(qualityIndex) ? 0 : qualityIndex,
+      audioIndex: isNaN(audioIndex) ? 0 : audioIndex
+    }
   });
 }
 
