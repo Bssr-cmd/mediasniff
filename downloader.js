@@ -421,36 +421,48 @@ async function startDownload() {
     } else {
       statusEl.textContent = "Remuxing tracks to disk...";
       fillEl.style.width = "88%";
-      let vBuf = Transmuxer.mergeToArrayBuffer(videoResult.init, videoResult.segments);
-      videoResult = null;
-      let aBuf = audioResult ? Transmuxer.mergeToArrayBuffer(audioResult.init, audioResult.segments) : null;
-      audioResult = null;
 
-      const vFmt = WASMMuxer.detectFormat(vBuf);
-      const aFmt = aBuf ? WASMMuxer.detectFormat(aBuf) : null;
-      const vBoxes = vFmt === 'mp4' ? WASMMuxer.parseBoxes(new Uint8Array(vBuf)) : [];
-      const aBoxes = (aBuf && aFmt === 'mp4') ? WASMMuxer.parseBoxes(new Uint8Array(aBuf)) : [];
-      const isVFrag = vBoxes.some(b => b.type === 'moof');
-      const isAFrag = aBoxes.some(b => b.type === 'moof');
+      const isVFrag = videoDetectedFmt === 'mp4' && (
+        Boolean(videoResult.init) ||
+        (videoResult.segments[0] && WASMMuxer.parseBoxes(new Uint8Array(videoResult.segments[0])).some(b => b.type === 'moof'))
+      );
+      const isAFrag = !audioResult || (
+        Boolean(audioResult.init) ||
+        (audioResult.segments?.[0] && WASMMuxer.parseBoxes(new Uint8Array(audioResult.segments[0])).some(b => b.type === 'moof'))
+      );
 
       let usedDirectWritable = false;
-      if (vFmt === 'mp4' && isVFrag && (!aBuf || (aFmt === 'mp4' && isAFrag))) {
+      if (isVFrag && isAFrag) {
         try {
-          await FMP4ToMP4Converter.convertToWritable(vBuf, aBuf, writable, (p) => {
-            const overall = Math.round(88 + p * 11);
-            fillEl.style.width = overall + "%";
-            statusEl.textContent = `Writing MP4 to disk (${Math.round(p * 100)}%)...`;
-          });
+          await FMP4ToMP4Converter.convertToWritable(
+            { init: videoResult.init, segments: videoResult.segments },
+            audioResult ? { init: audioResult.init, segments: audioResult.segments } : null,
+            writable,
+            (p) => {
+              const overall = Math.round(88 + p * 11);
+              fillEl.style.width = overall + "%";
+              statusEl.textContent = `Writing MP4 to disk (${Math.round(p * 100)}%)...`;
+            }
+          );
+          videoResult.segments.length = 0;
+          if (audioResult?.segments) audioResult.segments.length = 0;
+          videoResult = null;
+          audioResult = null;
           usedDirectWritable = true;
         } catch (convErr) {
-          if (aBuf && convErr.message && convErr.message.includes('Audio')) {
+          if (audioResult && convErr.message && convErr.message.includes('Audio')) {
             throw convErr;
           }
-          console.warn('[MediaSniff Downloader] FMP4ToMP4Converter.convertToWritable failed, falling back to WASMMuxer:', convErr);
+          console.warn('[MediaSniff Downloader] Direct segmented FMP4ToMP4Converter failed, falling back to WASMMuxer:', convErr);
         }
       }
 
       if (!usedDirectWritable) {
+        let vBuf = Transmuxer.mergeToArrayBuffer(videoResult.init, videoResult.segments);
+        videoResult = null;
+        let aBuf = audioResult ? Transmuxer.mergeToArrayBuffer(audioResult.init, audioResult.segments) : null;
+        audioResult = null;
+
         let muxedBuffer = await WASMMuxer.muxToArrayBuffer(vBuf, aBuf, (p) => {
           const overall = Math.round(88 + p * 5);
           fillEl.style.width = overall + "%";
@@ -472,8 +484,6 @@ async function startDownload() {
         });
         muxedBuffer = null;
       }
-      vBuf = null;
-      aBuf = null;
     }
 
     fillEl.style.width = "100%";

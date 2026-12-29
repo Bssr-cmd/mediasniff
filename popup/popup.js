@@ -114,6 +114,15 @@ document.addEventListener('DOMContentLoaded', async () => {
           showToast(statusLabel);
         } else if (status === 'failed') {
           showToast(statusLabel || 'Download failed');
+          if (msg.errorType === 'STREAM_TOO_LARGE') {
+            const s2dBtn = document.getElementById(`streamToDisk-${itemId}`);
+            if (s2dBtn) {
+              s2dBtn.style.background = 'var(--accent)';
+              s2dBtn.style.color = '#fff';
+              s2dBtn.style.borderColor = 'var(--accent)';
+              s2dBtn.focus();
+            }
+          }
         } else if (status === 'cancelled') {
           showToast(statusLabel || 'Download cancelled');
         }

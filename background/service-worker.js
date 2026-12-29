@@ -1033,52 +1033,51 @@ async function handleRequest(details) {
     return;
   }
 
-  // Suppress small progressive video chunks (< 20MB) on the same initiator/tab when a DASH/master HLS manifest already exists
-  if (
-    (mediaType === 'video' || mediaType === 'audio') &&
-    streamType === 'direct' &&
-    hasManifestOnTab &&
-    (effectiveLength === 0 || effectiveLength < 20000000)
-  ) {
+  // Skip if URL already belongs to an existing master playlist's child variants/audio/subtitles
+  const isKnownMasterChild = Array.from(tabMedia.values()).some(m => {
+    if (!m.variants?.length) return false;
     try {
-      const uHost = new URL(url).hostname;
-      const sameManifestHostOrPage = Array.from(tabMedia.values()).some(m => {
-        if (m.streamType !== 'dash' && m.streamType !== 'hls') return false;
+      const uOriginPath = new URL(url).origin + new URL(url).pathname;
+      const matchesChild = (childUrl) => {
+        if (!childUrl) return false;
+        if (childUrl === url) return true;
         try {
-          return new URL(m.url).hostname === uHost || (tabOriginUrl && new URL(tabOriginUrl).hostname === uHost);
-        } catch {
-          return false;
-        }
-      });
-      if (sameManifestHostOrPage || effectiveLength < 2000000) {
-        return;
-      }
-    } catch (_) {}
-  }
+          const cu = new URL(childUrl);
+          return (cu.origin + cu.pathname) === uOriginPath;
+        } catch { return false; }
+      };
+      return m.variants.some(v => matchesChild(v.url)) ||
+        m.audioRenditions?.some(a => matchesChild(a.url || a.uri)) ||
+        m.subtitles?.some(s => matchesChild(s.url));
+    } catch { return false; }
+  });
+  if (isKnownMasterChild) return;
 
+  // Deduplicate exact URL or same origin+pathname (refreshing stale/expiring CDN query tokens
+  // on the existing item instead of spawning 100+ duplicate cards for Wistia/HLS ABR playlists).
   const baseUrl = getBaseUrl(url);
   const canonicalKey = getCanonicalMediaKey(url);
   const existingMatch = Array.from(tabMedia.values()).find(m => {
     if (m.url === url) return true;
-    if (getBaseUrl(m.url) === baseUrl || getCanonicalMediaKey(m.url) === canonicalKey) return true;
-    try {
-      const mu = new URL(m.url);
-      const u = new URL(url);
-      if (mu.pathname.length > 1 && mu.pathname === u.pathname && (mu.hostname === u.hostname || mu.pathname.split('/').filter(Boolean).length >= 2)) {
-        return true;
-      }
-    } catch (_) {}
-    if (m.variants && m.variants.some(v => v.url === url || getBaseUrl(v.url) === baseUrl || getCanonicalMediaKey(v.url) === canonicalKey)) return true;
-    if (m.audioRenditions && m.audioRenditions.some(a => a.url === url || getBaseUrl(a.url) === baseUrl || getCanonicalMediaKey(a.url) === canonicalKey)) return true;
-    if (m.subtitles && m.subtitles.some(s => s.url === url || getBaseUrl(s.url) === baseUrl || getCanonicalMediaKey(s.url) === canonicalKey)) return true;
+    if (getCanonicalMediaKey(m.url) === canonicalKey || getBaseUrl(m.url) === baseUrl) return true;
+    if (m.variants && m.variants.some(v => v.url === url || getCanonicalMediaKey(v.url) === canonicalKey || getBaseUrl(v.url) === baseUrl)) return true;
+    if (m.audioRenditions && m.audioRenditions.some(a => a.url === url || getCanonicalMediaKey(a.url) === canonicalKey || getBaseUrl(a.url) === baseUrl)) return true;
+    if (m.subtitles && m.subtitles.some(s => s.url === url || getCanonicalMediaKey(s.url) === canonicalKey || getBaseUrl(s.url) === baseUrl)) return true;
     return false;
   });
   if (existingMatch) {
-    const reqHdrs = getCapturedRequestHeaders(url);
-    if (reqHdrs && !existingMatch.requestHeaders) {
-      existingMatch.requestHeaders = reqHdrs;
-      debouncedPersist(details.tabId);
+    let changed = false;
+    if (existingMatch.url !== url && getBaseUrl(existingMatch.url) === baseUrl) {
+      // Refresh token on existing item so it always holds the newest live query signature
+      existingMatch.url = url;
+      changed = true;
     }
+    const reqHdrs = getCapturedRequestHeaders(url);
+    if (reqHdrs) {
+      existingMatch.requestHeaders = reqHdrs;
+      changed = true;
+    }
+    if (changed) debouncedPersist(details.tabId);
     return;
   }
 
@@ -2041,14 +2040,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         const canonical = getCanonicalMediaKey(mediaUrl);
         const existingItem = Array.from(tabMedia.values()).find(m => {
-          if (m.url === mediaUrl || getBaseUrl(m.url) === getBaseUrl(mediaUrl) || getCanonicalMediaKey(m.url) === canonical) return true;
+          if (m.url === mediaUrl || getCanonicalMediaKey(m.url) === canonical) return true;
           if (m.variants?.some(v => v.url === mediaUrl || getCanonicalMediaKey(v.url) === canonical)) return true;
           if (m.audioRenditions?.some(a => a.url === mediaUrl || getCanonicalMediaKey(a.url) === canonical)) return true;
-          // Suppress DOM stub if a parsed manifest or verified direct video already owns this host
+          // Suppress DOM stub if exact same manifest host & pathname already registered as parsed HLS/DASH
           try {
-            const mHost = new URL(m.url).hostname;
-            const uHost = new URL(mediaUrl).hostname;
-            if (mHost === uHost && (m.streamType === 'hls' || m.streamType === 'dash' || (m.contentLength > 0 && m.url === mediaUrl))) return true;
+            const mu = new URL(m.url);
+            const uu = new URL(mediaUrl);
+            if (mu.hostname === uu.hostname && mu.pathname === uu.pathname && (m.streamType === 'hls' || m.streamType === 'dash')) return true;
           } catch (_) {}
           return false;
         });
@@ -2755,7 +2754,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const referer = item.referer || null;
         const selectedVariant = item.variants?.[qualityIndex] || item.variants?.[0] || null;
         const selectedAudio = item.audioRenditions?.[audioIndex] || item.audioRenditions?.[0] || null;
-        const involvedUrls = [item.url, selectedVariant?.url || selectedVariant?.uri, selectedAudio?.url || selectedAudio?.uri].filter(Boolean);
+        const involvedUrls = [
+          item.url,
+          selectedVariant?.url || selectedVariant?.uri,
+          selectedVariant?.initUrl,
+          selectedVariant?.segments?.[0]?.url || selectedVariant?.segments?.[0],
+          selectedAudio?.url || selectedAudio?.uri,
+          selectedAudio?.initUrl,
+          selectedAudio?.segments?.[0]?.url || selectedAudio?.segments?.[0]
+        ].filter(Boolean);
         const capturedHeaders = item.requestHeaders || getCapturedRequestHeaders(item.url);
 
         if (referer || capturedHeaders) {
@@ -2902,13 +2909,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const qualityIndex = options?.qualityIndex !== undefined ? parseInt(options.qualityIndex) : 0;
       const audioIndex = options?.audioIndex !== undefined ? parseInt(options.audioIndex) : 0;
       
-      const selectedVariant = item?.variants?.[qualityIndex];
+      const selectedVariant = item?.variants?.[qualityIndex] || item?.variants?.[0];
       if (selectedVariant?.url) involvedUrls.push(selectedVariant.url);
-      const selectedAudio = item?.audioRenditions?.[audioIndex];
+      if (selectedVariant?.initUrl) involvedUrls.push(selectedVariant.initUrl);
+      if (selectedVariant?.segments?.[0]) {
+        const s0 = selectedVariant.segments[0];
+        involvedUrls.push(typeof s0 === 'string' ? s0 : s0?.url);
+      }
+      const selectedAudio = item?.audioRenditions?.[audioIndex] || item?.audioRenditions?.[0];
       if (selectedAudio?.url) involvedUrls.push(selectedAudio.url);
+      if (selectedAudio?.initUrl) involvedUrls.push(selectedAudio.initUrl);
+      if (selectedAudio?.segments?.[0]) {
+        const a0 = selectedAudio.segments[0];
+        involvedUrls.push(typeof a0 === 'string' ? a0 : a0?.url);
+      }
+      if (Array.isArray(item?.variants)) {
+        for (const v of item.variants) {
+          if (v?.url) involvedUrls.push(v.url);
+          if (v?.initUrl) involvedUrls.push(v.initUrl);
+        }
+      }
 
-      if (referer || item?.requestHeaders) {
-        await setDownloadHeadersRule(item?.url || selectedVariant?.url, referer, involvedUrls, item?.requestHeaders || getCapturedRequestHeaders(item?.url));
+      const isYouTubeEarly = item?.source === 'youtube' || (item?.url && (item.url.includes('youtube.com') || item.url.includes('googlevideo.com')));
+      if (!isYouTubeEarly && (referer || item?.requestHeaders)) {
+        await setDownloadHeadersRule(item?.url || selectedVariant?.url, referer, involvedUrls.filter(Boolean), item?.requestHeaders || getCapturedRequestHeaders(item?.url));
       }
 
       // Check if any card on this tab or any tab already has segments for variant
@@ -3695,36 +3719,27 @@ async function fetchManifest(url, referer = null, capturedHeaders = null) {
 
 // ─── Declarative Net Request Header Rules (Session-Scoped) ──────────
 let dnrTaskCounter = 0;
-const ALLOWED_CAPTURED_HEADERS = new Set([
-  'authorization',
-  'cookie',
-  'origin',
-  'referer',
-  'user-agent',
-  'accept-language',
-  'x-playback-session-id',
-  'x-requested-with'
-]);
 
 function buildDnrModifyHeaders(referer, capturedHeaders) {
   const map = new Map();
-  if (Array.isArray(capturedHeaders)) {
-    for (const h of capturedHeaders) {
-      const lower = (h.name || '').toLowerCase();
-      if (!lower || h.value == null) continue;
-      if (ALLOWED_CAPTURED_HEADERS.has(lower) || lower.startsWith('x-')) {
-        map.set(lower, { header: h.name, operation: 'set', value: String(h.value) });
-      }
-    }
-  }
+  // Referer and Origin are the core headers needed by CDN segment endpoints;
+  // do NOT inject Cookie or arbitrary cross-domain X-* headers onto third-party CDN hosts,
+  // as that causes HTTP 403 rejections and MV3 DNR rule errors.
   if (referer) {
     let origin = referer;
     try { origin = new URL(referer).origin; } catch (_) {}
-    if (!map.has('referer')) {
-      map.set('referer', { header: 'Referer', operation: 'set', value: referer });
-    }
-    if (!map.has('origin') && origin.startsWith('http')) {
+    map.set('referer', { header: 'Referer', operation: 'set', value: referer });
+    if (origin.startsWith('http')) {
       map.set('origin', { header: 'Origin', operation: 'set', value: origin });
+    }
+  }
+  if (Array.isArray(capturedHeaders)) {
+    for (const h of capturedHeaders) {
+      const lower = (h.name || '').toLowerCase();
+      if (!h.value) continue;
+      if (lower === 'referer' || lower === 'origin' || lower === 'authorization') {
+        map.set(lower, { header: h.name, operation: 'set', value: String(h.value) });
+      }
     }
   }
   return Array.from(map.values());
@@ -3762,6 +3777,8 @@ async function setDownloadHeadersRule(url, referer, extraUrls = [], capturedHead
     let ruleId = ruleBase;
     for (const domain of domains) {
       if (ruleId >= ruleBase + 20) break;
+      // Match all extension/fetch requests for this CDN domain without tabIds:-1 restriction,
+      // restoring pre-regression Hotstar/Akamai CDN compatibility.
       rules.push({
         id: ruleId++,
         priority: 1,
@@ -3771,7 +3788,6 @@ async function setDownloadHeadersRule(url, referer, extraUrls = [], capturedHead
         },
         condition: {
           urlFilter: `||${domain}^`,
-          tabIds: [-1],
           resourceTypes: ['xmlhttprequest', 'media', 'other']
         }
       });
@@ -3954,20 +3970,21 @@ async function handleManifestDetected({ tabId, url, content, manifestType, pageU
     if (!url1 || !url2) return false;
     if (url1 === url2) return true;
     if (getCanonicalMediaKey(url1) === getCanonicalMediaKey(url2)) return true;
-    try {
-      const u1 = new URL(url1);
-      const u2 = new URL(url2);
-      if (u1.pathname === u2.pathname) return true;
-      return url1.includes(url2.split('?')[0]) || url2.includes(url1.split('?')[0]);
-    } catch {
-      return url1.includes(url2) || url2.includes(url1);
-    }
+    return getBaseUrl(url1) === getBaseUrl(url2);
   };
 
-  // Check if already registered and parsed (even from a different CDN with the same pathname)
+  // Check if already registered and parsed; refresh token URL if query changed on same origin+pathname
   const existing = Array.from(tabMedia.values()).find(m => isSamePlaylistEarly(m.url, url));
-  if (existing && existing.parsed && existing.variants?.length > 0) {
-    return;
+  if (existing) {
+    if (existing.url !== url && getBaseUrl(existing.url) === getBaseUrl(url)) {
+      existing.url = url;
+      const hdrs = getCapturedRequestHeaders(url);
+      if (hdrs) existing.requestHeaders = hdrs;
+      debouncedPersist(tabId);
+    }
+    if (existing.parsed && existing.variants?.length > 0) {
+      return;
+    }
   }
 
   const tabMeta = tabLastMeta.get(tabId);
@@ -4220,10 +4237,11 @@ function getCanonicalMediaKey(urlStr) {
   if (!urlStr || typeof urlStr !== 'string') return '';
   try {
     const u = new URL(urlStr);
+    // Preserve auth/signing params (token, sig, hdnea, hdnts, expires, hmac, policy)
+    // so valid tokenized URLs are never dropped as duplicates of expired/403 URLs!
     const ephemeralParams = new Set([
       'range', 'sq', 'rn', 'rbuf', 'bytestart', 'byteend',
-      'token', 'sig', 'signature', 'expires', 'expire', 'hdnts', 'hdnea',
-      'policy', 'key-pair-id', 'hmac', '_', 'ts', 't', 'cb', 'cachebust'
+      '_', 'ts', 't', 'cb', 'cachebust'
     ]);
     const cleanParams = new URLSearchParams();
     for (const [k, v] of u.searchParams.entries()) {
@@ -4239,8 +4257,8 @@ function getCanonicalMediaKey(urlStr) {
 }
 
 /**
- * VDH g1()/wA()/cD() parity: prune redundant child playlists, DOM element stubs,
- * and small progressive HTTP chunks on a tab once a master HLS or DASH stream is present.
+ * Prune only true redundant noise (child playlists owned by a master playlist and empty/sub-threshold DOM stubs)
+ * while preserving distinct tokenized manifests, alternate CDNs, and >= 500KB direct progressive downloads.
  */
 function pruneDuplicateTabMedia(tabId, anchorItem = null) {
   const tabMedia = mediaRegistry.get(tabId);
@@ -4252,30 +4270,36 @@ function pruneDuplicateTabMedia(tabId, anchorItem = null) {
   if (masters.length === 0) return;
 
   const childKeys = new Set();
-  const childPaths = new Set();
-  const masterHosts = new Set();
+  const childHostPaths = new Set();
 
   for (const master of masters) {
-    try { masterHosts.add(new URL(master.url).hostname); } catch (_) {}
     for (const v of (master.variants || [])) {
       if (!v?.url) continue;
       childKeys.add(getCanonicalMediaKey(v.url));
-      try { childPaths.add(new URL(v.url).pathname); } catch (_) {}
+      try {
+        const vu = new URL(v.url);
+        childHostPaths.add(vu.origin + vu.pathname);
+      } catch (_) {}
     }
     for (const a of (master.audioRenditions || [])) {
       const aUrl = a?.url || a?.uri;
       if (!aUrl) continue;
       childKeys.add(getCanonicalMediaKey(aUrl));
-      try { childPaths.add(new URL(aUrl).pathname); } catch (_) {}
+      try {
+        const au = new URL(aUrl);
+        childHostPaths.add(au.origin + au.pathname);
+      } catch (_) {}
     }
     for (const s of (master.subtitles || [])) {
       if (!s?.url) continue;
       childKeys.add(getCanonicalMediaKey(s.url));
-      try { childPaths.add(new URL(s.url).pathname); } catch (_) {}
+      try {
+        const su = new URL(s.url);
+        childHostPaths.add(su.origin + su.pathname);
+      } catch (_) {}
     }
   }
 
-  const hasDash = masters.some(m => m.streamType === 'dash');
   const masterIds = new Set(masters.map(m => m.id));
 
   for (const [mId, m] of tabMedia.entries()) {
@@ -4284,34 +4308,28 @@ function pruneDuplicateTabMedia(tabId, anchorItem = null) {
     if (anchorItem && mId === anchorItem.id && m.variants?.length > 0) continue;
 
     const mKey = getCanonicalMediaKey(m.url);
-    let mPath = '';
-    let mHost = '';
+    let mHostPath = '';
     try {
       const mu = new URL(m.url);
-      mPath = mu.pathname;
-      mHost = mu.hostname;
+      mHostPath = mu.origin + mu.pathname;
     } catch (_) {}
 
     // 1. Delete standalone child variant / audio rendition / subtitle cards owned by a master playlist
-    if (childKeys.has(mKey) || (mPath && childPaths.has(mPath))) {
+    if (childKeys.has(mKey) || (mHostPath && childHostPaths.has(mHostPath))) {
       tabMedia.delete(mId);
       continue;
     }
 
-    // 2. Delete DOM Element stubs when a parsed master stream owns the same CDN host or lacks real file size
-    if (m.source === 'dom' && (masterHosts.has(mHost) || !m.contentLength || m.contentLength < 5000000)) {
+    // 2. Delete DOM Element stubs without verified file size
+    if (m.source === 'dom' && (!m.contentLength || m.contentLength < MIN_VIDEO_LENGTH)) {
       tabMedia.delete(mId);
       continue;
     }
 
-    // 3. Delete small HTTP progressive media (<20MB on DASH/same-host, or <500KB/unknown) on adaptive tabs (VDH cD/wA)
+    // 3. Only drop tiny sub-500KB HTTP chunks (never drop real >= 500KB direct progressive fallback files)
     if (m.streamType === 'direct' && m.type !== 'subtitle') {
       const sz = m.contentLength || 0;
-      if (sz === 0 || sz < MIN_VIDEO_LENGTH) {
-        tabMedia.delete(mId);
-        continue;
-      }
-      if ((hasDash || masterHosts.has(mHost)) && sz < 20000000) {
+      if (sz > 0 && sz < MIN_VIDEO_LENGTH) {
         tabMedia.delete(mId);
         continue;
       }

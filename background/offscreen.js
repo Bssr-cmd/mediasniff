@@ -139,12 +139,15 @@ class DownloadTask {
       } else {
         console.error('[MediaSniff Offscreen] Download error:', err);
         let msg = err?.message || String(err);
+        let extra = {};
         if (err?.name === 'NotReadableError' || /could not be read.*permission problems/i.test(msg)) {
-          msg = 'Browser Blob read failed (stream may exceed in-browser Blob/memory limits). Try "yt-dlp" or "Stream to Disk".';
-        } else if (err instanceof RangeError || /array buffer allocation failed|out of memory/i.test(msg)) {
-          msg = 'Stream is too large for in-browser memory muxing. Try "yt-dlp" or "Stream to Disk".';
+          msg = 'Stream exceeds browser Blob save limit (~2 GB). Click "Stream to Disk" on this card to save directly to disk.';
+          extra.errorType = 'STREAM_TOO_LARGE';
+        } else if (err instanceof RangeError || /array buffer allocation failed|out of memory|exceeds.*blob/i.test(msg)) {
+          msg = 'Stream is too large for in-browser Blob memory (~2 GB limit). Click "Stream to Disk" on this card instead.';
+          extra.errorType = 'STREAM_TOO_LARGE';
         }
-        this.reportStatus('failed', 'Error: ' + msg);
+        this.reportStatus('failed', 'Error: ' + msg, extra);
       }
     } finally {
       activeDownloads.delete(this.itemId);
@@ -191,13 +194,19 @@ class DownloadTask {
         candidates.push({ url, fetchOptions });
       };
 
+      const candIsWebm = (u) => Boolean(u && (
+        u.includes('mime=video%2Fwebm') || u.includes('mime=video/webm') ||
+        u.includes('mime=audio%2Fwebm') || u.includes('mime=audio/webm') ||
+        /[?&]itag=(?:249|250|251|242|243|244|247|248|271|278|302|303|308|313|315|335|336|337)(?:&|$)/.test(u)
+      ));
+
       try {
         try {
           const ytRes = await YouTubeDownloader.getDownloadUrl(targetWatchUrl, '1080', {
             preferMp4: true,
             hintVisitorData: this.item.visitorData || null
           });
-          if (ytRes?.audioUrl) {
+          if (ytRes?.audioUrl && !candIsWebm(ytRes.audioUrl)) {
             addAudioCand(ytRes.audioUrl, {
               userAgent: ytRes.clientUserAgent || null,
               origin: ytRes.clientOrigin || null,
@@ -213,7 +222,7 @@ class DownloadTask {
           }
         } catch (_) {}
 
-        const directAud = this._cleanGoogleVideoUrl(this.getBestDirectAudioUrl(false));
+        const directAud = this._cleanGoogleVideoUrl(this.getBestDirectAudioUrl(false, true));
         if (directAud) {
           addAudioCand(directAud, { origin: 'https://www.youtube.com', referer: 'https://www.youtube.com/' });
         }
@@ -548,24 +557,33 @@ class DownloadTask {
       // Ensure .mp4 extension
       finalFilename = finalFilename.replace(/\.[^.]+$/, '') + '.mp4';
     } else {
-      // fMP4/CMAF segments: init segment (ftyp+moov) + media segments
-      // (moof+mdat). Build a proper MP4 by concatenating init + segments
-      // through WASMMuxer for correct box-level assembly.
+      // fMP4/CMAF segments: use zero-copy Blob assembly without allocating giant contiguous ArrayBuffers
       this.reportProgress(92, 'Building MP4 container...', '');
       try {
-        let rawBuffer = Transmuxer.mergeToArrayBuffer(result.init, result.segments);
-        // Route through WASMMuxer which handles fMP4 box-level assembly
-        // properly (moov merging, track IDs, fragment ordering)
-        finalBlob = await WASMMuxer.mux(rawBuffer, null, (progress) => {
+        const res = FMP4ToMP4Converter.convertToBlob({ init: result.init, segments: result.segments }, null, (progress) => {
           const overall = Math.round(92 + progress * 0.06);
           this.reportProgress(overall, 'Building MP4 container...', '');
         });
-        rawBuffer = null;
+        result.segments.length = 0;
+        if (res.totalBytes > 1.9 * 1024 * 1024 * 1024) {
+          throw new RangeError('Output exceeds browser 2 GB Blob save limit');
+        }
+        finalBlob = res.blob;
       } catch (muxErr) {
-        console.warn('[MediaSniff Offscreen] WASMMuxer failed, using direct merge:', muxErr.message);
-        // Fallback: direct concatenation (init + segments) should still
-        // produce a playable fMP4 file for most players
-        finalBlob = Transmuxer.merge(result.init, result.segments);
+        if (muxErr instanceof RangeError || /exceeds.*blob/i.test(muxErr?.message || '')) {
+          throw muxErr;
+        }
+        console.warn('[MediaSniff Offscreen] Low-memory FMP4ToMP4Converter failed, falling back:', muxErr.message);
+        try {
+          let rawBuffer = Transmuxer.mergeToArrayBuffer(result.init, result.segments);
+          finalBlob = await WASMMuxer.mux(rawBuffer, null, (progress) => {
+            const overall = Math.round(92 + progress * 0.06);
+            this.reportProgress(overall, 'Building MP4 container...', '');
+          });
+          rawBuffer = null;
+        } catch (fallbackErr) {
+          finalBlob = Transmuxer.merge(result.init, result.segments);
+        }
       }
       // Ensure .mp4 extension
       if (!/\.mp4$/i.test(finalFilename)) {
@@ -692,10 +710,11 @@ class DownloadTask {
     }
     const videoDetectedFmt = Transmuxer.detectFormat(videoResult.init, videoResult.segments[0]);
     let videoBuffer = null;
-    if (videoDetectedFmt !== 'ts') {
-      videoBuffer = Transmuxer.mergeToArrayBuffer(videoResult.init, videoResult.segments);
-      videoResult = null;
-    }
+    // Keep fMP4 segment arrays unmerged to avoid multi-GB contiguous ArrayBuffer allocation
+    const videoIsFmp4Segments = videoDetectedFmt === 'mp4' && (
+      Boolean(videoResult.init) ||
+      (videoResult.segments[0] && WASMMuxer.parseBoxes(new Uint8Array(videoResult.segments[0])).some(b => b.type === 'moof'))
+    );
     // 2. Download audio
     this.reportProgress(40, 'Downloading audio...', '');
     let audioSegments = audioRendition?.segments;
@@ -860,6 +879,51 @@ class DownloadTask {
         return;
       }
 
+      if (videoIsFmp4Segments && (!audioRendition || isFmp4)) {
+        // Zero-copy fMP4+fMP4 Blob path: eliminates both videoBuffer and output ArrayBuffer giant allocations!
+        this.reportProgress(78, 'Muxing tracks (streaming MP4)...', '');
+        try {
+          const aInput = audioResult ? { init: audioResult.init, segments: audioResult.segments } : null;
+          const vInput = { init: videoResult.init, segments: videoResult.segments };
+          const conv = FMP4ToMP4Converter.convertToBlob(vInput, aInput, (progress) => {
+            const overall = Math.round(78 + progress * 0.17);
+            this.reportProgress(overall, 'Muxing tracks (streaming MP4)...', '');
+          });
+          videoResult.segments.length = 0;
+          if (audioResult?.segments) audioResult.segments.length = 0;
+          videoResult = null;
+          audioResult = null;
+
+          if (conv.totalBytes > 1.9 * 1024 * 1024 * 1024) {
+            throw new RangeError('Output exceeds browser 2 GB Blob save limit');
+          }
+
+          if (this.options.embedSub && this.item.subtitles?.length > 0) {
+            this.reportProgress(96, 'Downloading subtitle...', '');
+            const subUrl = this.item.subtitles[0].url;
+            const subResp = await fetch(subUrl, { signal: this.abortController.signal });
+            const subBlob = await subResp.blob();
+            const subName = this.options.filename.replace(/\.[^.]+$/, '') + '.' + (this.item.subtitles[0].format || 'vtt');
+            await this.triggerSave(subBlob, subName);
+          }
+
+          this.reportProgress(98, 'Saving video...', '');
+          const muxFilename = (this.options.filename || 'download.mp4').replace(/\.[^.]+$/, '') + '.mp4';
+          await this.triggerSave(conv.blob, muxFilename);
+          if (drmDetected) {
+            this.reportStatus('complete', 'Saved (DRM-encrypted stream — unplayable without DRM license)');
+          } else {
+            this.reportStatus('complete', 'Complete!');
+          }
+          return;
+        } catch (fmp4Err) {
+          if (fmp4Err instanceof RangeError || /exceeds.*blob/i.test(fmp4Err?.message || '')) {
+            throw fmp4Err;
+          }
+          console.warn('[MediaSniff Offscreen] Direct chunked fMP4 mux fallback to WASMMuxer:', fmp4Err.message);
+        }
+      }
+
       if (audioResult && audioResult.segments && audioResult.segments.length > 0) {
         audioBuffer = Transmuxer.mergeToArrayBuffer(audioResult.init, audioResult.segments);
       }
@@ -985,27 +1049,39 @@ class DownloadTask {
     return directVideo['default'] || null;
   }
 
-  getBestDirectAudioUrl(isWebm) {
+  _isWebmUrl(u) {
+    if (!u || typeof u !== 'string') return false;
+    return u.includes('mime=video%2Fwebm') || u.includes('mime=video/webm') ||
+      u.includes('mime=audio%2Fwebm') || u.includes('mime=audio/webm') ||
+      /[?&]itag=(?:249|250|251|242|243|244|247|248|271|278|302|303|308|313|315|335|336|337)(?:&|$)/.test(u);
+  }
+
+  getBestDirectAudioUrl(isWebm, strictContainer = false) {
     const directAudio = this.item.directAudioUrls || {};
     const itemAudio = this.item.audioUrl || this.item.audio || null;
 
     if (isWebm) {
       if (directAudio.webm) return directAudio.webm;
-      if (directAudio.default) return directAudio.default;
-      if (itemAudio) return itemAudio;
-      if (directAudio.mp4) return directAudio.mp4;
+      if (directAudio.default && this._isWebmUrl(directAudio.default)) return directAudio.default;
+      if (itemAudio && this._isWebmUrl(itemAudio)) return itemAudio;
+      if (!strictContainer) {
+        if (directAudio.default) return directAudio.default;
+        if (itemAudio) return itemAudio;
+        if (directAudio.mp4) return directAudio.mp4;
+      }
     } else {
-      // For MP4 video: prefer MP4/AAC audio, but fall back to WebM/Opus audio if that is all that was captured
       if (directAudio.mp4) return directAudio.mp4;
-      if (directAudio.default && !directAudio.default.includes('mime=audio%2Fwebm') && !directAudio.default.includes('mime=audio/webm') && !directAudio.default.includes('itag=251') && !directAudio.default.includes('itag=250') && !directAudio.default.includes('itag=249')) {
+      if (directAudio.default && !this._isWebmUrl(directAudio.default)) {
         return directAudio.default;
       }
-      if (itemAudio && !itemAudio.includes('mime=audio%2Fwebm') && !itemAudio.includes('mime=audio/webm') && !itemAudio.includes('itag=251') && !itemAudio.includes('itag=250') && !itemAudio.includes('itag=249')) {
+      if (itemAudio && !this._isWebmUrl(itemAudio)) {
         return itemAudio;
       }
-      if (directAudio.default) return directAudio.default;
-      if (itemAudio) return itemAudio;
-      if (directAudio.webm) return directAudio.webm;
+      if (!strictContainer) {
+        if (directAudio.default) return directAudio.default;
+        if (itemAudio) return itemAudio;
+        if (directAudio.webm) return directAudio.webm;
+      }
     }
 
     return null;
@@ -1053,6 +1129,10 @@ class DownloadTask {
     const pushCandidate = (cand) => {
       if (!cand || !cand.videoUrl) return;
       if (!cand.isCombined && !cand.audioUrl) return;
+      // Reject container mismatch upfront (MP4 video + WebM audio fails in browser WASM muxer)
+      if (!cand.isCombined && !cand.isHlsManifest && !this._isWebmUrl(cand.videoUrl) && this._isWebmUrl(cand.audioUrl)) {
+        return;
+      }
       const key = `${cand.videoUrl}||${cand.audioUrl || ''}`;
       if (seenPairs.has(key)) return;
       seenPairs.add(key);
@@ -1123,8 +1203,8 @@ class DownloadTask {
       {
         const rawDirectVid = this.getBestDirectVideoUrl(requestedQuality) || this.item.videoUrl || null;
         const videoUrl = this._cleanGoogleVideoUrl(rawDirectVid);
-        const isWebm = (videoUrl && (videoUrl.includes('mime=video%2Fwebm') || videoUrl.includes('mime=video/webm'))) || (this.item.mimeType && this.item.mimeType.includes('webm'));
-        const audioUrl = this._cleanGoogleVideoUrl(this.getBestDirectAudioUrl(isWebm));
+        const isWebm = this._isWebmUrl(videoUrl) || (this.item.mimeType && this.item.mimeType.includes('webm'));
+        const audioUrl = this._cleanGoogleVideoUrl(this.getBestDirectAudioUrl(isWebm, true));
         if (videoUrl && audioUrl) {
           pushCandidate({
             source: 'direct_captured',
@@ -1224,35 +1304,50 @@ class DownloadTask {
           this._resolvedVideoStreams = videoStreams;
           this._resolvedAudioStreams = audioStreams;
 
+          const mp4AudioStream = audioStreams.find(a => (a.mimeType?.includes('mp4') || a.mimeType?.includes('aac')) && a.resolvedUrl) || null;
+          const webmAudioStream = audioStreams.find(a => (a.mimeType?.includes('webm') || a.mimeType?.includes('opus')) && a.resolvedUrl) || null;
+          const fallbackMp4Aud = this._cleanGoogleVideoUrl(this.getBestDirectAudioUrl(false, true));
+          const fallbackWebmAud = this._cleanGoogleVideoUrl(this.getBestDirectAudioUrl(true, true));
+
           const mp4Pool = videoStreams.filter(f => f.mimeType?.includes('video/mp4'));
-          const pool = mp4Pool.length > 0 ? mp4Pool : videoStreams;
-          const bestVideo = pool.find(f => (f.height || 0) <= targetHeight) || pool[0];
-          if (bestVideo && audioStreams.length > 0) {
-            const isWebmVid = bestVideo.mimeType?.includes('webm');
-            const matchedAudio = isWebmVid
-              ? audioStreams.find(a => (a.mimeType?.includes('webm') || a.mimeType?.includes('opus')) && a.resolvedUrl)
-              : (audioStreams.find(a => a.mimeType?.includes('mp4') && a.resolvedUrl) || audioStreams.find(a => a.mimeType?.includes('aac') && a.resolvedUrl));
-            const fallbackAudio = matchedAudio?.resolvedUrl || this._cleanGoogleVideoUrl(this.getBestDirectAudioUrl(isWebmVid));
-            if (fallbackAudio) {
-              pushCandidate({
-                source: 'raw_adaptive',
-                videoUrl: bestVideo.resolvedUrl,
-                audioUrl: fallbackAudio,
-                isCombined: false,
-                filename: this.options.filename || null,
-                fetchOptions: {
-                  origin: 'https://www.youtube.com',
-                  referer: 'https://www.youtube.com/',
-                }
-              });
-            }
+          const webmPool = videoStreams.filter(f => f.mimeType?.includes('video/webm'));
+
+          // Push strictly container-matched MP4+M4A candidate first
+          if (mp4Pool.length > 0 && (mp4AudioStream?.resolvedUrl || fallbackMp4Aud)) {
+            const bestMp4 = mp4Pool.find(f => (f.height || 0) <= targetHeight) || mp4Pool[0];
+            pushCandidate({
+              source: 'raw_adaptive',
+              videoUrl: bestMp4.resolvedUrl,
+              audioUrl: mp4AudioStream?.resolvedUrl || fallbackMp4Aud,
+              isCombined: false,
+              filename: this.options.filename || null,
+              fetchOptions: {
+                origin: 'https://www.youtube.com',
+                referer: 'https://www.youtube.com/',
+              }
+            });
+          }
+          // Defer WebM+WebM adaptive candidate until after combined MP4 check
+          if (webmPool.length > 0 && (webmAudioStream?.resolvedUrl || fallbackWebmAud)) {
+            const bestWebm = webmPool.find(f => (f.height || 0) <= targetHeight) || webmPool[0];
+            this._pendingWebmCand = {
+              source: 'raw_adaptive_webm',
+              videoUrl: bestWebm.resolvedUrl,
+              audioUrl: webmAudioStream?.resolvedUrl || fallbackWebmAud,
+              isCombined: false,
+              filename: this.options.filename || null,
+              fetchOptions: {
+                origin: 'https://www.youtube.com',
+                referer: 'https://www.youtube.com/',
+              }
+            };
           }
         } catch (err) {
           console.warn('[MediaSniff Offscreen] Direct resolution from memory registry failed:', err.message);
         }
       }
 
-      // ─── Candidate 4: Direct combined format fallback from rawFormats ───
+      // ─── Candidate 4: Direct combined MP4 format fallback from rawFormats ───
       if (this.item.rawFormats?.length > 0) {
         const directCombined = this.item.rawFormats.find(f => f.url && !f.signatureCipher && !f.cipher);
         if (directCombined?.url) {
@@ -1268,6 +1363,10 @@ class DownloadTask {
             }
           });
         }
+      }
+      if (this._pendingWebmCand) {
+        pushCandidate(this._pendingWebmCand);
+        this._pendingWebmCand = null;
       }
 
       console.log('[YT RESOLVED CANDIDATES]', candidates.map(c => ({ source: c.source, isCombined: c.isCombined })));
@@ -1569,14 +1668,15 @@ class DownloadTask {
       speedLabel
     });
   }
-  reportStatus(status, statusLabel) {
+  reportStatus(status, statusLabel, extra = {}) {
     chrome.runtime.sendMessage({
       type: 'BACKGROUND_DOWNLOAD_PROGRESS',
       itemId: this.itemId,
       status,
       percent: status === 'complete' ? 100 : 0,
       statusLabel,
-      speedLabel: ''
+      speedLabel: '',
+      ...extra
     });
   }
 }
