@@ -332,22 +332,57 @@ const storageInitPromise = (async () => {
 const activeDownloads = new Map(); // itemId -> taskState
 let offscreenCreating = null;
 async function ensureOffscreen() {
-  if (await chrome.offscreen.hasDocument()) return;
-
-  if (offscreenCreating) {
-    await offscreenCreating;
-    return;
+  if (!(await chrome.offscreen.hasDocument())) {
+    if (offscreenCreating) {
+      await offscreenCreating;
+    } else {
+      try {
+        offscreenCreating = chrome.offscreen.createDocument({
+          url: 'background/offscreen.html',
+          reasons: ['BLOBS'],
+          justification: 'Media downloading, stream multiplexing, and assembling'
+        });
+        await offscreenCreating;
+      } finally {
+        offscreenCreating = null;
+      }
+    }
   }
 
-  try {
-    offscreenCreating = chrome.offscreen.createDocument({
-      url: 'background/offscreen.html',
-      reasons: ['BLOBS'],
-      justification: 'Media downloading, stream multiplexing, and assembling'
+  // Verify offscreen ES modules finished loading and listener is attached
+  for (let i = 0; i < 25; i++) {
+    try {
+      const pong = await new Promise((resolve) => {
+        chrome.runtime.sendMessage({ type: 'PING_OFFSCREEN' }, (resp) => {
+          if (chrome.runtime.lastError) resolve(null);
+          else resolve(resp);
+        });
+      });
+      if (pong?.ready) return;
+    } catch (_) {}
+    await new Promise(r => setTimeout(r, 40));
+  }
+}
+
+async function dispatchToOffscreen(payload) {
+  await ensureOffscreen();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const ack = await new Promise((resolve) => {
+      chrome.runtime.sendMessage(payload, (resp) => {
+        if (chrome.runtime.lastError) {
+          resolve({ error: chrome.runtime.lastError.message });
+        } else {
+          resolve(resp || { received: true });
+        }
+      });
     });
-    await offscreenCreating;
-  } finally {
-    offscreenCreating = null;
+    if (ack?.received) return;
+    if (attempt < 3) {
+      await new Promise(r => setTimeout(r, 100 * (attempt + 1)));
+      await ensureOffscreen();
+    } else if (ack?.error) {
+      throw new Error(ack.error);
+    }
   }
 }
 // ─── Media Detection Patterns ───────────────────────────────────────
@@ -433,15 +468,43 @@ function registerDownloadFilename(url, filename) {
   return clean;
 }
 
+function toAsciiFallbackFilename(filename) {
+  const m = String(filename || '').match(/(\.[a-z0-9]{2,5})$/i);
+  const ext = m ? m[1].toLowerCase() : '.mp4';
+  const rawStem = m ? String(filename).slice(0, -m[1].length) : String(filename || '');
+  let ascii = rawStem
+    .replace(/[^A-Za-z0-9 \-().]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[\s.]+|[\s.]+$/g, '');
+  if (ascii.length > 80) ascii = ascii.slice(0, 80).trim();
+  if (!ascii) ascii = `MediaSniff_${Date.now()}`;
+  return `${ascii}${ext}`;
+}
+
 function downloadWithFilename(dlOptions, callback) {
   const cleanName = registerDownloadFilename(dlOptions.url, dlOptions.filename);
   const opts = { ...dlOptions, filename: cleanName, conflictAction: dlOptions.conflictAction || 'uniquify' };
   chrome.downloads.download(opts, (downloadId) => {
+    const errMsg = chrome.runtime.lastError?.message || '';
+    if (!downloadId && /invalid filename/i.test(errMsg)) {
+      const asciiName = registerDownloadFilename(dlOptions.url, toAsciiFallbackFilename(cleanName));
+      chrome.downloads.download({ ...opts, filename: asciiName }, (retryId) => {
+        const retryErr = retryId ? null : (chrome.runtime.lastError?.message || 'Invalid filename');
+        if (retryId && asciiName) {
+          pendingDownloadFilenames.set(retryId, asciiName);
+          setTimeout(() => pendingDownloadFilenames.delete(retryId), 120000);
+        }
+        if (callback) callback(retryId, retryErr);
+      });
+      return;
+    }
+    const finalErr = downloadId ? null : (errMsg || 'Download failed');
     if (downloadId && cleanName) {
       pendingDownloadFilenames.set(downloadId, cleanName);
       setTimeout(() => pendingDownloadFilenames.delete(downloadId), 120000);
     }
-    if (callback) callback(downloadId);
+    if (callback) callback(downloadId, finalErr);
   });
 }
 
@@ -2666,8 +2729,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       url: message.url,
       filename: saveFilename,
       saveAs: false
-    }, (downloadId) => {
-      if (chrome.runtime.lastError) {
+    }, (downloadId, errMsg) => {
+      if (!downloadId && errMsg) {
+        sendResponse({ success: false, error: errMsg });
+      } else if (!downloadId && chrome.runtime.lastError) {
         sendResponse({ success: false, error: chrome.runtime.lastError.message });
       } else {
         sendResponse({ success: true, downloadId });
@@ -3084,9 +3149,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         fallbackTracker.add(itemId);
         console.warn(`[MediaSniff] Triggering in-browser fallback (${fallbackType}) for ${itemId}: ${reason}`);
         try {
-          await ensureOffscreen();
-          await new Promise(r => setTimeout(r, 200));
-          chrome.runtime.sendMessage({
+          await dispatchToOffscreen({
             type: 'START_BACKGROUND_DOWNLOAD',
             itemId,
             item,
@@ -3119,7 +3182,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       );
 
       if ((isYouTube && !options?.forceMux) || isAuthStream || isYtDlp) {
-        const isNativeAvailable = await nativeBridge.connect();
+        const isNativeAvailable = (downloadType === 'ytdlp' || downloadType === 'native_stream')
+          ? await nativeBridge.connect()
+          : await nativeBridge.ping();
 
         if (isNativeAvailable) {
           let targetUrl = item.streamType === 'direct' ? item.url : (item.masterUrl || item.url || item.pageUrl);
@@ -3205,13 +3270,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       // 3. Public / Simple HLS/DASH or Native Fallback:
       //    → existing browser/WASM path
-      await ensureOffscreen();
-      await new Promise(r => setTimeout(r, 200));
       const offscreenType = (downloadType === 'audio' || options?.audioOnly)
         ? 'audio'
         : (isYouTube ? 'youtube' : downloadType);
       console.log('[MediaSniff SW] Dispatching START_BACKGROUND_DOWNLOAD to offscreen:', { itemId, downloadType: offscreenType, options });
-      chrome.runtime.sendMessage({
+      await dispatchToOffscreen({
         type: 'START_BACKGROUND_DOWNLOAD',
         itemId, item, downloadType: offscreenType, options
       });
@@ -4381,8 +4444,13 @@ function sanitizeFilename(rawName, fallbackExt = '') {
     return fallbackExt ? `download${fallbackExt.startsWith('.') ? fallbackExt : '.' + fallbackExt}` : null;
   }
 
+  // Strip unpaired UTF-16 surrogates & invisible/bidi chars before NFC normalization
+  const cleanedRaw = rawName
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '')
+    .replace(/[\x00-\x1f\x7f-\x9f\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\uFFF0-\uFFFF]/g, '');
+
   // Trim whitespace and trailing dots from input, normalize Unicode NFC (VDH Wt parity)
-  const raw = rawName.normalize('NFC').trim().replace(/^[\s.]+|[\s.]+$/g, '');
+  const raw = cleanedRaw.normalize('NFC').trim().replace(/^[\s.]+|[\s.]+$/g, '');
   if (!raw) {
     return fallbackExt ? `download${fallbackExt.startsWith('.') ? fallbackExt : '.' + fallbackExt}` : null;
   }
@@ -4405,7 +4473,7 @@ function sanitizeFilename(rawName, fallbackExt = '') {
   let cleanStem = stem
     .replace(/_/g, ' ')
     .replace(/&/g, 'and')
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
+    .replace(/[<>:"/\\|?*\x00-\x1f\x7f-\x9f]/g, '')
     .replace(/\.{2,}/g, ' ')
     .replace(/\s+\./g, '.')
     .replace(/\.\s+/g, ' ')
@@ -4417,8 +4485,10 @@ function sanitizeFilename(rawName, fallbackExt = '') {
     cleanStem = cleanStem ? `${cleanStem}_media` : 'download';
   }
 
-  if (cleanStem.length > 120) {
-    cleanStem = cleanStem.slice(0, 120).replace(/[\s.]+$/, '');
+  // Slice by Unicode code points so surrogate pairs (emojis) are never split in half
+  const stemChars = Array.from(cleanStem);
+  if (stemChars.length > 120) {
+    cleanStem = stemChars.slice(0, 120).join('').replace(/^[\s.]+|[\s.]+$/g, '');
   }
 
   if (!cleanStem) {

@@ -885,12 +885,14 @@ function getSmartName(item) {
     name = name.replace(new RegExp(`\\s*[(_-]*${qualEscaped}[)]*\\s*$`, 'i'), '');
   }
 
-  // Clean name: normalize NFC Unicode, replace slashes/underscores with spaces, remove illegal filesystem chars
+  // Clean name: strip unpaired surrogates & invisible/bidi chars, normalize NFC, remove illegal filesystem chars
   name = String(name)
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '')
+    .replace(/[\x00-\x1f\x7f-\x9f\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\uFFF0-\uFFFF]/g, '')
     .normalize('NFC')
     .replace(/[/\\_]+/g, ' ')
     .replace(/&/g, 'and')
-    .replace(/[<>:"|?*\x00-\x1f]/g, '')
+    .replace(/[<>:"|?*]/g, '')
     .replace(/\.{2,}/g, ' ')
     .replace(/\s+\./g, '.')
     .replace(/\.\s+/g, ' ')
@@ -905,8 +907,10 @@ function getSmartName(item) {
 
   const suffix = quality ? ` (${quality})` : '';
   const totalExtLen = suffix.length + ext.length;
-  if (name.length + totalExtLen > 80) {
-    name = name.substring(0, 80 - totalExtLen).replace(/^[\s.]+|[\s.]+$/g, '');
+  const maxNameChars = Math.max(12, 80 - totalExtLen);
+  const nameChars = Array.from(name);
+  if (nameChars.length > maxNameChars) {
+    name = nameChars.slice(0, maxNameChars).join('').replace(/^[\s.]+|[\s.]+$/g, '');
   }
 
   return sanitizeFilename(`${name}${suffix}${ext}`, ext);
@@ -1320,8 +1324,13 @@ function sanitizeFilename(rawName, fallbackExt = '.mp4') {
     return fallbackExt ? `download${fallbackExt.startsWith('.') ? fallbackExt : '.' + fallbackExt}` : 'download.mp4';
   }
 
+  // Strip unpaired UTF-16 surrogates & invisible/bidi chars before NFC normalization
+  const cleanedRaw = rawName
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '')
+    .replace(/[\x00-\x1f\x7f-\x9f\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\uFFF0-\uFFFF]/g, '');
+
   // Trim whitespace and trailing dots from input
-  const raw = rawName.trim().replace(/^[\s.]+|[\s.]+$/g, '');
+  const raw = cleanedRaw.normalize('NFC').trim().replace(/^[\s.]+|[\s.]+$/g, '');
   if (!raw) {
     return fallbackExt ? `download${fallbackExt.startsWith('.') ? fallbackExt : '.' + fallbackExt}` : 'download.mp4';
   }
@@ -1344,7 +1353,7 @@ function sanitizeFilename(rawName, fallbackExt = '.mp4') {
   let cleanStem = stem
     .replace(/_/g, ' ')
     .replace(/&/g, 'and')
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
+    .replace(/[<>:"/\\|?*\x00-\x1f\x7f-\x9f]/g, '')
     .replace(/\.{2,}/g, ' ')
     .replace(/\s+\./g, '.')
     .replace(/\.\s+/g, ' ')
@@ -1356,8 +1365,10 @@ function sanitizeFilename(rawName, fallbackExt = '.mp4') {
     cleanStem = cleanStem ? `${cleanStem}_media` : 'download';
   }
 
-  if (cleanStem.length > 120) {
-    cleanStem = cleanStem.slice(0, 120).replace(/[\s.]+$/, '');
+  // Slice by Unicode code points so surrogate pairs (emojis) are never split in half
+  const stemChars = Array.from(cleanStem);
+  if (stemChars.length > 120) {
+    cleanStem = stemChars.slice(0, 120).join('').replace(/^[\s.]+|[\s.]+$/g, '');
   }
 
   if (!cleanStem) {
