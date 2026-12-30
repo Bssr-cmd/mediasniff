@@ -43,6 +43,7 @@ class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
     private var suppressClipboardUntilStop = false
     private var taskGuardBound = false
+    private var resumeMediaOnForeground = false
 
     private val taskGuardConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) = Unit
@@ -76,7 +77,7 @@ class MainActivity : ComponentActivity() {
                 MainScreen(
                     viewModel = viewModel,
                     initialTab = if (sharedUrl != null) 1 else 0,
-                    onMoveToBackground = { moveTaskToBack(true) },
+                    onMoveToBackground = { moveToBackgroundSmoothly() },
                     onFullscreenChanged = { videoFs, siteFs, zoomFill -> applyFullscreenWindowState(videoFs, siteFs, zoomFill) }
                 )
             }
@@ -86,7 +87,29 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         BackgroundPlaybackService.stop(this)
+        viewModel.notifyActivityResumed()
         viewModel.resumePendingInstallIfReady(this)
+        if (resumeMediaOnForeground) {
+            resumeMediaOnForeground = false
+            Handler(Looper.getMainLooper()).postDelayed({
+                SnifferWebViewFactory.activeMediaHolder?.resumeFromAppBackground(forceResume = true)
+            }, 150L)
+        }
+    }
+
+    private fun moveToBackgroundSmoothly() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(
+                OVERRIDE_TRANSITION_CLOSE,
+                R.anim.smooth_to_bg_enter,
+                R.anim.smooth_to_bg_exit
+            )
+            moveTaskToBack(true)
+        } else {
+            moveTaskToBack(true)
+            @Suppress("DEPRECATION")
+            overridePendingTransition(R.anim.smooth_to_bg_enter, R.anim.smooth_to_bg_exit)
+        }
     }
 
     override fun onStart() {
@@ -107,15 +130,20 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        if (!isChangingConfigurations &&
-            viewModel.isBackgroundPlayAllowedNow() &&
-            (viewModel.isMediaPlaying.value || viewModel.manualBackgroundPlayActive.value)
-        ) {
-            viewModel.markBackgroundTransition()
-            BackgroundPlaybackService.start(
-                this,
-                viewModel.playingTitle.value ?: "YouTube / Media Playback"
-            )
+        if (!isChangingConfigurations) {
+            if (viewModel.isBackgroundPlayAllowedNow() &&
+                (viewModel.isMediaPlaying.value || viewModel.manualBackgroundPlayActive.value)
+            ) {
+                resumeMediaOnForeground = false
+                viewModel.markBackgroundTransition()
+                BackgroundPlaybackService.start(
+                    this,
+                    viewModel.playingTitle.value ?: "YouTube / Media Playback"
+                )
+            } else if (!viewModel.isBackgroundPlayAllowedNow() && viewModel.isMediaPlaying.value) {
+                resumeMediaOnForeground = true
+                SnifferWebViewFactory.activeMediaHolder?.pauseForAppBackground()
+            }
         }
     }
 
@@ -124,6 +152,9 @@ class MainActivity : ComponentActivity() {
         suppressClipboardUntilStop = false
         val keepPlaying = viewModel.isBackgroundPlayAllowedNow() &&
             (viewModel.isMediaPlaying.value || viewModel.manualBackgroundPlayActive.value)
+        if (!isChangingConfigurations && !keepPlaying && viewModel.isMediaPlaying.value) {
+            resumeMediaOnForeground = true
+        }
         SnifferWebViewFactory.onAppForegroundChanged(
             inForeground = false,
             keepMediaAlive = keepPlaying

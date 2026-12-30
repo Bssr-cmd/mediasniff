@@ -7,6 +7,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -16,7 +19,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import net.mediasniff.android.MainActivity
 import net.mediasniff.android.MediaSniffApp
 import net.mediasniff.android.R
@@ -42,6 +47,11 @@ class DownloadService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val activeJobIds = ConcurrentHashMap.newKeySet<String>()
+    private val scheduleLock = Any()
+
+    @Volatile private var maxConcurrentDownloads: Int = 2
+    @Volatile private var wifiOnlyDownloads: Boolean = false
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private lateinit var app: MediaSniffApp
     private lateinit var notificationManager: NotificationManager
@@ -51,6 +61,30 @@ class DownloadService : Service() {
         super.onCreate()
         app = application as MediaSniffApp
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val initialSettings = runCatching { runBlocking { app.preferences.settings.first() } }.getOrNull()
+        if (initialSettings != null) {
+            maxConcurrentDownloads = initialSettings.maxConcurrentDownloads.coerceIn(1, 5)
+            wifiOnlyDownloads = initialSettings.wifiOnlyDownloads
+        }
+        serviceScope.launch {
+            app.preferences.settings.collect { s ->
+                maxConcurrentDownloads = s.maxConcurrentDownloads.coerceIn(1, 5)
+                wifiOnlyDownloads = s.wifiOnlyDownloads
+                scheduleQueuedTasks()
+            }
+        }
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return@runCatching
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = scheduleQueuedTasks()
+                override fun onLost(network: Network) = scheduleQueuedTasks()
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    scheduleQueuedTasks()
+                }
+            }
+            networkCallback = cb
+            cm.registerDefaultNetworkCallback(cb)
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -58,20 +92,11 @@ class DownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         promoteToForeground()
         when (intent?.action) {
-            ACTION_START -> {
-                val jobId = intent.getStringExtra(EXTRA_JOB_ID)
-                val task = if (jobId != null) app.registry.consumePendingTask(jobId) else null
-                if (jobId != null && task != null) {
-                    activeJobIds.add(jobId)
-                    notificationManager.notify(FOREGROUND_ID, buildSummaryNotification(activeJobIds.size))
-                    startTask(task)
-                } else {
-                    refreshForegroundOrStop()
-                }
-            }
+            ACTION_START -> scheduleQueuedTasks()
             ACTION_CANCEL -> {
                 val jobId = intent.getStringExtra(EXTRA_JOB_ID)
                 if (jobId != null) {
+                    app.registry.consumePendingTask(jobId)
                     cancelFlags[jobId]?.set(true)
                     app.downloadEngine.cancel(jobId)
                     app.directDownloader.cancel(jobId)
@@ -84,11 +109,43 @@ class DownloadService : Service() {
                         errorType = ErrorType.CANCELLED
                     )
                 }
-                refreshForegroundOrStop()
+                scheduleQueuedTasks()
             }
-            else -> refreshForegroundOrStop()
+            else -> scheduleQueuedTasks()
         }
         return START_NOT_STICKY
+    }
+
+    private fun isUnmeteredWifiConnected(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+
+    private fun scheduleQueuedTasks() {
+        synchronized(scheduleLock) {
+            val queuedIds = app.registry.queuedPendingIds()
+            val wifiBlocked = wifiOnlyDownloads && !isUnmeteredWifiConnected()
+            if (wifiBlocked) {
+                queuedIds.forEach { qid ->
+                    app.registry.updateTask(qid, status = DownloadStatus.QUEUED, statusLine = "Waiting for Wi-Fi...")
+                }
+            } else {
+                val limit = maxConcurrentDownloads.coerceIn(1, 5)
+                while (activeJobIds.size < limit) {
+                    val nextTask = app.registry.pollNextPendingTask() ?: break
+                    activeJobIds.add(nextTask.id)
+                    startTask(nextTask)
+                }
+                app.registry.queuedPendingIds().forEach { qid ->
+                    app.registry.updateTask(qid, status = DownloadStatus.QUEUED, statusLine = "Queued (waiting for slot)...")
+                }
+            }
+            refreshForegroundOrStop()
+        }
     }
 
     private fun notifIdForJob(jobId: String): Int {
@@ -97,14 +154,17 @@ class DownloadService : Service() {
     }
 
     private fun refreshForegroundOrStop() {
-        isDownloadingActive = activeJobIds.isNotEmpty()
-        if (activeJobIds.isEmpty()) {
+        val queuedCount = app.registry.queuedPendingIds().size
+        val activeCount = activeJobIds.size
+        isDownloadingActive = activeCount > 0 || queuedCount > 0
+        if (activeCount == 0 && queuedCount == 0) {
             releaseWakeLock()
             notificationManager.cancel(FOREGROUND_ID)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         } else {
-            notificationManager.notify(FOREGROUND_ID, buildSummaryNotification(activeJobIds.size))
+            val waitingWifi = wifiOnlyDownloads && !isUnmeteredWifiConnected() && queuedCount > 0
+            notificationManager.notify(FOREGROUND_ID, buildSummaryNotification(activeCount, queuedCount, waitingWifi))
         }
     }
 
@@ -186,6 +246,7 @@ class DownloadService : Service() {
                         errorType = ErrorType.CANCELLED
                     )
                 } else {
+                    android.util.Log.e("DownloadService", "Download failed [${task.engineMode}] ${task.url}: ${e.message}", e)
                     val classified = Protocol.classifyError(e.message, e)
                     val offerYtDlp = task.streamType == StreamType.INSTAGRAM &&
                         task.actionMode != DownloadActionMode.YTDLP &&
@@ -205,7 +266,7 @@ class DownloadService : Service() {
                 cancelFlags.remove(task.id)
                 activeJobIds.remove(task.id)
                 runCatching { workDir.deleteRecursively() }
-                refreshForegroundOrStop()
+                scheduleQueuedTasks()
             }
         }
     }
@@ -216,7 +277,31 @@ class DownloadService : Service() {
         cancelFlag: AtomicBoolean,
         onProgress: (Float, Long, String) -> Unit
     ): File {
-        val outExt = if (task.isAudioOnly) task.filename.substringAfterLast('.', "m4a") else "mp4"
+        val subtitleTracks = if (!task.isAudioOnly && task.selectedSubtitles.isNotEmpty() &&
+            task.actionMode != DownloadActionMode.YTDLP && task.engineMode != DownloadEngineMode.YTDLP
+        ) {
+            onProgress(1f, -1L, "Downloading captions...")
+            app.hlsDashEngine.downloadSubtitleFiles(
+                subtitles = task.selectedSubtitles,
+                headers = task.headers,
+                subDir = File(workDir, "subs"),
+                cancelFlag = cancelFlag
+            )
+        } else {
+            emptyList()
+        }
+
+        val wantsMkv = !task.isAudioOnly && (
+            task.embedMkv ||
+                task.selectedAudios.size > 1 ||
+                subtitleTracks.isNotEmpty() ||
+                task.filename.endsWith(".mkv", ignoreCase = true)
+            )
+        val outExt = when {
+            task.isAudioOnly -> task.filename.substringAfterLast('.', "m4a")
+            wantsMkv -> "mkv"
+            else -> "mp4"
+        }
         val muxOutFile = File(workDir, "final_output.$outExt")
 
         // Explicit yt-dlp mode ONLY (never auto-run yt-dlp without user permission)
@@ -227,7 +312,7 @@ class DownloadService : Service() {
         // On-device execution ONLY; if it fails, surface error & ask user permission before retrying with yt-dlp
         return when (task.engineMode) {
             DownloadEngineMode.ON_DEVICE_YOUTUBE -> {
-                app.youTubeEngine.download(task, workDir, muxOutFile, cancelFlag, onProgress)
+                app.youTubeEngine.download(task, workDir, muxOutFile, subtitleTracks, cancelFlag, onProgress)
             }
             DownloadEngineMode.ON_DEVICE_HLS_DASH -> {
                 val isDash = task.streamType == StreamType.DASH ||
@@ -243,7 +328,10 @@ class DownloadService : Service() {
                         audioExt = outExt,
                         cancelFlag = cancelFlag,
                         preloadedText = task.cachedManifestContent,
-                        audioTrackUrl = task.directAudioUrl
+                        audioTrackUrl = task.directAudioUrl,
+                        selectedAudios = task.selectedAudios,
+                        subtitleTracks = subtitleTracks,
+                        embedMkv = wantsMkv
                     ) { pct, msg -> onProgress(pct, -1L, msg) }
                 } else {
                     app.hlsDashEngine.downloadHlsStream(
@@ -258,7 +346,10 @@ class DownloadService : Service() {
                         cancelFlag = cancelFlag,
                         preloadedText = task.cachedManifestContent,
                         masterPlaylistUrl = task.url,
-                        preferredAudioId = task.fallbackAudioUrls["vimeo_aid"]
+                        preferredAudioId = task.fallbackAudioUrls["vimeo_aid"],
+                        selectedAudios = task.selectedAudios,
+                        subtitleTracks = subtitleTracks,
+                        embedMkv = wantsMkv
                     ) { pct, msg -> onProgress(pct, -1L, msg) }
                 }
             }
@@ -276,62 +367,73 @@ class DownloadService : Service() {
                         audioOnly = task.isAudioOnly,
                         audioExt = outExt,
                         cancelFlag = cancelFlag,
-                        preloadedText = task.cachedManifestContent
+                        preloadedText = task.cachedManifestContent,
+                        selectedAudios = task.selectedAudios,
+                        subtitleTracks = subtitleTracks,
+                        embedMkv = wantsMkv
                     ) { pct, msg -> onProgress(pct, -1L, msg) }
                 } else {
                     onProgress(5f, -1L, "Downloading video track...")
                     val vFile = File(workDir, "mux_video.mp4")
                     app.hlsDashEngine.downloadDirectToFile(vUrl, task.headers, vFile, cancelFlag) { pct ->
-                        val scale = if (aUrl != null) 0.70f else 0.90f
+                        val scale = if (aUrl != null || task.selectedAudios.isNotEmpty()) 0.65f else 0.90f
                         onProgress(5f + pct * scale, -1L, "Video ${pct.toInt()}%")
                     }
-                    val aFile = aUrl?.let { audioU ->
-                        onProgress(76f, -1L, "Downloading audio track...")
-                        val f = File(workDir, "mux_audio.m4a")
+                    val audioTargets = if (task.selectedAudios.isNotEmpty() && task.selectedAudios.none { it.url == "__NONE__" }) {
+                        task.selectedAudios.filter { it.url.isNotBlank() && it.url != "__NONE__" }
+                    } else if (!aUrl.isNullOrBlank()) {
+                        listOf(net.mediasniff.android.core.AudioOption("mux_aud_0", "Audio 1", aUrl))
+                    } else {
+                        emptyList()
+                    }
+                    val audioFiles = mutableListOf<OnDeviceMuxer.MuxAudioTrack>()
+                    for ((idx, audOpt) in audioTargets.withIndex()) {
+                        val audioU = audOpt.url
+                        onProgress(72f + (idx * 18f / audioTargets.size.coerceAtLeast(1)), -1L, "Audio (${audOpt.label})...")
+                        val f = File(workDir, "mux_audio_$idx.m4a")
                         val lowA = audioU.lowercase()
-                        when {
+                        val dlFile = when {
                             ".m3u8" in lowA -> app.hlsDashEngine.downloadHlsStream(
                                 playlistUrl = audioU,
                                 audioPlaylistUrl = null,
                                 targetHeight = task.targetHeight,
                                 headers = task.headers,
-                                workDir = File(workDir, "audio_hls"),
+                                workDir = File(workDir, "audio_hls_$idx"),
                                 outputFile = f,
                                 audioOnly = true,
                                 audioExt = "m4a",
                                 cancelFlag = cancelFlag
-                            ) { pct, _ ->
-                                onProgress(76f + pct * 0.16f, -1L, "Audio ${pct.toInt()}%")
-                            }
+                            ) { _, _ -> }
                             ".mpd" in lowA -> app.hlsDashEngine.downloadDashStream(
                                 mpdUrl = audioU,
                                 targetHeight = task.targetHeight,
                                 headers = task.headers,
-                                workDir = File(workDir, "audio_dash"),
+                                workDir = File(workDir, "audio_dash_$idx"),
                                 outputFile = f,
                                 audioOnly = true,
                                 audioExt = "m4a",
                                 cancelFlag = cancelFlag
-                            ) { pct, _ ->
-                                onProgress(76f + pct * 0.16f, -1L, "Audio ${pct.toInt()}%")
-                            }
+                            ) { _, _ -> }
                             else -> {
-                                app.hlsDashEngine.downloadDirectToFile(audioU, task.headers, f, cancelFlag) { pct ->
-                                    onProgress(76f + pct * 0.16f, -1L, "Audio ${pct.toInt()}%")
-                                }
+                                app.hlsDashEngine.downloadDirectToFile(audioU, task.headers, f, cancelFlag) { _ -> }
                                 f
                             }
                         }
+                        audioFiles += OnDeviceMuxer.MuxAudioTrack(dlFile, audOpt.language ?: "und", audOpt.label)
                     }
-                    onProgress(93f, -1L, "Muxing on-device...")
-                    app.onDeviceMuxer.muxVideoAndAudio(
-                        videoFile = vFile,
-                        audioFile = aFile,
-                        outputFile = muxOutFile,
-                        audioOnly = task.isAudioOnly,
-                        audioExt = outExt,
-                        cancelFlag = cancelFlag
-                    )
+                    onProgress(93f, -1L, if (wantsMkv) "Muxing MKV on-device..." else "Muxing on-device...")
+                    if (wantsMkv) {
+                        app.onDeviceMuxer.muxMkv(vFile, audioFiles, subtitleTracks, muxOutFile, cancelFlag)
+                    } else {
+                        app.onDeviceMuxer.muxVideoAndAudio(
+                            videoFile = vFile,
+                            audioFile = audioFiles.firstOrNull()?.file,
+                            outputFile = muxOutFile,
+                            audioOnly = task.isAudioOnly,
+                            audioExt = outExt,
+                            cancelFlag = cancelFlag
+                        )
+                    }
                 }
             }
             DownloadEngineMode.DIRECT_HTTP -> {
@@ -389,17 +491,23 @@ class DownloadService : Service() {
         }
     }
 
-    private fun buildSummaryNotification(activeCount: Int): Notification {
+    private fun buildSummaryNotification(activeCount: Int, queuedCount: Int = 0, waitingWifi: Boolean = false): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val summaryText = when {
+            waitingWifi && activeCount == 0 -> "Waiting for Wi-Fi ($queuedCount queued)"
+            queuedCount > 0 -> "$activeCount active • $queuedCount queued"
+            activeCount == 1 -> "1 download active"
+            else -> "$activeCount downloads active"
+        }
         return NotificationCompat.Builder(this, MediaSniffApp.DOWNLOAD_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_download_stat)
             .setContentTitle("MediaSniff Downloader")
-            .setContentText(if (activeCount == 1) "1 download active" else "$activeCount downloads active")
+            .setContentText(summaryText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
@@ -480,6 +588,12 @@ class DownloadService : Service() {
 
     override fun onDestroy() {
         isDownloadingActive = false
+        networkCallback?.let { cb ->
+            runCatching {
+                (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.unregisterNetworkCallback(cb)
+            }
+        }
+        networkCallback = null
         releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()

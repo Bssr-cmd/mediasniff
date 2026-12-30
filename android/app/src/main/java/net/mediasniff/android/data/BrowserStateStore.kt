@@ -27,6 +27,14 @@ data class SavedShortcutItem(
     val colorArgb: Long = 0L
 )
 
+data class SavedBookmarkItem(
+    val id: String,
+    val title: String,
+    val url: String,
+    val isPlaylist: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
 /**
  * Synchronous SharedPreferences store for browser session persistence:
  * - Preserves open tabs + active tab ID across app restarts (zero startup flicker)
@@ -41,11 +49,17 @@ class BrowserStateStore(context: Context) {
         private const val KEY_ACTIVE_TAB_ID = "active_tab_id"
         private const val KEY_RECENT_LINKS_JSON = "recent_links_json"
         private const val KEY_SHORTCUTS_JSON = "quick_shortcuts_json"
+        private const val KEY_BOOKMARKS_JSON = "saved_bookmarks_json"
+        private const val KEY_MIGRATED_YTMUSIC_PIN = "migrated_ytmusic_pin_v2"
         private const val MAX_RECENT_LINKS = 4
 
+        fun ytMusicShortcut(): SavedShortcutItem =
+            SavedShortcutItem("ytmusic", "YT Music", "https://music.youtube.com", "Music & Albums", "ytmusic", 0xFFFF0033)
+
         fun defaultShortcuts(): List<SavedShortcutItem> = listOf(
-            SavedShortcutItem("yt", "YouTube", "https://m.youtube.com", "Videos & Music", "youtube", 0xFFDC2626),
+            SavedShortcutItem("yt", "YouTube", "https://m.youtube.com", "Videos & Shows", "youtube", 0xFFDC2626),
             SavedShortcutItem("ig", "Instagram", "https://www.instagram.com", "Reels & Posts", "instagram", 0xFF712AE2),
+            ytMusicShortcut(),
             SavedShortcutItem("vimeo", "Vimeo", "https://vimeo.com", "HD & Adaptive", "vimeo", 0xFF1AB7EA),
             SavedShortcutItem("x", "X / Twitter", "https://x.com", "Clips & Media", "x", 0xFF14171A),
             SavedShortcutItem("fb", "Facebook", "https://m.facebook.com", "Watch & Reels", "facebook", 0xFF1877F2),
@@ -138,11 +152,12 @@ class BrowserStateStore(context: Context) {
 
     fun loadShortcuts(): List<SavedShortcutItem> {
         if (!prefs.contains(KEY_SHORTCUTS_JSON)) {
+            prefs.edit().putBoolean(KEY_MIGRATED_YTMUSIC_PIN, true).apply()
             return defaultShortcuts()
         }
         val raw = prefs.getString(KEY_SHORTCUTS_JSON, null).orEmpty()
         if (raw.isBlank()) return defaultShortcuts()
-        return runCatching {
+        val loaded = runCatching {
             val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
@@ -157,6 +172,25 @@ class BrowserStateStore(context: Context) {
                 }
             }
         }.getOrElse { defaultShortcuts() }
+
+        if (!prefs.getBoolean(KEY_MIGRATED_YTMUSIC_PIN, false)) {
+            val existingIdx = loaded.indexOfFirst {
+                it.id == "ytmusic" || "music.youtube." in it.url.lowercase(Locale.US)
+            }
+            val pinItem = if (existingIdx >= 0) {
+                loaded[existingIdx].copy(brandKey = "ytmusic", colorArgb = 0xFFFF0033)
+            } else {
+                ytMusicShortcut()
+            }
+            val withoutPin = loaded.filterIndexed { idx, _ -> idx != existingIdx }
+            val igIdx = withoutPin.indexOfFirst { it.id == "ig" || "instagram." in it.url.lowercase(Locale.US) }
+            val insertAt = if (igIdx >= 0) igIdx + 1 else minOf(2, withoutPin.size)
+            val finalList = withoutPin.toMutableList().apply { add(insertAt, pinItem) }
+            saveShortcuts(finalList)
+            prefs.edit().putBoolean(KEY_MIGRATED_YTMUSIC_PIN, true).apply()
+            return finalList
+        }
+        return loaded
     }
 
     fun saveShortcuts(list: List<SavedShortcutItem>) {
@@ -180,6 +214,73 @@ class BrowserStateStore(context: Context) {
         val defaults = defaultShortcuts()
         saveShortcuts(defaults)
         return defaults
+    }
+
+    fun loadBookmarks(): List<SavedBookmarkItem> {
+        val raw = prefs.getString(KEY_BOOKMARKS_JSON, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+                    val url = obj.optString("url").takeIf { it.startsWith("http", ignoreCase = true) } ?: continue
+                    val title = obj.optString("title").ifBlank { url }
+                    val isPlaylist = obj.optBoolean("isPlaylist", "list=" in url.lowercase(Locale.US))
+                    val createdAt = obj.optLong("createdAt", 0L)
+                    add(SavedBookmarkItem(id, title, url, isPlaylist, createdAt))
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun toggleBookmark(title: String, url: String): Pair<List<SavedBookmarkItem>, Boolean> {
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("http", ignoreCase = true)) return loadBookmarks() to false
+        val current = loadBookmarks()
+        val existing = current.firstOrNull { it.url == cleanUrl }
+        return if (existing != null) {
+            val updated = current.filterNot { it.url == cleanUrl }
+            saveBookmarks(updated)
+            updated to false
+        } else {
+            val isPlaylist = ("youtube.com" in cleanUrl.lowercase(Locale.US) || "youtu.be" in cleanUrl.lowercase(Locale.US)) &&
+                "list=" in cleanUrl.lowercase(Locale.US)
+            val cleanTitle = title.trim().ifBlank { cleanUrl }
+            val newItem = SavedBookmarkItem(
+                id = "bm_${System.currentTimeMillis()}_${current.size}",
+                title = cleanTitle,
+                url = cleanUrl,
+                isPlaylist = isPlaylist,
+                createdAt = System.currentTimeMillis()
+            )
+            val updated = listOf(newItem) + current
+            saveBookmarks(updated)
+            updated to true
+        }
+    }
+
+    fun removeBookmark(id: String): List<SavedBookmarkItem> {
+        val updated = loadBookmarks().filterNot { it.id == id }
+        saveBookmarks(updated)
+        return updated
+    }
+
+    private fun saveBookmarks(list: List<SavedBookmarkItem>) {
+        val arr = JSONArray()
+        for (item in list) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", item.id)
+                    put("title", item.title)
+                    put("url", item.url)
+                    put("isPlaylist", item.isPlaylist)
+                    put("createdAt", item.createdAt)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_BOOKMARKS_JSON, arr.toString()).apply()
     }
 
     private fun saveRecentLinks(list: List<RecentLinkItem>) {

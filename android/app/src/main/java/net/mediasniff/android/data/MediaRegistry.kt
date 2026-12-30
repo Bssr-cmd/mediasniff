@@ -116,6 +116,7 @@ class MediaRegistry(
         val pendingYtAudio = ConcurrentHashMap<String, MutableMap<String, String>>()
         val pendingIgCdnVideo = ConcurrentHashMap<String, String>()
         val pendingIgCdnAudio = ConcurrentHashMap<String, String>()
+        @Volatile var pendingYtPoToken: Pair<String?, String>? = null
         @Volatile var activePageHostAndPath: String? = null
         @Volatile var activeYouTubeVideoId: String? = null
         @Volatile var activePageThumbnail: String? = null
@@ -128,11 +129,14 @@ class MediaRegistry(
             pendingYtAudio.clear()
             pendingIgCdnVideo.clear()
             pendingIgCdnAudio.clear()
+            pendingYtPoToken = null
             activePageThumbnail = null
         }
     }
 
     private val pendingTaskSpecs = ConcurrentHashMap<String, DownloadTask>()
+    private val pendingQueueOrder = ArrayDeque<String>()
+    private val queueLock = Any()
     private val tabStates = ConcurrentHashMap<String, TabSnifferState>()
     private val tabLock = Any()
 
@@ -215,6 +219,12 @@ class MediaRegistry(
             st.activeYouTubeVideoId = ytId
             st.activePageHostAndPath = hostAndPath
             resetPageDetectedState(tabId)
+            _playbackMetadata.update { cur ->
+                cur.copy(
+                    artworkUrl = ytId?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" },
+                    pageUrl = newUrl
+                )
+            }
             return
         }
 
@@ -244,6 +254,9 @@ class MediaRegistry(
         st.activeYouTubeVideoId = null
         st.activePageHostAndPath = hostAndPath
         resetPageDetectedState(tabId)
+        _playbackMetadata.update { cur ->
+            if (cur.pageUrl != newUrl) cur.copy(artworkUrl = null, pageUrl = newUrl) else cur
+        }
     }
 
     private fun resetPageDetectedState(tabId: String) {
@@ -257,6 +270,18 @@ class MediaRegistry(
         updateTabStreams(tabId) { list ->
             list.map { item ->
                 if (item.thumbnailUrl.isNullOrBlank()) item.copy(thumbnailUrl = clean) else item
+            }
+        }
+        val activeUrls = getTabStreams(tabId).flatMap { listOfNotNull(it.url, it.pageUrl) }.toSet()
+        _downloads.update { list ->
+            list.map { task ->
+                if (task.thumbnailUrl.isNullOrBlank() &&
+                    (task.url in activeUrls || task.cookieDomainUrl in activeUrls)
+                ) {
+                    task.copy(thumbnailUrl = clean)
+                } else {
+                    task
+                }
             }
         }
     }
@@ -539,6 +564,12 @@ class MediaRegistry(
                     directAudioUrls = mergedAudioMap,
                     audioUrl = normalizedStream.audioUrl ?: existing.audioUrl ?: mergedAudioMap["mp4"] ?: mergedAudioMap["default"] ?: mergedAudios.firstOrNull()?.url,
                     visitorData = normalizedStream.visitorData ?: existing.visitorData,
+                    poToken = normalizedStream.poToken ?: existing.poToken ?: st.pendingYtPoToken?.second,
+                    jsUrl = normalizedStream.jsUrl ?: existing.jsUrl,
+                    serverAbrStreamingUrl = normalizedStream.serverAbrStreamingUrl ?: existing.serverAbrStreamingUrl,
+                    videoPlaybackUstreamerConfig = normalizedStream.videoPlaybackUstreamerConfig ?: existing.videoPlaybackUstreamerConfig,
+                    rawAdaptiveFormats = if (normalizedStream.rawAdaptiveFormats.isNotEmpty()) normalizedStream.rawAdaptiveFormats else existing.rawAdaptiveFormats,
+                    rawFormats = if (normalizedStream.rawFormats.isNotEmpty()) normalizedStream.rawFormats else existing.rawFormats,
                     cachedManifestContent = preloadedManifest ?: normalizedStream.cachedManifestContent ?: existing.cachedManifestContent,
                     youtubeId = normalizedStream.youtubeId ?: existing.youtubeId,
                     vimeoId = normalizedStream.vimeoId ?: existing.vimeoId,
@@ -558,6 +589,9 @@ class MediaRegistry(
                     directVideoUrls = pVideo + normalizedStream.directVideoUrls,
                     directAudioUrls = pAudio + normalizedStream.directAudioUrls,
                     audioUrl = normalizedStream.audioUrl ?: pAudio["mp4"] ?: pAudio["default"],
+                    poToken = normalizedStream.poToken ?: st.pendingYtPoToken?.let { (pVid, tok) ->
+                        if (pVid == null || pVid == normalizedStream.youtubeId) tok else null
+                    },
                     cachedManifestContent = preloadedManifest ?: normalizedStream.cachedManifestContent
                 )
                 val cleaned = if (enriched.type == StreamType.INSTAGRAM) {
@@ -569,6 +603,22 @@ class MediaRegistry(
                     list
                 }
                 pairTabAudioWithVideos(pruneChildStreams(listOf(enriched) + cleaned, enriched).take(40))
+            }
+        }
+
+        if (!normalizedStream.thumbnailUrl.isNullOrBlank()) {
+            _downloads.update { list ->
+                list.map { task ->
+                    if (task.thumbnailUrl.isNullOrBlank() &&
+                        (task.url == normalizedStream.url ||
+                            (normalizedStream.pageUrl != null &&
+                                (task.cookieDomainUrl == normalizedStream.pageUrl || task.url == normalizedStream.pageUrl)))
+                    ) {
+                        task.copy(thumbnailUrl = normalizedStream.thumbnailUrl)
+                    } else {
+                        task
+                    }
+                }
             }
         }
 
@@ -683,6 +733,22 @@ class MediaRegistry(
         }
     }
 
+    fun attachYouTubePoToken(videoId: String?, poToken: String, tabId: String = activeBrowserTabId) {
+        val clean = poToken.trim()
+        if (clean.length < 20) return
+        val st = stateFor(tabId)
+        st.pendingYtPoToken = videoId to clean
+        updateTabStreams(tabId) { list ->
+            list.map { item ->
+                if (item.type == StreamType.YOUTUBE && (videoId == null || item.youtubeId == null || item.youtubeId == videoId)) {
+                    item.copy(poToken = clean)
+                } else {
+                    item
+                }
+            }
+        }
+    }
+
     fun attachYouTubeRuntimeStream(
         videoId: String,
         isAudio: Boolean,
@@ -745,11 +811,36 @@ class MediaRegistry(
     }
 
     fun enqueueTask(task: DownloadTask) {
-        pendingTaskSpecs[task.id] = task
+        synchronized(queueLock) {
+            pendingTaskSpecs[task.id] = task
+            if (task.id !in pendingQueueOrder) {
+                pendingQueueOrder.addLast(task.id)
+            }
+        }
         _downloads.update { list -> listOf(task) + list.filterNot { it.id == task.id } }
     }
 
-    fun consumePendingTask(jobId: String): DownloadTask? = pendingTaskSpecs.remove(jobId)
+    fun pollNextPendingTask(): DownloadTask? {
+        synchronized(queueLock) {
+            while (pendingQueueOrder.isNotEmpty()) {
+                val id = pendingQueueOrder.removeFirst()
+                val task = pendingTaskSpecs.remove(id)
+                if (task != null) return task
+            }
+            return null
+        }
+    }
+
+    fun queuedPendingIds(): List<String> = synchronized(queueLock) {
+        pendingQueueOrder.filter { pendingTaskSpecs.containsKey(it) }
+    }
+
+    fun consumePendingTask(jobId: String): DownloadTask? {
+        synchronized(queueLock) {
+            pendingQueueOrder.remove(jobId)
+            return pendingTaskSpecs.remove(jobId)
+        }
+    }
 
     fun updateTask(
         jobId: String,
@@ -794,7 +885,10 @@ class MediaRegistry(
     }
 
     fun removeDownload(jobId: String) {
-        pendingTaskSpecs.remove(jobId)
+        synchronized(queueLock) {
+            pendingQueueOrder.remove(jobId)
+            pendingTaskSpecs.remove(jobId)
+        }
         _downloads.update { it.filterNot { item -> item.id == jobId } }
         persistHistory()
     }

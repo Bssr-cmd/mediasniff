@@ -15,6 +15,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,6 +29,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -46,7 +49,11 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowOutward
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.Close
@@ -55,6 +62,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
@@ -74,6 +82,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -97,6 +106,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -104,9 +114,11 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -115,10 +127,15 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
@@ -143,8 +160,10 @@ import net.mediasniff.android.core.DetectedStream
 import net.mediasniff.android.core.DownloadActionMode
 import net.mediasniff.android.core.FormatOption
 import net.mediasniff.android.core.Protocol
+import net.mediasniff.android.core.StreamFilters
 import net.mediasniff.android.data.BrowserStateStore
 import net.mediasniff.android.data.RecentLinkItem
+import net.mediasniff.android.data.SavedBookmarkItem
 import net.mediasniff.android.data.SavedBrowserTab
 import net.mediasniff.android.data.SavedShortcutItem
 import net.mediasniff.android.engine.BrowserDownloadHelper
@@ -171,6 +190,7 @@ fun SnifferTab(
     snifferEnabled: Boolean,
     backgroundPlayEnabled: Boolean,
     isSiteFullscreen: Boolean,
+    isMediaPlaying: Boolean = false,
     blockedCount: Int,
     defaultQuality: String,
     inPipMode: Boolean,
@@ -182,6 +202,7 @@ fun SnifferTab(
     onConsumePendingNavigate: () -> Unit,
     onConsumeBrowserMenuAction: () -> Unit,
     onActiveTabIsStartPageChanged: (Boolean) -> Unit,
+    onActiveUrlChanged: (String?) -> Unit = {},
     onToggleDesktopMode: (Boolean) -> Unit,
     onToggleAdBlock: (Boolean) -> Unit,
     onToggleSniffer: (Boolean) -> Unit,
@@ -197,7 +218,11 @@ fun SnifferTab(
     onQuickDownload: (DetectedStream, FormatOption, DownloadActionMode) -> Unit,
     onCopyUrl: (String) -> Unit,
     onClearStreams: (String) -> Unit,
-    onInspectCurrentUrl: (String) -> Unit
+    onInspectCurrentUrl: (String) -> Unit,
+    bookmarks: List<SavedBookmarkItem> = emptyList(),
+    onToggleBookmark: (String, String) -> Unit = { _, _ -> },
+    onRemoveBookmark: (String) -> Unit = {},
+    onOpenPlaylistBatch: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -210,6 +235,7 @@ fun SnifferTab(
     var isEditingAddress by remember { mutableStateOf(false) }
     var showDetectedDrawer by remember { mutableStateOf(false) }
     var showTabSwitcher by remember { mutableStateOf(false) }
+    var showBookmarksSheet by remember { mutableStateOf(false) }
     var contextMenuTarget by remember { mutableStateOf<SnifferWebViewFactory.BrowserContextMenuTarget?>(null) }
 
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
@@ -359,21 +385,29 @@ fun SnifferTab(
         if (!snifferEnabled) showDetectedDrawer = false
     }
 
-    LaunchedEffect(backgroundPlayEnabled) {
-        tabs.forEach { it.holder.setBackgroundPlayEnabled(backgroundPlayEnabled) }
+    LaunchedEffect(activeTab.url, activeTab.isStartPage) {
+        onActiveUrlChanged(if (activeTab.isStartPage) null else activeTab.url)
+    }
+
+    LaunchedEffect(backgroundPlayEnabled, activeTab.url, activeTab.isStartPage) {
+        tabs.forEach { tab ->
+            val tabBg = backgroundPlayEnabled || (!tab.isStartPage && StreamFilters.isMusicSiteUrl(tab.url))
+            tab.holder.setBackgroundPlayEnabled(tabBg)
+        }
     }
 
     LaunchedEffect(zoomToFill, activeTabId) {
         activeTab.holder.setZoomToFill(zoomToFill)
     }
 
-    LaunchedEffect(activeTabId, isActive, backgroundPlayEnabled, tabs.size) {
+    LaunchedEffect(activeTabId, isActive, backgroundPlayEnabled, activeTab.url, activeTab.isStartPage, tabs.size) {
         SnifferWebViewFactory.activeMediaHolder = activeTab.holder
         tabs.forEach { tab ->
-            val keepThisFg = (tab.id == activeTabId) && (isActive || backgroundPlayEnabled)
+            val tabBg = backgroundPlayEnabled || (!tab.isStartPage && StreamFilters.isMusicSiteUrl(tab.url))
+            val keepThisFg = (tab.id == activeTabId) && (isActive || tabBg)
             tab.holder.setTabForegroundState(
                 isForegroundTab = keepThisFg,
-                keepAliveInBg = backgroundPlayEnabled
+                keepAliveInBg = tabBg
             )
         }
     }
@@ -487,6 +521,8 @@ fun SnifferTab(
             updateActiveTab { it.copy(canGoBack = webView.canGoBack()) }
         } else if (isSiteFullscreen) {
             onToggleSiteFullscreen(false)
+        } else if (StreamFilters.isMusicSiteUrl(activeTab.url) && isMediaPlaying) {
+            onStartBackgroundPlay()
         } else {
             resetTabToHome(activeTab.id)
         }
@@ -687,6 +723,26 @@ fun SnifferTab(
                                 onClick = { showTabSwitcher = true }
                             )
 
+                            if (!activeTab.isStartPage && activeTab.url.startsWith("http")) {
+                                val isBookmarked = bookmarks.any { it.url == activeTab.url }
+                                IconButton(
+                                    onClick = {
+                                        onToggleBookmark(
+                                            activeTab.title.ifBlank { activeTab.url },
+                                            activeTab.url
+                                        )
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                                        contentDescription = if (isBookmarked) "Remove bookmark" else "Bookmark page",
+                                        tint = if (isBookmarked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
+
                             IconButton(
                                 onClick = {
                                     webView.reload()
@@ -751,6 +807,8 @@ fun SnifferTab(
                         blockedCount = blockedCount,
                         recentLinks = recentLinks,
                         shortcuts = shortcuts,
+                        bookmarksCount = bookmarks.size,
+                        onOpenBookmarks = { showBookmarksSheet = true },
                         onClearRecentLinks = { recentLinks = browserStore.clearRecentLinks() },
                         onSaveShortcuts = {
                             shortcuts = it
@@ -1038,8 +1096,230 @@ fun SnifferTab(
                 if (snifferEnabled) SnifferWebViewFactory.triggerRescan(webView)
             }
             "new_tab" -> createAndSwitchNewTab()
+            "bookmarks" -> showBookmarksSheet = true
         }
         onConsumeBrowserMenuAction()
+    }
+
+    // Bookmarks & Playlist Batch Sheet
+    if (showBookmarksSheet) {
+        val bookmarkSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val currentIsPlaylist = !activeTab.isStartPage &&
+            StreamFilters.extractYouTubePlaylistId(activeTab.url) != null
+        val currentBookmarked = bookmarks.any { it.url == activeTab.url }
+        ModalBottomSheet(
+            onDismissRequest = { showBookmarksSheet = false },
+            sheetState = bookmarkSheetState,
+            containerColor = sniffColors.surfaceCard
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Bookmark,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "Bookmarks (${bookmarks.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    if (!activeTab.isStartPage && activeTab.url.startsWith("http")) {
+                        OutlinedButton(
+                            onClick = {
+                                onToggleBookmark(
+                                    activeTab.title.ifBlank { activeTab.url },
+                                    activeTab.url
+                                )
+                            },
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (currentBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = if (currentBookmarked) "Saved" else "Save Current",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                if (currentIsPlaylist) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = sniffColors.primarySoft,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.VideoLibrary,
+                                    contentDescription = null,
+                                    tint = sniffColors.onPrimarySoft,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "YouTube playlist detected on this tab",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = sniffColors.onPrimarySoft,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Button(
+                                onClick = {
+                                    showBookmarksSheet = false
+                                    onOpenPlaylistBatch(activeTab.url)
+                                },
+                                shape = CircleShape,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
+                                Text(
+                                    text = "Batch Queue",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (bookmarks.isEmpty()) {
+                    Text(
+                        text = "No saved bookmarks yet. Tap the bookmark icon in the browser bar on any site or YouTube playlist to save it here.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 18.dp)
+                    )
+                } else {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 380.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        bookmarks.forEach { item ->
+                            val itemIsPlaylist = item.isPlaylist ||
+                                StreamFilters.extractYouTubePlaylistId(item.url) != null
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = sniffColors.surfaceContainerLow,
+                                border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        showBookmarksSheet = false
+                                        navigateInTab(activeTab, item.url)
+                                    }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .background(if (itemIsPlaylist) sniffColors.primarySoft else sniffColors.surfaceContainer)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (itemIsPlaylist) Icons.Default.VideoLibrary else Icons.Default.Bookmark,
+                                            contentDescription = null,
+                                            tint = if (itemIsPlaylist) sniffColors.onPrimarySoft else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = item.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = item.url,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (itemIsPlaylist) {
+                                        Spacer(Modifier.width(6.dp))
+                                        OutlinedButton(
+                                            onClick = {
+                                                showBookmarksSheet = false
+                                                onOpenPlaylistBatch(item.url)
+                                            },
+                                            shape = CircleShape,
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                            modifier = Modifier.height(30.dp)
+                                        ) {
+                                            Text(
+                                                text = "Batch",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = { onRemoveBookmark(item.id) },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = "Remove bookmark",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Tabs & Quick Controls Sheet
@@ -1323,6 +1603,22 @@ fun SnifferTab(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        if (activeTab.url.startsWith("http") && StreamFilters.extractYouTubePlaylistId(activeTab.url) != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    showDetectedDrawer = false
+                                    onOpenPlaylistBatch(activeTab.url)
+                                },
+                                shape = CircleShape,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Icon(Icons.Default.VideoLibrary, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Playlist", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                         if (activeTab.url.startsWith("http")) {
                             OutlinedButton(
                                 onClick = {
@@ -1798,6 +2094,13 @@ private fun DetectedStreamCard(
     ) {
         Column(modifier = Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                val cardCtx = LocalContext.current
+                val cardThumbUrl = remember(stream.thumbnailUrl, stream.url, stream.pageUrl) {
+                    resolveMediaThumbUrl(stream.thumbnailUrl, stream.url, stream.pageUrl)
+                }
+                val cardThumbReq = remember(cardThumbUrl, stream.pageUrl, stream.headers) {
+                    cardThumbUrl?.let { buildMediaThumbRequest(cardCtx, it, stream.pageUrl, stream.headers) }
+                }
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -1805,19 +2108,18 @@ private fun DetectedStreamCard(
                         .clip(RoundedCornerShape(10.dp))
                         .background(Color(0xFF191B23))
                 ) {
-                    if (!stream.thumbnailUrl.isNullOrBlank()) {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(24.dp)
+                    )
+                    if (cardThumbReq != null) {
                         AsyncImage(
-                            model = stream.thumbnailUrl,
+                            model = cardThumbReq,
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Default.PlayArrow,
-                            contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(24.dp)
                         )
                     }
                     if (stream.durationSec > 0) {
@@ -1892,11 +2194,11 @@ private fun DetectedStreamCard(
                     onClick = { onQuickAction(defaultFormat, DownloadActionMode.SMART) },
                     enabled = !stream.isDrm,
                     shape = CircleShape,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1.7f).height(36.dp)
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(1.45f).height(36.dp)
                 ) {
                     Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(5.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text("Download", maxLines = 1, style = MaterialTheme.typography.labelMedium)
                 }
                 OutlinedButton(
@@ -1908,12 +2210,28 @@ private fun DetectedStreamCard(
                         containerColor = sniffColors.surfaceCard,
                         contentColor = MaterialTheme.colorScheme.onSurface
                     ),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1f).height(36.dp)
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(0.9f).height(36.dp)
                 ) {
                     Icon(Icons.Default.Merge, contentDescription = null, modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(3.dp))
                     Text("Mux", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                }
+                OutlinedButton(
+                    onClick = { onQuickAction(defaultFormat, DownloadActionMode.AUDIO) },
+                    enabled = !stream.isDrm,
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, sniffColors.outlineVariant),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = sniffColors.surfaceCard,
+                        contentColor = MaterialTheme.colorScheme.onSurface
+                    ),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(0.95f).height(36.dp)
+                ) {
+                    Icon(Icons.Default.AudioFile, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("Audio", maxLines = 1, style = MaterialTheme.typography.labelMedium)
                 }
                 OutlinedButton(
                     onClick = onCopy,
@@ -1923,12 +2241,10 @@ private fun DetectedStreamCard(
                         containerColor = sniffColors.surfaceCard,
                         contentColor = MaterialTheme.colorScheme.onSurface
                     ),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1f).height(36.dp)
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                    modifier = Modifier.size(36.dp)
                 ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("Copy", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                    Icon(Icons.Default.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(14.dp))
                 }
             }
         }
@@ -1938,6 +2254,7 @@ private fun DetectedStreamCard(
 private fun inferShortcutBrand(url: String): Pair<String, Long> {
     val host = runCatching { android.net.Uri.parse(url).host }.getOrNull().orEmpty().lowercase()
     return when {
+        "music.youtube." in host -> "ytmusic" to 0xFFFF0033
         "youtube." in host || "youtu.be" in host -> "youtube" to 0xFFDC2626
         "instagram." in host -> "instagram" to 0xFF712AE2
         "vimeo." in host -> "vimeo" to 0xFF1AB7EA
@@ -1966,6 +2283,8 @@ private fun SnifferStartPage(
     blockedCount: Int,
     recentLinks: List<RecentLinkItem>,
     shortcuts: List<SavedShortcutItem>,
+    bookmarksCount: Int = 0,
+    onOpenBookmarks: () -> Unit = {},
     onClearRecentLinks: () -> Unit,
     onSaveShortcuts: (List<SavedShortcutItem>) -> Unit,
     onResetShortcuts: () -> Unit,
@@ -1980,6 +2299,18 @@ private fun SnifferStartPage(
     var isEditingShortcuts by remember { mutableStateOf(false) }
     var shortcutDialogTarget by remember { mutableStateOf<SavedShortcutItem?>(null) }
     var showAddShortcutDialog by remember { mutableStateOf(false) }
+    var draggingShortcutId by remember { mutableStateOf<String?>(null) }
+
+    fun moveShortcutStep(siteId: String, delta: Int) {
+        val fromIdx = shortcuts.indexOfFirst { it.id == siteId }
+        val toIdx = (fromIdx + delta).coerceIn(0, (shortcuts.size - 1).coerceAtLeast(0))
+        if (fromIdx >= 0 && fromIdx != toIdx) {
+            val mutable = shortcuts.toMutableList()
+            val moved = mutable.removeAt(fromIdx)
+            mutable.add(toIdx, moved)
+            onSaveShortcuts(mutable)
+        }
+    }
 
     Surface(
         color = sniffColors.gradientStart,
@@ -1997,7 +2328,7 @@ private fun SnifferStartPage(
                         )
                     )
                 )
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(rememberScrollState(), enabled = draggingShortcutId == null)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(
                 14.dp,
@@ -2146,6 +2477,14 @@ private fun SnifferStartPage(
                             fgColor = if (desktopMode) sniffColors.onPrimarySoft else MaterialTheme.colorScheme.onSurfaceVariant,
                             borderColor = if (desktopMode) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else Color.Transparent,
                             onClick = onToggleDesktopMode
+                        )
+                        StatusPillChip(
+                            icon = Icons.Default.Bookmark,
+                            label = if (bookmarksCount > 0) "Bookmarks ($bookmarksCount)" else "Bookmarks",
+                            bgColor = if (bookmarksCount > 0) sniffColors.primarySoft else sniffColors.surfaceContainer,
+                            fgColor = if (bookmarksCount > 0) sniffColors.onPrimarySoft else MaterialTheme.colorScheme.onSurfaceVariant,
+                            borderColor = if (bookmarksCount > 0) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else Color.Transparent,
+                            onClick = onOpenBookmarks
                         )
                     }
 
@@ -2344,6 +2683,15 @@ private fun SnifferStartPage(
                         }
                     }
 
+                    if (isEditingShortcuts && shortcuts.isNotEmpty()) {
+                        Text(
+                            text = "Drag any shortcut tile or use \u2039 \u203A to reorder \u2022 Tap to edit",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+                    }
+
                     if (shortcuts.isEmpty()) {
                         Surface(
                             shape = RoundedCornerShape(14.dp),
@@ -2363,59 +2711,378 @@ private fun SnifferStartPage(
                             )
                         }
                     } else {
-                        // Row 1: Hero Pair when at least 2 shortcuts exist
-                        val heroPair = if (shortcuts.size >= 2) shortcuts.take(2) else emptyList()
-                        val gridItems = if (shortcuts.size >= 2) shortcuts.drop(2) else shortcuts
+                        val shortcutsState by rememberUpdatedState(shortcuts)
+                        val tileRects = remember { mutableStateMapOf<String, Rect>() }
+                        var containerPosInRoot by remember { mutableStateOf(Offset.Zero) }
+                        var dragFingerInContainer by remember { mutableStateOf(Offset.Zero) }
+                        var dragFingerOffsetFromTile by remember { mutableStateOf(Offset.Zero) }
+                        var dragTileWidthPx by remember { mutableStateOf(0) }
 
-                        if (heroPair.isNotEmpty()) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                heroPair.forEach { site ->
-                                    val tintColor = if (site.colorArgb != 0L) Color(site.colorArgb) else MaterialTheme.colorScheme.primary
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(16.dp))
-                                            .background(
-                                                Brush.verticalGradient(
-                                                    listOf(
-                                                        tintColor.copy(alpha = 0.09f),
-                                                        sniffColors.surfaceCard
-                                                    )
-                                                )
-                                            )
-                                            .border(
-                                                width = 1.dp,
-                                                color = tintColor.copy(alpha = 0.25f),
-                                                shape = RoundedCornerShape(16.dp)
-                                            )
-                                            .combinedClickable(
-                                                onClick = {
-                                                    if (isEditingShortcuts) {
-                                                        shortcutDialogTarget = site
-                                                    } else {
-                                                        onNavigate(site.url)
+                        LaunchedEffect(isEditingShortcuts) {
+                            if (!isEditingShortcuts) draggingShortcutId = null
+                        }
+
+                        // Single container gesture detector allows seamless dragging across Hero Row <-> Grid Rows
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { coords ->
+                                    containerPosInRoot = coords.positionInRoot()
+                                }
+                                .pointerInput(isEditingShortcuts) {
+                                    if (!isEditingShortcuts) return@pointerInput
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        val downRoot = containerPosInRoot + down.position
+                                        val hit = tileRects.entries.firstOrNull { (_, r) -> r.contains(downRoot) }
+                                            ?: return@awaitEachGesture
+                                        val pointerId = down.id
+                                        val startPos = down.position
+                                        var dragStarted = false
+                                        var lastSwapAt = 0L
+
+                                        try {
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                                if (!change.pressed) break
+                                                val movedDist = (change.position - startPos).getDistance()
+                                                if (!dragStarted && movedDist > viewConfiguration.touchSlop) {
+                                                    dragStarted = true
+                                                    draggingShortcutId = hit.key
+                                                    dragTileWidthPx = hit.value.width.roundToInt().coerceAtLeast(80)
+                                                    dragFingerOffsetFromTile = downRoot - hit.value.topLeft
+                                                    dragFingerInContainer = change.position
+                                                }
+                                                if (dragStarted) {
+                                                    change.consume()
+                                                    dragFingerInContainer = change.position
+                                                    val fingerRoot = containerPosInRoot + change.position
+                                                    val now = System.currentTimeMillis()
+                                                    if (now - lastSwapAt >= 110L) {
+                                                        val target = tileRects.entries.firstOrNull { (id, r) ->
+                                                            id != hit.key && r.contains(fingerRoot)
+                                                        }
+                                                        if (target != null) {
+                                                            val list = shortcutsState
+                                                            val fromIdx = list.indexOfFirst { it.id == hit.key }
+                                                            val toIdx = list.indexOfFirst { it.id == target.key }
+                                                            if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx) {
+                                                                val mutable = list.toMutableList()
+                                                                val moved = mutable.removeAt(fromIdx)
+                                                                mutable.add(toIdx, moved)
+                                                                onSaveShortcuts(mutable)
+                                                                lastSwapAt = now
+                                                            }
+                                                        }
                                                     }
-                                                },
-                                                onLongClick = { shortcutDialogTarget = site }
-                                            )
-                                            .padding(12.dp)
+                                                }
+                                            }
+                                        } finally {
+                                            if (dragStarted) draggingShortcutId = null
+                                        }
+                                    }
+                                }
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                // Row 1: Hero Row with YouTube, Instagram & YouTube Music pinned on top
+                                val heroPair = when {
+                                    shortcuts.size >= 3 -> shortcuts.take(3)
+                                    shortcuts.size >= 2 -> shortcuts.take(2)
+                                    else -> emptyList()
+                                }
+                                val gridItems = if (heroPair.isNotEmpty()) shortcuts.drop(heroPair.size) else shortcuts
+
+                                if (heroPair.isNotEmpty()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
+                                        heroPair.forEach { site ->
+                                            val tintColor = if (site.colorArgb != 0L) Color(site.colorArgb) else MaterialTheme.colorScheme.primary
+                                            val isDraggingThis = draggingShortcutId == site.id
+                                            val idx = shortcuts.indexOfFirst { it.id == site.id }
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .alpha(if (isDraggingThis) 0.22f else 1f)
+                                                    .onGloballyPositioned { coords ->
+                                                        tileRects[site.id] = coords.boundsInRoot()
+                                                    }
+                                                    .clip(RoundedCornerShape(16.dp))
+                                                    .background(
+                                                        Brush.verticalGradient(
+                                                            listOf(
+                                                                tintColor.copy(alpha = 0.09f),
+                                                                sniffColors.surfaceCard
+                                                            )
+                                                        )
+                                                    )
+                                                    .border(
+                                                        width = if (isEditingShortcuts) 1.5.dp else 1.dp,
+                                                        color = tintColor.copy(alpha = if (isEditingShortcuts) 0.45f else 0.25f),
+                                                        shape = RoundedCornerShape(16.dp)
+                                                    )
+                                                    .combinedClickable(
+                                                        onClick = {
+                                                            if (isEditingShortcuts) {
+                                                                shortcutDialogTarget = site
+                                                            } else {
+                                                                onNavigate(site.url)
+                                                            }
+                                                        },
+                                                        onLongClick = {
+                                                            if (!isEditingShortcuts) {
+                                                                isEditingShortcuts = true
+                                                            } else {
+                                                                shortcutDialogTarget = site
+                                                            }
+                                                        }
+                                                    )
+                                                    .padding(12.dp)
                                             ) {
-                                                ShortcutBrandLogo(shortcut = site, size = 36.dp)
+                                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        ShortcutBrandLogo(shortcut = site, size = 36.dp)
+                                                        if (isEditingShortcuts) {
+                                                            Surface(
+                                                                shape = CircleShape,
+                                                                color = MaterialTheme.colorScheme.error,
+                                                                modifier = Modifier
+                                                                    .size(22.dp)
+                                                                    .clip(CircleShape)
+                                                                    .clickable {
+                                                                        onSaveShortcuts(shortcuts.filterNot { it.id == site.id })
+                                                                    }
+                                                            ) {
+                                                                Box(contentAlignment = Alignment.Center) {
+                                                                    Icon(
+                                                                        Icons.Default.Close,
+                                                                        contentDescription = "Remove ${site.name}",
+                                                                        tint = Color.White,
+                                                                        modifier = Modifier.size(14.dp)
+                                                                    )
+                                                                }
+                                                            }
+                                                        } else {
+                                                            Icon(
+                                                                imageVector = Icons.Default.ArrowOutward,
+                                                                contentDescription = null,
+                                                                tint = tintColor,
+                                                                modifier = Modifier.size(17.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                    Column {
+                                                        Text(
+                                                            text = site.name,
+                                                            style = MaterialTheme.typography.labelLarge,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            text = site.subtitle.ifBlank {
+                                                                runCatching { android.net.Uri.parse(site.url).host }.getOrNull().orEmpty()
+                                                            },
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                    if (isEditingShortcuts) {
+                                                        Row(
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                                            verticalAlignment = Alignment.CenterVertically
+                                                        ) {
+                                                            Surface(
+                                                                shape = CircleShape,
+                                                                color = sniffColors.surfaceContainer,
+                                                                modifier = Modifier
+                                                                    .size(22.dp)
+                                                                    .clip(CircleShape)
+                                                                    .clickable(enabled = idx > 0) { moveShortcutStep(site.id, -1) }
+                                                            ) {
+                                                                Box(contentAlignment = Alignment.Center) {
+                                                                    Icon(
+                                                                        Icons.Default.ChevronLeft,
+                                                                        contentDescription = "Move left",
+                                                                        tint = if (idx > 0) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                                                                        modifier = Modifier.size(15.dp)
+                                                                    )
+                                                                }
+                                                            }
+                                                            Icon(
+                                                                Icons.Default.DragIndicator,
+                                                                contentDescription = "Drag to reorder",
+                                                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                                                modifier = Modifier.size(15.dp)
+                                                            )
+                                                            Surface(
+                                                                shape = CircleShape,
+                                                                color = sniffColors.surfaceContainer,
+                                                                modifier = Modifier
+                                                                    .size(22.dp)
+                                                                    .clip(CircleShape)
+                                                                    .clickable(enabled = idx in 0 until shortcuts.lastIndex) { moveShortcutStep(site.id, 1) }
+                                                            ) {
+                                                                Box(contentAlignment = Alignment.Center) {
+                                                                    Icon(
+                                                                        Icons.Default.ChevronRight,
+                                                                        contentDescription = "Move right",
+                                                                        tint = if (idx in 0 until shortcuts.lastIndex) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                                                                        modifier = Modifier.size(15.dp)
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Remaining Shortcuts in 3-Column Bento Tiles
+                                gridItems.chunked(3).forEach { rowItems ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        rowItems.forEach { site ->
+                                            val isDraggingThis = draggingShortcutId == site.id
+                                            val idx = shortcuts.indexOfFirst { it.id == site.id }
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .alpha(if (isDraggingThis) 0.22f else 1f)
+                                                    .onGloballyPositioned { coords ->
+                                                        tileRects[site.id] = coords.boundsInRoot()
+                                                    }
+                                            ) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(16.dp),
+                                                    color = sniffColors.surfaceContainerLow,
+                                                    border = BorderStroke(
+                                                        width = if (isEditingShortcuts) 1.4.dp else 1.dp,
+                                                        color = if (isEditingShortcuts) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                                        else sniffColors.outlineVariant.copy(alpha = 0.42f)
+                                                    ),
+                                                    shadowElevation = 1.dp,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(16.dp))
+                                                        .combinedClickable(
+                                                            onClick = {
+                                                                if (isEditingShortcuts) {
+                                                                    shortcutDialogTarget = site
+                                                                } else {
+                                                                    onNavigate(site.url)
+                                                                }
+                                                            },
+                                                            onLongClick = {
+                                                                if (!isEditingShortcuts) {
+                                                                    isEditingShortcuts = true
+                                                                } else {
+                                                                    shortcutDialogTarget = site
+                                                                }
+                                                            }
+                                                        )
+                                                ) {
+                                                    Column(
+                                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 11.dp)
+                                                    ) {
+                                                        ShortcutBrandLogo(shortcut = site, size = 34.dp)
+                                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                            Text(
+                                                                text = site.name,
+                                                                style = MaterialTheme.typography.labelMedium,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                textAlign = TextAlign.Center,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                            Text(
+                                                                text = site.subtitle.ifBlank {
+                                                                    runCatching { android.net.Uri.parse(site.url).host }.getOrNull().orEmpty()
+                                                                },
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                                textAlign = TextAlign.Center,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                        }
+                                                        if (isEditingShortcuts) {
+                                                            Row(
+                                                                modifier = Modifier.fillMaxWidth(),
+                                                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                                                verticalAlignment = Alignment.CenterVertically
+                                                            ) {
+                                                                Surface(
+                                                                    shape = CircleShape,
+                                                                    color = sniffColors.surfaceContainer,
+                                                                    modifier = Modifier
+                                                                        .size(22.dp)
+                                                                        .clip(CircleShape)
+                                                                        .clickable(enabled = idx > 0) { moveShortcutStep(site.id, -1) }
+                                                                ) {
+                                                                    Box(contentAlignment = Alignment.Center) {
+                                                                        Icon(
+                                                                            Icons.Default.ChevronLeft,
+                                                                            contentDescription = "Move left",
+                                                                            tint = if (idx > 0) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                                                                            modifier = Modifier.size(15.dp)
+                                                                        )
+                                                                    }
+                                                                }
+                                                                Icon(
+                                                                    Icons.Default.DragIndicator,
+                                                                    contentDescription = "Drag to reorder",
+                                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                                                    modifier = Modifier.size(14.dp)
+                                                                )
+                                                                Surface(
+                                                                    shape = CircleShape,
+                                                                    color = sniffColors.surfaceContainer,
+                                                                    modifier = Modifier
+                                                                        .size(22.dp)
+                                                                        .clip(CircleShape)
+                                                                        .clickable(enabled = idx in 0 until shortcuts.lastIndex) { moveShortcutStep(site.id, 1) }
+                                                                ) {
+                                                                    Box(contentAlignment = Alignment.Center) {
+                                                                        Icon(
+                                                                            Icons.Default.ChevronRight,
+                                                                            contentDescription = "Move right",
+                                                                            tint = if (idx in 0 until shortcuts.lastIndex) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                                                                            modifier = Modifier.size(15.dp)
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 if (isEditingShortcuts) {
                                                     Surface(
                                                         shape = CircleShape,
                                                         color = MaterialTheme.colorScheme.error,
+                                                        shadowElevation = 2.dp,
                                                         modifier = Modifier
-                                                            .size(22.dp)
+                                                            .align(Alignment.TopEnd)
+                                                            .padding(4.dp)
+                                                            .size(20.dp)
                                                             .clip(CircleShape)
                                                             .clickable {
                                                                 onSaveShortcuts(shortcuts.filterNot { it.id == site.id })
@@ -2426,126 +3093,59 @@ private fun SnifferStartPage(
                                                                 Icons.Default.Close,
                                                                 contentDescription = "Remove ${site.name}",
                                                                 tint = Color.White,
-                                                                modifier = Modifier.size(14.dp)
+                                                                modifier = Modifier.size(13.dp)
                                                             )
                                                         }
                                                     }
-                                                } else {
-                                                    Icon(
-                                                        imageVector = Icons.Default.ArrowOutward,
-                                                        contentDescription = null,
-                                                        tint = tintColor,
-                                                        modifier = Modifier.size(17.dp)
-                                                    )
                                                 }
                                             }
-                                            Column {
-                                                Text(
-                                                    text = site.name,
-                                                    style = MaterialTheme.typography.labelLarge,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Text(
-                                                    text = site.subtitle.ifBlank {
-                                                        runCatching { android.net.Uri.parse(site.url).host }.getOrNull().orEmpty()
-                                                    },
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
+                                        }
+                                        repeat(3 - rowItems.size) {
+                                            Spacer(Modifier.weight(1f))
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        // Remaining Shortcuts in 3-Column Bento Tiles
-                        gridItems.chunked(3).forEach { rowItems ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                rowItems.forEach { site ->
-                                    Box(modifier = Modifier.weight(1f)) {
-                                        Surface(
-                                            shape = RoundedCornerShape(16.dp),
-                                            color = sniffColors.surfaceContainerLow,
-                                            border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.42f)),
-                                            shadowElevation = 1.dp,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(RoundedCornerShape(16.dp))
-                                                .combinedClickable(
-                                                    onClick = {
-                                                        if (isEditingShortcuts) {
-                                                            shortcutDialogTarget = site
-                                                        } else {
-                                                            onNavigate(site.url)
-                                                        }
-                                                    },
-                                                    onLongClick = { shortcutDialogTarget = site }
-                                                )
-                                        ) {
-                                            Column(
-                                                horizontalAlignment = Alignment.CenterHorizontally,
-                                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 11.dp)
-                                            ) {
-                                                ShortcutBrandLogo(shortcut = site, size = 34.dp)
-                                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                                    Text(
-                                                        text = site.name,
-                                                        style = MaterialTheme.typography.labelMedium,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        textAlign = TextAlign.Center,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                    Text(
-                                                        text = site.subtitle.ifBlank {
-                                                            runCatching { android.net.Uri.parse(site.url).host }.getOrNull().orEmpty()
-                                                        },
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        textAlign = TextAlign.Center,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                }
-                                            }
+                            // Floating Ghost Preview Overlay while dragging a shortcut tile
+                            val draggingSite = draggingShortcutId?.let { id -> shortcuts.firstOrNull { it.id == id } }
+                            if (draggingSite != null && dragTileWidthPx > 0) {
+                                val density = androidx.compose.ui.platform.LocalDensity.current
+                                val tileWidthDp = with(density) { dragTileWidthPx.toDp() }
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = sniffColors.surfaceCard,
+                                    border = BorderStroke(1.8.dp, MaterialTheme.colorScheme.primary),
+                                    shadowElevation = 12.dp,
+                                    modifier = Modifier
+                                        .zIndex(20f)
+                                        .offset {
+                                            IntOffset(
+                                                (dragFingerInContainer.x - dragFingerOffsetFromTile.x).roundToInt(),
+                                                (dragFingerInContainer.y - dragFingerOffsetFromTile.y).roundToInt()
+                                            )
                                         }
-                                        if (isEditingShortcuts) {
-                                            Surface(
-                                                shape = CircleShape,
-                                                color = MaterialTheme.colorScheme.error,
-                                                shadowElevation = 2.dp,
-                                                modifier = Modifier
-                                                    .align(Alignment.TopEnd)
-                                                    .padding(4.dp)
-                                                    .size(20.dp)
-                                                    .clip(CircleShape)
-                                                    .clickable {
-                                                        onSaveShortcuts(shortcuts.filterNot { it.id == site.id })
-                                                    }
-                                            ) {
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    Icon(
-                                                        Icons.Default.Close,
-                                                        contentDescription = "Remove ${site.name}",
-                                                        tint = Color.White,
-                                                        modifier = Modifier.size(13.dp)
-                                                    )
-                                                }
-                                            }
+                                        .width(tileWidthDp)
+                                        .graphicsLayer {
+                                            scaleX = 1.07f
+                                            scaleY = 1.07f
+                                            alpha = 0.96f
                                         }
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.padding(12.dp)
+                                    ) {
+                                        ShortcutBrandLogo(shortcut = draggingSite, size = 36.dp)
+                                        Text(
+                                            text = draggingSite.name,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
-                                }
-                                repeat(3 - rowItems.size) {
-                                    Spacer(Modifier.weight(1f))
                                 }
                             }
                         }
@@ -2658,6 +3258,25 @@ private fun ShortcutBrandLogo(
                         close()
                     }
                     drawPath(playPath, color = bgColor)
+                }
+            }
+            "ytmusic" -> {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = this.size.width
+                    val h = this.size.height
+                    drawCircle(
+                        color = Color.White,
+                        radius = w * 0.275f,
+                        center = Offset(w / 2f, h / 2f),
+                        style = Stroke(width = w * 0.065f)
+                    )
+                    val playPath = Path().apply {
+                        moveTo(w * 0.435f, h * 0.375f)
+                        lineTo(w * 0.435f, h * 0.625f)
+                        lineTo(w * 0.635f, h * 0.50f)
+                        close()
+                    }
+                    drawPath(playPath, color = Color.White)
                 }
             }
             "instagram" -> {

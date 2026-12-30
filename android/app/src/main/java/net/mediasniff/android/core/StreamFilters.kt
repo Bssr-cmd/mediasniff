@@ -7,7 +7,9 @@ import java.util.Locale
  * Shared network/stream noise filters ported from background/service-worker.js.
  */
 object StreamFilters {
-    private val SEGMENT_EXTENSIONS = Regex("""\.(ts|m4s|m4f|cmfv|cmfa|cmft)(\?|#|$)""", RegexOption.IGNORE_CASE)
+    private val SEGMENT_EXTENSIONS = Regex("""\.(ts|m4s|m4f|cmfv|cmfa|cmft|m2ts)(\?|#|$)""", RegexOption.IGNORE_CASE)
+    private val M3U8_PATH = Regex("""\.m3u8(\?|#|$)""", RegexOption.IGNORE_CASE)
+    private val MPD_PATH = Regex("""\.mpd(\?|#|$)""", RegexOption.IGNORE_CASE)
     private val SEGMENT_URL_PATTERNS = listOf(
         Regex("""/seg-\d+""", RegexOption.IGNORE_CASE),
         Regex("""/segment\d+""", RegexOption.IGNORE_CASE),
@@ -42,13 +44,22 @@ object StreamFilters {
 
     fun isSegmentOrCdnChunk(url: String): Boolean {
         val lower = url.lowercase(Locale.US)
-        if (".m3u8" in lower || ".mpd" in lower || "master.json" in lower) return false
+        if (M3U8_PATH.containsMatchIn(lower) || MPD_PATH.containsMatchIn(lower) || "master.json" in lower) return false
         if (SEGMENT_EXTENSIONS.containsMatchIn(lower)) return true
         if (SEGMENT_URL_PATTERNS.any { it.containsMatchIn(lower) }) return true
         if (VIMEO_ADAPTIVE_CHUNK.containsMatchIn(lower)) return true
         if (INSTAGRAM_CDN.containsMatchIn(lower)) return true
         if ("init.mp4" in lower || "init_" in lower) return true
         return false
+    }
+
+    fun isManifestPathUrl(url: String, kind: String): Boolean {
+        if (isSegmentOrCdnChunk(url)) return false
+        return if (kind.equals("m3u8", ignoreCase = true)) {
+            M3U8_PATH.containsMatchIn(url)
+        } else {
+            MPD_PATH.containsMatchIn(url)
+        }
     }
 
     fun isVimeoAdaptiveChunk(url: String): Boolean = VIMEO_ADAPTIVE_CHUNK.containsMatchIn(url)
@@ -145,11 +156,11 @@ object StreamFilters {
         }
     }
 
+    // Preserve auth/signing params (token, sig, hdnea, hdnts, expires, hmac, policy)
+    // while stripping only truly ephemeral playback/tracking query params (getCanonicalMediaKey parity).
     private val VOLATILE_QUERY_PARAMS = setOf(
-        "token", "exp", "expires", "hmac", "sig", "signature", "policy", "key-pair-id",
-        "hdnea", "hash", "t", "ts", "_", "cb", "cachebust", "range", "bytestart", "byteend",
-        "sq", "rn", "rbuf", "rnd", "time", "timestamp", "pathsig", "rh", "qsr", "omit",
-        "ext-subs", "locale", "sf", "r", "jplx", "dmpr", "igsh", "si", "pp"
+        "range", "bytestart", "byteend", "sq", "rn", "rbuf",
+        "_", "ts", "t", "cb", "cachebust", "rnd", "igsh", "si", "pp"
     )
 
     /**
@@ -216,6 +227,27 @@ object StreamFilters {
     fun isYouTubeUrl(url: String): Boolean {
         val lower = url.lowercase(Locale.US)
         return "youtube.com/" in lower || "youtu.be/" in lower || "youtube-nocookie.com/" in lower
+    }
+
+    fun extractYouTubePlaylistId(url: String?): String? {
+        if (url.isNullOrBlank() || !isYouTubeUrl(url)) return null
+        return runCatching {
+            Uri.parse(url).getQueryParameter("list")?.takeIf { it.isNotBlank() && it.length >= 4 }
+        }.getOrNull() ?: Regex("""[?&]list=([a-zA-Z0-9_-]{4,})""").find(url)?.groupValues?.getOrNull(1)
+    }
+
+    fun isPureYouTubePlaylistUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val plId = extractYouTubePlaylistId(url) ?: return false
+        val path = runCatching { Uri.parse(url).path.orEmpty().lowercase(Locale.US) }.getOrDefault("")
+        return path.startsWith("/playlist") || ("/watch" !in path && "/shorts" !in path && "/live" !in path && plId.isNotBlank())
+    }
+
+    fun isMusicSiteUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val host = runCatching { Uri.parse(url).host }.getOrNull().orEmpty().lowercase(Locale.US)
+        return host == "music.youtube.com" || host.endsWith(".music.youtube.com") ||
+            host == "soundcloud.com" || host.endsWith(".soundcloud.com")
     }
 
     fun canonicalDirectUrl(url: String): String {

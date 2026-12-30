@@ -18,8 +18,130 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Fallback: uses Android MediaExtractor + MediaMuxer for ISO BMFF MP4 + M4A tracks.
  */
 class OnDeviceMuxer(private val context: Context) {
+    data class MuxAudioTrack(
+        val file: File,
+        val language: String = "und",
+        val title: String = "Audio"
+    )
+
+    data class MuxSubtitleTrack(
+        val file: File,
+        val language: String = "und",
+        val title: String = "Subtitle"
+    )
+
+    companion object {
+        private val ISO_639_1_TO_2 = mapOf(
+            "en" to "eng", "hi" to "hin", "ta" to "tam", "te" to "tel", "ml" to "mal",
+            "kn" to "kan", "bn" to "ben", "mr" to "mar", "gu" to "guj", "pa" to "pan",
+            "ur" to "urd", "es" to "spa", "fr" to "fre", "de" to "ger", "it" to "ita",
+            "pt" to "por", "ru" to "rus", "ja" to "jpn", "ko" to "kor", "zh" to "chi",
+            "ar" to "ara", "tr" to "tur", "vi" to "vie", "th" to "tha", "id" to "ind",
+            "ms" to "may", "nl" to "dut", "pl" to "pol", "uk" to "ukr", "sv" to "swe",
+            "no" to "nor", "da" to "dan", "fi" to "fin", "cs" to "ces", "el" to "ell",
+            "he" to "heb", "ro" to "rum", "hu" to "hun", "bg" to "bul", "hr" to "hrv",
+            "sr" to "srp", "sk" to "slo", "sl" to "slv", "lt" to "lit", "lv" to "lav",
+            "et" to "est"
+        )
+
+        fun toMatroskaLang(lang: String?): String {
+            if (lang.isNullOrBlank()) return "und"
+            val base = lang.trim().lowercase(java.util.Locale.US).split('-', '_')[0]
+            return ISO_639_1_TO_2[base]
+                ?: if (base.length == 3 && base.all { it in 'a'..'z' }) base else "und"
+        }
+    }
+
     @Volatile
     private var lastFfmpegStderr: String = ""
+
+    fun muxMkv(
+        videoFile: File,
+        audioTracks: List<MuxAudioTrack>,
+        subtitleTracks: List<MuxSubtitleTrack>,
+        outputFile: File,
+        cancelFlag: AtomicBoolean? = null
+    ): File {
+        fun buildArgs(audioCodecArgs: List<String>, subCodec: String?, includeSubs: Boolean): List<String> {
+            val subs = if (includeSubs) subtitleTracks.filter { it.file.exists() && it.file.length() > 8L } else emptyList()
+            return buildList {
+                addAll(
+                    listOf(
+                        "-y",
+                        "-probesize", "50M",
+                        "-analyzeduration", "50M",
+                        "-fflags", "+genpts+discardcorrupt",
+                        "-err_detect", "ignore_err",
+                        "-ignore_unknown",
+                        "-i", videoFile.absolutePath
+                    )
+                )
+                audioTracks.forEach { aud ->
+                    addAll(listOf("-i", aud.file.absolutePath))
+                }
+                subs.forEach { sub ->
+                    addAll(listOf("-i", sub.file.absolutePath))
+                }
+
+                addAll(listOf("-map", "0:v:0"))
+                audioTracks.forEachIndexed { idx, _ ->
+                    addAll(listOf("-map", "${idx + 1}:a:0?"))
+                }
+                subs.forEachIndexed { idx, _ ->
+                    addAll(listOf("-map", "${1 + audioTracks.size + idx}:s:0?"))
+                }
+
+                addAll(listOf("-c:v", "copy"))
+                addAll(audioCodecArgs)
+                if (subs.isNotEmpty() && subCodec != null) {
+                    addAll(listOf("-c:s", subCodec))
+                }
+
+                audioTracks.forEachIndexed { idx, aud ->
+                    val iso = toMatroskaLang(aud.language)
+                    addAll(listOf("-metadata:s:a:$idx", "language=$iso"))
+                    if (aud.title.isNotBlank()) {
+                        addAll(listOf("-metadata:s:a:$idx", "title=${aud.title}"))
+                    }
+                    addAll(listOf("-disposition:a:$idx", if (idx == 0) "default" else "0"))
+                }
+                subs.forEachIndexed { idx, sub ->
+                    val iso = toMatroskaLang(sub.language)
+                    addAll(listOf("-metadata:s:s:$idx", "language=$iso"))
+                    if (sub.title.isNotBlank()) {
+                        addAll(listOf("-metadata:s:s:$idx", "title=${sub.title}"))
+                    }
+                    addAll(listOf("-disposition:s:$idx", "0"))
+                }
+
+                addAll(listOf("-max_muxing_queue_size", "4096", "-avoid_negative_ts", "make_zero"))
+                addAll(listOf("-f", "matroska", outputFile.absolutePath))
+            }
+        }
+
+        val attempts = buildList {
+            if (subtitleTracks.isNotEmpty()) {
+                add(buildArgs(listOf("-c:a", "copy"), "srt", includeSubs = true))
+                add(buildArgs(listOf("-c:a", "copy"), "copy", includeSubs = true))
+                add(buildArgs(listOf("-c:a", "aac", "-b:a", "192k"), "srt", includeSubs = true))
+            }
+            add(buildArgs(listOf("-c:a", "copy"), null, includeSubs = false))
+            add(buildArgs(listOf("-c:a", "aac", "-b:a", "192k"), null, includeSubs = false))
+        }
+
+        for (args in attempts) {
+            runCatching { outputFile.delete() }
+            if (runFfmpeg(args, cancelFlag) && outputFile.exists() && outputFile.length() > 1024L) {
+                cleanupTempInputs(videoFile, null, outputFile)
+                audioTracks.forEach { if (it.file.absolutePath != outputFile.absolutePath) runCatching { it.file.delete() } }
+                subtitleTracks.forEach { if (it.file.absolutePath != outputFile.absolutePath) runCatching { it.file.delete() } }
+                return outputFile
+            }
+        }
+
+        val errNote = lastFfmpegStderr.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+        throw IllegalStateException("On-device MKV muxer failed$errNote")
+    }
 
     fun muxVideoAndAudio(
         videoFile: File,
@@ -36,8 +158,14 @@ class OnDeviceMuxer(private val context: Context) {
             }
         }
 
+        if (outputFile.extension.equals("mkv", ignoreCase = true)) {
+            val auds = if (audioFile != null) listOf(MuxAudioTrack(audioFile)) else emptyList()
+            return muxMkv(videoFile, auds, emptyList(), outputFile, cancelFlag)
+        }
+
         val totalInputBytes = videoFile.length() + (audioFile?.length() ?: 0L)
-        val fastStartFlags = if (totalInputBytes <= 150L * 1024L * 1024L) {
+        val isMp4Out = !outputFile.extension.equals("webm", ignoreCase = true)
+        val fastStartFlags = if (isMp4Out && totalInputBytes <= 150L * 1024L * 1024L) {
             listOf("-movflags", "+faststart")
         } else {
             emptyList()

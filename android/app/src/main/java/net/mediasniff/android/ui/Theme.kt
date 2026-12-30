@@ -20,6 +20,49 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import coil.request.ImageRequest
+
+private val YT_ID_EXTRACT_REGEX = Regex("""(?:v=|youtu\.be/|/shorts/|/live/|/embed/|/vi/)([a-zA-Z0-9_-]{11})""")
+
+fun resolveMediaThumbUrl(
+    rawThumb: String?,
+    mediaUrl: String? = null,
+    pageUrl: String? = null
+): String? {
+    val clean = rawThumb?.takeIf { it.startsWith("http", ignoreCase = true) }
+    if (clean != null) {
+        if ("i.ytimg.com/vi/" in clean && "maxres" in clean) {
+            val ytId = YT_ID_EXTRACT_REGEX.find(clean)?.groupValues?.getOrNull(1)
+            if (ytId != null) return "https://i.ytimg.com/vi/$ytId/hqdefault.jpg"
+        }
+        return clean
+    }
+    val ytId = listOfNotNull(pageUrl, mediaUrl)
+        .firstNotNullOfOrNull { YT_ID_EXTRACT_REGEX.find(it)?.groupValues?.getOrNull(1) }
+    return ytId?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
+}
+
+fun buildMediaThumbRequest(
+    context: Context,
+    thumbUrl: String,
+    referer: String? = null,
+    headers: Map<String, String> = emptyMap()
+): ImageRequest {
+    val ua = headers["User-Agent"]
+        ?: headers["user-agent"]
+        ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    val ref = referer?.takeIf { it.startsWith("http", ignoreCase = true) }
+        ?: headers["Referer"]
+        ?: headers["referer"]
+    return ImageRequest.Builder(context)
+        .data(thumbUrl)
+        .addHeader("User-Agent", ua)
+        .apply {
+            if (!ref.isNullOrBlank()) addHeader("Referer", ref)
+        }
+        .crossfade(true)
+        .build()
+}
 
 // Stitch Design Tokens — MediaSniff UI Redesign
 val BrandBlue = Color(0xFF004AC6)

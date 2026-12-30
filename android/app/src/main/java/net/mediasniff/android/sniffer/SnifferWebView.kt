@@ -68,9 +68,10 @@ object SnifferWebViewFactory {
                 val isActive = holder === activeMediaHolder
                 holder.setTabForegroundState(isForegroundTab = isActive, keepAliveInBg = keepMediaAlive)
             }
+            activeMediaHolder?.resumeFromAppBackground(forceResume = false)
         } else if (!keepMediaAlive) {
             snapshot.forEach { holder ->
-                holder.pauseMedia()
+                holder.pauseForAppBackground()
                 holder.setTabForegroundState(isForegroundTab = false, keepAliveInBg = false)
             }
             activeMediaHolder?.webView?.pauseTimers()
@@ -93,6 +94,16 @@ object SnifferWebViewFactory {
                 holder.webView.pauseTimers()
                 holder.webView.destroy()
             }
+        }
+    }
+
+    fun clearAllWebCaches() {
+        val snapshot = synchronized(trackedHolders) { trackedHolders.toList() }
+        Handler(Looper.getMainLooper()).post {
+            snapshot.forEach { holder ->
+                runCatching { holder.webView.clearCache(true) }
+            }
+            activeMediaHolder?.let { runCatching { it.webView.clearCache(true) } }
         }
     }
 
@@ -166,6 +177,20 @@ object SnifferWebViewFactory {
             )
         }
 
+        fun pauseForAppBackground() {
+            webView.evaluateJavascript(
+                "if(window.__msPauseForAppBackground){window.__msPauseForAppBackground();}else{document.querySelectorAll('video,audio').forEach(m=>{try{m.pause()}catch(_){}});}",
+                null
+            )
+        }
+
+        fun resumeFromAppBackground(forceResume: Boolean = false) {
+            webView.evaluateJavascript(
+                "if(window.__msResumeFromAppBackground){window.__msResumeFromAppBackground($forceResume);}",
+                null
+            )
+        }
+
         fun resumePlayback() {
             webView.evaluateJavascript(
                 "if(window.__msResumePlayback){window.__msResumePlayback();}",
@@ -197,6 +222,13 @@ object SnifferWebViewFactory {
         fun markBgTransition() {
             webView.evaluateJavascript(
                 "if(window.__msMarkBgTransition){window.__msMarkBgTransition();}",
+                null
+            )
+        }
+
+        fun markFullscreenTransition() {
+            webView.evaluateJavascript(
+                "if(window.__msMarkFullscreenTransition){window.__msMarkFullscreenTransition();}",
                 null
             )
         }
@@ -326,7 +358,10 @@ object SnifferWebViewFactory {
 
         val webView = MediaSniffWebView(
             context = context,
-            keepPlayingInBackground = { holderRef?.isBackgroundPlayEnabled ?: initialBackgroundPlayEnabled },
+            keepPlayingInBackground = {
+                (holderRef?.isBackgroundPlayEnabled ?: initialBackgroundPlayEnabled) ||
+                    StreamFilters.isMusicSiteUrl(cachedUrl)
+            },
             isDesktopModeNow = { holderRef?.isDesktopMode ?: initialDesktopMode }
         ).apply {
             CookieManager.getInstance().setAcceptCookie(true)
@@ -482,10 +517,12 @@ object SnifferWebViewFactory {
                     val v = view ?: return
                     val cb = callback ?: return
                     v.keepScreenOn = true
+                    holderRef?.markFullscreenTransition()
                     onEnterFullscreen(v, cb)
                 }
 
                 override fun onHideCustomView() {
+                    holderRef?.markFullscreenTransition()
                     onExitFullscreen()
                 }
 
@@ -551,7 +588,8 @@ object SnifferWebViewFactory {
                     }
                     val adEnabledNow = holderRef?.isAdBlockEnabled ?: initialAdBlockEnabled
                     val sniffEnabledNow = holderRef?.isSnifferEnabled ?: initialSnifferEnabled
-                    val bgEnabledNow = holderRef?.isBackgroundPlayEnabled ?: initialBackgroundPlayEnabled
+                    val bgEnabledNow = (holderRef?.isBackgroundPlayEnabled ?: initialBackgroundPlayEnabled) ||
+                        StreamFilters.isMusicSiteUrl(url)
                     val deskEnabledNow = holderRef?.isDesktopMode ?: initialDesktopMode
                     val screenDpNow = view?.let { calcScreenDp(it) } ?: initScreenDp
                     val runtimeFlags = "window.__msScreenDp=$screenDpNow;window.__msAdBlockEnabled=$adEnabledNow;window.__msSnifferEnabled=$sniffEnabledNow;window.__msBackgroundPlayEnabled=$bgEnabledNow;window.__msDesktopMode=$deskEnabledNow;"
@@ -589,7 +627,8 @@ object SnifferWebViewFactory {
                     }
                     val adEnabled = holderRef?.isAdBlockEnabled ?: initialAdBlockEnabled
                     val sniffEnabled = holderRef?.isSnifferEnabled ?: initialSnifferEnabled
-                    val bgEnabled = holderRef?.isBackgroundPlayEnabled ?: initialBackgroundPlayEnabled
+                    val bgEnabled = (holderRef?.isBackgroundPlayEnabled ?: initialBackgroundPlayEnabled) ||
+                        StreamFilters.isMusicSiteUrl(url)
                     val deskEnabled = (view?.settings?.userAgentString?.contains("X11; Linux") == true ||
                         view?.settings?.userAgentString?.contains("Windows NT") == true) ||
                         (holderRef?.isDesktopMode ?: initialDesktopMode)
@@ -744,6 +783,10 @@ object SnifferWebViewFactory {
                 ?: Regex("""[?&]docid=([a-zA-Z0-9_-]{11})""").find(requestUrl)?.groupValues?.getOrNull(1)
                 ?: return
 
+            Regex("""[?&]pot=([^&#]+)""").find(requestUrl)?.groupValues?.getOrNull(1)
+                ?.takeIf { it.length >= 20 }
+                ?.let { pot -> registry.attachYouTubePoToken(videoId, android.net.Uri.decode(pot), tabId) }
+
             val isAudio = "mime=audio" in lower || "itag=140" in lower || "itag=251" in lower || "itag=139" in lower
             val isVideo = !isAudio && ("mime=video" in lower || "itag=" in lower)
             if (!isAudio && !isVideo) return
@@ -789,8 +832,8 @@ object SnifferWebViewFactory {
 
         // 4. Classify manifests & progressive files
         val type = when {
-            ".m3u8" in lower -> StreamType.HLS
-            ".mpd" in lower -> StreamType.DASH
+            StreamFilters.isManifestPathUrl(requestUrl, "m3u8") -> StreamType.HLS
+            StreamFilters.isManifestPathUrl(requestUrl, "mpd") -> StreamType.DASH
             "master.json" in lower && "vimeocdn.com" in lower -> StreamType.VIMEO
             DIRECT_MEDIA_REGEX.containsMatchIn(lower) -> StreamType.DIRECT
             else -> return

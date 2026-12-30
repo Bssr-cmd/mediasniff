@@ -11,14 +11,16 @@ import kotlinx.coroutines.withContext
 import net.mediasniff.android.BuildConfig
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 
 /**
- * Checks GitHub Releases for newer APK builds, downloads them with progress into cacheDir/updates,
- * and triggers Android's native PackageInstaller via FileProvider.
+ * Checks GitHub Releases (with zero-rate-limit web redirect + CHANGELOG.md fallback) for newer
+ * APK builds, aggregates changelogs between versions, downloads APKs with progress into
+ * cacheDir/updates, and triggers Android's native PackageInstaller via FileProvider.
  */
 class AppUpdateManager(private val context: Context) {
     data class AppReleaseInfo(
@@ -47,60 +49,74 @@ class AppUpdateManager(private val context: Context) {
         .build()
 
     suspend fun checkLatestRelease(): CheckResult = withContext(Dispatchers.IO) {
-        try {
+        val currentVer = BuildConfig.VERSION_NAME
+        val apiResult = tryCheckViaApi(currentVer)
+        if (apiResult != null) return@withContext apiResult
+        tryCheckViaWebRedirect(currentVer)
+    }
+
+    private fun tryCheckViaApi(currentVer: String): CheckResult? {
+        return try {
             val req = Request.Builder()
-                .url(RELEASES_API_URL)
+                .url(RELEASES_LIST_URL)
                 .header("Accept", "application/vnd.github+json")
                 .header("User-Agent", "MediaSniff-Android/${BuildConfig.VERSION_NAME}")
                 .build()
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext CheckResult.Error("GitHub check failed (HTTP ${resp.code})")
-                }
-                val body = resp.body?.string().orEmpty()
-                if (body.isBlank()) {
-                    return@withContext CheckResult.Error("Empty response from GitHub")
-                }
-                val json = JSONObject(body)
-                if (json.optBoolean("draft", false)) {
-                    return@withContext CheckResult.UpToDate(BuildConfig.VERSION_NAME)
-                }
-                val tag = json.optString("tag_name").trim()
-                val remoteVer = tag.removePrefix("v").removePrefix("V").trim()
-                if (remoteVer.isBlank() || !isNewerVersion(remoteVer, BuildConfig.VERSION_NAME)) {
-                    return@withContext CheckResult.UpToDate(BuildConfig.VERSION_NAME)
-                }
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string().orEmpty().trim()
+                if (!body.startsWith("[")) return null
+                val arr = JSONArray(body)
+                if (arr.length() == 0) return null
 
-                val assets = json.optJSONArray("assets")
+                var latestApkRelease: JSONObject? = null
                 var chosenUrl = ""
                 var chosenName = ""
                 var chosenSize = 0L
-                if (assets != null) {
-                    for (i in 0 until assets.length()) {
-                        val a = assets.optJSONObject(i) ?: continue
-                        val name = a.optString("name")
-                        if (!name.endsWith(".apk", ignoreCase = true)) continue
-                        val dlUrl = a.optString("browser_download_url")
-                        if (dlUrl.isBlank()) continue
-                        if (chosenUrl.isBlank() || "arm64" in name.lowercase()) {
-                            chosenUrl = dlUrl
-                            chosenName = name
-                            chosenSize = a.optLong("size", 0L)
-                            if ("arm64" in name.lowercase()) break
+                val combinedNotes = mutableListOf<String>()
+
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (obj.optBoolean("draft", false) || obj.optBoolean("prerelease", false)) continue
+                    val tag = obj.optString("tag_name").trim()
+                    val remoteVer = tag.removePrefix("v").removePrefix("V").trim()
+                    if (remoteVer.isBlank() || !isNewerVersion(remoteVer, currentVer)) continue
+
+                    if (latestApkRelease == null) {
+                        val picked = pickApkAsset(obj)
+                        if (picked != null) {
+                            latestApkRelease = obj
+                            chosenUrl = picked.first
+                            chosenName = picked.second
+                            chosenSize = picked.third
                         }
                     }
-                }
-                if (chosenUrl.isBlank()) {
-                    return@withContext CheckResult.Error("Release $tag has no APK asset yet.")
+
+                    val relBody = obj.optString("body").trim()
+                    if (relBody.isNotBlank()) {
+                        combinedNotes += "$tag\n$relBody"
+                    } else {
+                        combinedNotes += tag
+                    }
                 }
 
-                val notes = json.optString("body").trim()
-                    .ifBlank { "Bug fixes, performance improvements, and latest platform updates." }
-                val title = json.optString("name").trim().ifBlank { "MediaSniff $tag" }
+                val targetObj = latestApkRelease ?: return CheckResult.UpToDate(currentVer)
+                val topTag = targetObj.optString("tag_name").trim()
+                val topVer = topTag.removePrefix("v").removePrefix("V").trim()
+                val title = targetObj.optString("name").trim().ifBlank { "MediaSniff $topTag" }
+
+                val changelogDiff = extractChangelogBetween(fetchChangelogMarkdown(), currentVer)
+                val notes = when {
+                    changelogDiff.isNotBlank() && combinedNotes.size > 1 -> changelogDiff
+                    changelogDiff.isNotBlank() && (targetObj.optString("body").isBlank() || "## " in changelogDiff) -> changelogDiff
+                    combinedNotes.isNotEmpty() -> combinedNotes.joinToString("\n\n---\n\n")
+                    else -> "Bug fixes, performance improvements, and latest platform updates."
+                }
+
                 CheckResult.UpdateAvailable(
                     AppReleaseInfo(
-                        tagName = tag,
-                        versionName = remoteVer,
+                        tagName = topTag,
+                        versionName = topVer,
                         title = title,
                         notes = notes,
                         apkUrl = chosenUrl,
@@ -109,9 +125,120 @@ class AppUpdateManager(private val context: Context) {
                     )
                 )
             }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Zero-rate-limit GitHub web fallback: follows github.com/.../releases/latest redirect to resolve
+     * the latest tag, verifies the arm64 APK download endpoint via HEAD, and pulls diff notes from CHANGELOG.md.
+     */
+    private fun tryCheckViaWebRedirect(currentVer: String): CheckResult {
+        return try {
+            val req = Request.Builder()
+                .url(WEB_LATEST_URL)
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36")
+                .build()
+            val resolvedTag = client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return CheckResult.Error("GitHub check failed (HTTP ${resp.code})")
+                }
+                val finalUrl = resp.request.url.toString()
+                val tag = Regex("""/releases/tag/([^/?#]+)""").find(finalUrl)?.groupValues?.getOrNull(1)?.trim()
+                tag.orEmpty()
+            }
+            if (resolvedTag.isBlank()) {
+                return CheckResult.Error("Could not detect latest GitHub release tag")
+            }
+            val remoteVer = resolvedTag.removePrefix("v").removePrefix("V").trim()
+            if (remoteVer.isBlank() || !isNewerVersion(remoteVer, currentVer)) {
+                return CheckResult.UpToDate(currentVer)
+            }
+
+            val apkName = "MediaSniff-$resolvedTag-arm64-v8a.apk"
+            val apkUrl = "https://github.com/Bssr-cmd/mediasniff/releases/download/$resolvedTag/$apkName"
+            val headReq = Request.Builder()
+                .url(apkUrl)
+                .head()
+                .header("User-Agent", "MediaSniff-Android/${BuildConfig.VERSION_NAME}")
+                .build()
+            var apkSize = 0L
+            val apkExists = runCatching {
+                client.newCall(headReq).execute().use { headResp ->
+                    apkSize = headResp.header("Content-Length")?.toLongOrNull() ?: 0L
+                    headResp.isSuccessful
+                }
+            }.getOrDefault(false)
+            if (!apkExists) {
+                return CheckResult.Error("Release $resolvedTag APK is still uploading on GitHub Actions.")
+            }
+
+            val notes = extractChangelogBetween(fetchChangelogMarkdown(), currentVer)
+                .ifBlank { "Bug fixes, performance improvements, and latest platform updates." }
+
+            CheckResult.UpdateAvailable(
+                AppReleaseInfo(
+                    tagName = resolvedTag,
+                    versionName = remoteVer,
+                    title = "MediaSniff $resolvedTag",
+                    notes = notes,
+                    apkUrl = apkUrl,
+                    apkName = apkName,
+                    sizeBytes = apkSize
+                )
+            )
         } catch (e: Exception) {
             CheckResult.Error(e.message ?: "Network error while checking updates")
         }
+    }
+
+    suspend fun fetchChangelogNotes(): String = withContext(Dispatchers.IO) {
+        fetchChangelogMarkdown()
+            ?.takeIf { it.isNotBlank() }
+            ?: loadBundledChangelog()
+            ?: "No changelog notes available yet."
+    }
+
+    private fun fetchChangelogMarkdown(): String? {
+        return runCatching {
+            val req = Request.Builder()
+                .url(RAW_CHANGELOG_URL)
+                .header("User-Agent", "MediaSniff-Android/${BuildConfig.VERSION_NAME}")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                resp.body?.string()?.trim()?.takeIf { it.isNotBlank() }
+            }
+        }.getOrNull() ?: loadBundledChangelog()
+    }
+
+    private fun loadBundledChangelog(): String? {
+        return runCatching {
+            context.assets.open("CHANGELOG.md").bufferedReader().use { it.readText().trim() }
+                .takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    private fun pickApkAsset(releaseJson: JSONObject): Triple<String, String, Long>? {
+        val assets = releaseJson.optJSONArray("assets") ?: return null
+        var chosenUrl = ""
+        var chosenName = ""
+        var chosenSize = 0L
+        for (i in 0 until assets.length()) {
+            val a = assets.optJSONObject(i) ?: continue
+            val name = a.optString("name")
+            if (!name.endsWith(".apk", ignoreCase = true)) continue
+            val dlUrl = a.optString("browser_download_url")
+            if (dlUrl.isBlank()) continue
+            if (chosenUrl.isBlank() || "arm64" in name.lowercase()) {
+                chosenUrl = dlUrl
+                chosenName = name
+                chosenSize = a.optLong("size", 0L)
+                if ("arm64" in name.lowercase()) break
+            }
+        }
+        return if (chosenUrl.isNotBlank()) Triple(chosenUrl, chosenName, chosenSize) else null
     }
 
     suspend fun downloadApk(
@@ -119,7 +246,6 @@ class AppUpdateManager(private val context: Context) {
         onProgress: (percent: Float, downloadedBytes: Long, totalBytes: Long) -> Unit
     ): File = withContext(Dispatchers.IO) {
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        // Remove stale update APKs so cache stays compact
         updatesDir.listFiles()?.forEach { old ->
             if (old.isFile && old.name != release.apkName) {
                 runCatching { old.delete() }
@@ -211,8 +337,30 @@ class AppUpdateManager(private val context: Context) {
     }
 
     companion object {
-        private const val RELEASES_API_URL =
-            "https://api.github.com/repos/Bssr-cmd/mediasniff/releases/latest"
+        private const val RELEASES_LIST_URL =
+            "https://api.github.com/repos/Bssr-cmd/mediasniff/releases?per_page=15"
+        private const val WEB_LATEST_URL =
+            "https://github.com/Bssr-cmd/mediasniff/releases/latest"
+        private const val RAW_CHANGELOG_URL =
+            "https://raw.githubusercontent.com/Bssr-cmd/mediasniff/main/CHANGELOG.md"
+
+        fun extractChangelogBetween(markdown: String?, currentVersion: String): String {
+            if (markdown.isNullOrBlank()) return ""
+            val sectionRegex = Regex("""(?m)^##\s+\[?v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)\]?[^\r\n]*""")
+            val matches = sectionRegex.findAll(markdown).toList()
+            if (matches.isEmpty()) return ""
+            val chunks = mutableListOf<String>()
+            for (idx in matches.indices) {
+                val m = matches[idx]
+                val ver = m.groupValues[1]
+                if (!isNewerVersion(ver, currentVersion)) continue
+                val start = m.range.first
+                val end = if (idx + 1 < matches.size) matches[idx + 1].range.first else markdown.length
+                val slice = markdown.substring(start, end).trim()
+                if (slice.isNotBlank()) chunks += slice
+            }
+            return chunks.joinToString("\n\n")
+        }
 
         fun isNewerVersion(remote: String, current: String): Boolean {
             val rParts = parseVersionParts(remote)

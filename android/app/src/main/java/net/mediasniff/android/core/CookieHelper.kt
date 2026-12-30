@@ -38,7 +38,15 @@ object CookieHelper {
                 null
             } ?: continue
 
-            val domain = if (host.startsWith(".")) host else ".$host"
+            val lowerHost = host.lowercase(java.util.Locale.US)
+            val cookieDomain = when {
+                lowerHost.endsWith(".youtube.com") || lowerHost == "youtube.com" -> ".youtube.com"
+                lowerHost.endsWith(".instagram.com") || lowerHost == "instagram.com" -> ".instagram.com"
+                lowerHost.endsWith(".x.com") || lowerHost == "x.com" -> ".x.com"
+                lowerHost.endsWith(".twitter.com") || lowerHost == "twitter.com" -> ".twitter.com"
+                lowerHost.endsWith(".vimeo.com") || lowerHost == "vimeo.com" -> ".vimeo.com"
+                else -> if (host.startsWith(".")) host else ".$host"
+            }
             val isSecure = rawUrl.startsWith("https://", ignoreCase = true)
             val expiry = (System.currentTimeMillis() / 1000L) + 86400L * 30L
 
@@ -48,9 +56,9 @@ object CookieHelper {
                 val name = part.substring(0, eq).trim()
                 val value = part.substring(eq + 1).trim()
                 if (name.isEmpty()) continue
-                val dedupeKey = "$domain|$name"
+                val dedupeKey = "$cookieDomain|$name"
                 if (!seenKeys.add(dedupeKey)) continue
-                lines += "$domain\tTRUE\t/\t${if (isSecure) "TRUE" else "FALSE"}\t$expiry\t$name\t$value"
+                lines += "$cookieDomain\tTRUE\t/\t${if (isSecure) "TRUE" else "FALSE"}\t$expiry\t$name\t$value"
                 addedCount++
             }
         }

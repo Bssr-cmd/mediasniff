@@ -45,7 +45,7 @@ class MediaSniffApp : Application() {
         preferences = AppPreferences(this)
         onDeviceMuxer = OnDeviceMuxer(this)
         hlsDashEngine = HlsDashEngine(this, onDeviceMuxer)
-        youTubeEngine = YouTubeInnertubeEngine(hlsDashEngine, onDeviceMuxer)
+        youTubeEngine = YouTubeInnertubeEngine(this, hlsDashEngine, onDeviceMuxer)
         registry = MediaRegistry(DownloadHistoryStore(this), hlsDashEngine)
         downloadEngine = DownloadEngine(this, youTubeEngine, hlsDashEngine)
         directDownloader = DirectDownloader()

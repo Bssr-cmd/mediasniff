@@ -19,8 +19,9 @@ enum class DownloadStatus {
 }
 
 enum class DownloadActionMode {
-    SMART,  // Default "Download": On-device Innertube/HLS/DASH/Direct + auto-fallback to yt-dlp
-    MUX,    // "Mux": Forces on-device stream download + FFmpeg/MediaMuxer muxing
+    SMART,  // Default "Download": On-device Innertube/HLS/DASH/Direct (+ MKV when subtitles/multi-audio)
+    MUX,    // "Mux": Forces on-device stream download + FFmpeg/MKV/MP4 muxing
+    AUDIO,  // "Audio": Extracts and saves selected audio track only
     YTDLP   // "yt-dlp": Forces youtubedl-android (yt-dlp + ffmpeg)
 }
 
@@ -55,7 +56,29 @@ data class AudioOption(
     val url: String,
     val language: String? = null,
     val bitrate: Long = 0L,
-    val isDash: Boolean = false
+    val isDash: Boolean = false,
+    val isDefault: Boolean = false,
+    val isContainerChoice: Boolean = false
+)
+
+data class RawYtFormat(
+    val itag: Int = 0,
+    val mimeType: String = "",
+    val qualityLabel: String = "",
+    val bitrate: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0,
+    val fps: Int = 0,
+    val audioChannels: Int = 2,
+    val lastModified: String = "0",
+    val xtags: String = "",
+    val targetDurationSec: Int = 0,
+    val contentLength: Long = 0L,
+    val url: String = "",
+    val signatureCipher: String = "",
+    val audioTrackId: String? = null,
+    val audioTrackName: String? = null,
+    val audioIsDefault: Boolean = false
 )
 
 data class SubtitleOption(
@@ -83,6 +106,12 @@ data class DetectedStream(
     val directAudioUrls: Map<String, String> = emptyMap(),
     val audioUrl: String? = null,
     val visitorData: String? = null,
+    val poToken: String? = null,
+    val jsUrl: String? = null,
+    val serverAbrStreamingUrl: String? = null,
+    val videoPlaybackUstreamerConfig: String? = null,
+    val rawAdaptiveFormats: List<RawYtFormat> = emptyList(),
+    val rawFormats: List<RawYtFormat> = emptyList(),
     val cachedManifestContent: String? = null,
     val youtubeId: String? = null,
     val vimeoId: String? = null,
@@ -110,6 +139,15 @@ data class DownloadTask(
     val fallbackVideoUrls: Map<String, String> = emptyMap(),
     val fallbackAudioUrls: Map<String, String> = emptyMap(),
     val visitorData: String? = null,
+    val poToken: String? = null,
+    val jsUrl: String? = null,
+    val serverAbrStreamingUrl: String? = null,
+    val videoPlaybackUstreamerConfig: String? = null,
+    val rawAdaptiveFormats: List<RawYtFormat> = emptyList(),
+    val rawFormats: List<RawYtFormat> = emptyList(),
+    val selectedAudios: List<AudioOption> = emptyList(),
+    val selectedSubtitles: List<SubtitleOption> = emptyList(),
+    val embedMkv: Boolean = false,
     val cachedManifestContent: String? = null,
     val headers: Map<String, String> = emptyMap(),
     val useCookies: Boolean = false,
@@ -130,6 +168,24 @@ data class DownloadTask(
     val completedAt: Long? = null
 )
 
+data class PlaylistVideoItem(
+    val videoId: String,
+    val url: String,
+    val title: String,
+    val channel: String? = null,
+    val durationSec: Long = 0L,
+    val thumbnailUrl: String? = null,
+    val index: Int = 0
+)
+
+data class DetectedPlaylist(
+    val playlistId: String,
+    val url: String,
+    val title: String,
+    val author: String? = null,
+    val videos: List<PlaylistVideoItem>
+)
+
 data class AppSettings(
     val defaultQuality: String = "1080",
     val audioFormat: String = "m4a",
@@ -140,5 +196,7 @@ data class AppSettings(
     val adBlockEnabled: Boolean = true,
     val snifferEnabled: Boolean = true,
     val backgroundPlayEnabled: Boolean = false,
+    val maxConcurrentDownloads: Int = 2,
+    val wifiOnlyDownloads: Boolean = false,
     val ytDlpVersion: String = "bundled"
 )

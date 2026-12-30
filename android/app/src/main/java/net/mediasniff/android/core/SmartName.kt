@@ -2,15 +2,17 @@ package net.mediasniff.android.core
 
 import android.net.Uri
 import java.net.URLDecoder
+import java.text.Normalizer
 import java.util.Locale
 
 /**
  * Port of lib/smartname.js + popup.js getSmartName() —
- * produces clean, human-readable titles and valid Android filenames across all sites.
+ * produces clean, Unicode-safe titles and valid Android filenames across all sites.
  */
 object SmartName {
     private const val DEFAULT_MAX_LENGTH = 120
-    private val INVALID_CHARS = Regex("""[<>:"/\\|?*\u0000-\u001f]""")
+    private val INVALID_CHARS = Regex("""[<>:"/\\|?*\u0000-\u001f\u007f-\u009f]""")
+    private val INVISIBLE_AND_BIDI = Regex("""[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\uFFF0-\uFFFF]""")
     private val RESERVED_NAMES = Regex("""^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$""", RegexOption.IGNORE_CASE)
     private val SITE_SUFFIX = Regex(
         """\s*[-–—|•·]\s*(YouTube|Vimeo|Dailymotion|Twitch|Facebook|Twitter|X|TikTok|Instagram|Reddit|OpenAI|Streamable|Bilibili).*$""",
@@ -18,14 +20,17 @@ object SmartName {
     )
     private val WATCH_SUFFIX = Regex("""\s*[-–—|]\s*(Watch|Official).*$""", RegexOption.IGNORE_CASE)
     private val GENERIC_STREAM_STEM = Regex(
-        """^(?:master|index|playlist|chunklist|manifest|video|audio|media|stream|videoplayback|\d+p|\d+k)(?:\.(?:m3u8|mpd|ts|mp4|webm|m4s|m4a))?$""",
+        """^(?:master|index|playlist|chunklist|manifest|video|audio|media|stream|prog|output|file|clip|segment|seg|videoplayback|v?\d+p|\d+k|\d+x\d+)(?:\.(?:m3u8|mpd|ts|mp4|webm|m4s|m4a|mkv|mp3|vtt|srt|aac|flv|mov))?$""",
         RegexOption.IGNORE_CASE
     )
     private val GENERIC_TITLES = setOf(
         "", "untitled", "video", "audio", "hls", "dash", "direct",
-        "instagram", "reel", "reels", "live video stream", "hls video",
-        "dash video", "media", "download", "youtube", "vimeo",
-        "watch", "shorts", "live", "embed", "clip", "player", "feed", "home"
+        "hls video", "hls stream", "dash video", "dash stream",
+        "instagram", "instagram reel", "reel", "reels", "live video stream",
+        "media", "download", "youtube", "vimeo", "facebook", "tiktok",
+        "watch", "shorts", "live", "embed", "clip", "player", "feed", "home",
+        "create next app", "next.js app", "react app", "vite app", "vite + react",
+        "vue app", "angular", "document", "loading", "loading..."
     )
     private val GENERIC_URL_SEGMENTS = setOf(
         "watch", "shorts", "live", "embed", "reel", "reels", "clip", "clips",
@@ -34,13 +39,49 @@ object SmartName {
     )
     private val EXT_REGEX = Regex("""\.(mp4|webm|mkv|avi|mov|mp3|m4a|aac|ogg|flac)(\?|#|$)""", RegexOption.IGNORE_CASE)
 
+    fun stripUnsafeUnicode(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (Character.isHighSurrogate(ch)) {
+                if (i + 1 < raw.length && Character.isLowSurrogate(raw[i + 1])) {
+                    sb.append(ch).append(raw[i + 1])
+                    i += 2
+                    continue
+                }
+                i++
+                continue
+            }
+            if (Character.isLowSurrogate(ch)) {
+                i++
+                continue
+            }
+            sb.append(ch)
+            i++
+        }
+        val clean = sb.toString().replace(INVISIBLE_AND_BIDI, "")
+        return Normalizer.normalize(clean, Normalizer.Form.NFC)
+    }
+
     fun isGenericTitle(title: String?): Boolean {
-        val raw = title?.trim().orEmpty()
-        val t = raw.lowercase(Locale.US)
+        val raw = title?.let { stripUnsafeUnicode(it) }?.trim().orEmpty()
+        val stem = raw.replace(Regex("""\.(mp4|webm|mkv|ts|m4s|m4a|mp3|vtt|srt|m3u8|mpd|aac|flv|mov)$""", RegexOption.IGNORE_CASE), "").trim()
+        val t = stem.lowercase(Locale.US)
         if (t in GENERIC_TITLES) return true
         if (t.startsWith("http://") || t.startsWith("https://") || t.startsWith("about:")) return true
         if (t.startsWith("youtube video ") || t.startsWith("instagram reel ")) return true
+        if (Regex("""^\(\d+\)\s*(?:instagram|youtube|facebook|x|twitter)$""", RegexOption.IGNORE_CASE).matches(t)) return true
         if (GENERIC_STREAM_STEM.matches(t)) return true
+        // Opaque hex / UUID / CDN hash identifiers with no whitespace
+        if (Regex("""^[0-9a-f]{12,}$""", RegexOption.IGNORE_CASE).matches(t)) return true
+        if (Regex("""^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$""", RegexOption.IGNORE_CASE).matches(t)) return true
+        if (!stem.any { it.isWhitespace() } && stem.length >= 18 &&
+            stem.any { it.isDigit() } && stem.any { it.isLetter() } &&
+            Regex("""^[A-Za-z0-9_-]+$""").matches(stem)
+        ) {
+            return true
+        }
         // Hostname-only titles like "openai.com" or "www.instagram.com/reel/..."
         if (Regex("""^(?:www\.|m\.)?[a-z0-9.-]+\.[a-z]{2,6}(?:/.*)?$""").matches(t)) return true
         // Placeholder "<host> Video"
@@ -50,7 +91,7 @@ object SmartName {
 
     fun cleanTitle(title: String?): String {
         if (title.isNullOrBlank()) return ""
-        val raw = title.trim()
+        val raw = stripUnsafeUnicode(title).trim()
         // Reject raw URLs emitted by WebView before <title> parses
         if (raw.startsWith("http://", ignoreCase = true) ||
             raw.startsWith("https://", ignoreCase = true) ||
@@ -67,10 +108,26 @@ object SmartName {
             // Strip leading domain prefix like "web.classplusapp.com/"
             .replace(Regex("""^(?:https?://)?(?:[a-z0-9-]+\.)+[a-z]{2,6}(?:/|\s+|$)""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""[/\\_]+"""), " ")
+            .replace("&", "and")
             .replace(INVALID_CHARS, "")
+            .replace(Regex("""\.{2,}"""), " ")
             .replace(Regex("""\s+"""), " ")
             .trim()
-            .take(120)
+            .let { takeByCodePoints(it, 120) }
+    }
+
+    fun stripQualityTagForAudio(rawName: String): String {
+        return rawName
+            .replace(Regex("""\s*\(\d{3,4}p(?:\s*[·•][^)]+)?\)\s*$""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\.(mp4|webm|mkv|ts|m4s|m4a|mp3|vtt|srt|m3u8|mpd)$""", RegexOption.IGNORE_CASE), "")
+            .trim()
+            .ifBlank { "audio" }
+    }
+
+    private fun takeByCodePoints(s: String, maxCp: Int): String {
+        if (s.codePointCount(0, s.length) <= maxCp) return s
+        val endOffset = s.offsetByCodePoints(0, maxCp)
+        return s.substring(0, endOffset).trim()
     }
 
     fun extractTitleFromUrl(url: String?): String {
@@ -120,40 +177,45 @@ object SmartName {
     }
 
     fun sanitize(rawName: String, maxLength: Int = DEFAULT_MAX_LENGTH, ext: String = ".mp4"): String {
-        var name = rawName
+        var name = stripUnsafeUnicode(rawName)
             .replace("\r", " ")
             .replace("\n", " ")
+            .replace("_", " ")
+            .replace("&", "and")
             .replace(INVALID_CHARS, "")
+            .replace(Regex("""\.{2,}"""), " ")
             .replace(Regex("""[.\s]+$"""), "")
-            .replace(Regex("""^\.+"""), "")
+            .replace(Regex("""^[.\s]+"""), "")
             .replace(Regex("""\s+"""), " ")
-            .replace(Regex("""_{2,}"""), "_")
             .trim()
-
-        if (RESERVED_NAMES.matches(name)) {
-            name = "_$name"
-        }
-        if (name.isBlank()) {
-            name = "download"
-        }
 
         val normalizedExt = when {
             ext.isBlank() -> ""
-            ext.startsWith(".") -> ext
-            else -> ".$ext"
+            ext.startsWith(".") -> ext.lowercase(Locale.US)
+            else -> ".${ext.lowercase(Locale.US)}"
         }
-        val withoutDupExt = if (normalizedExt.isNotEmpty() && name.lowercase(Locale.US).endsWith(normalizedExt.lowercase(Locale.US))) {
-            name.dropLast(normalizedExt.length)
+        val withoutKnownExt = name.replace(
+            Regex("""\.(mp4|webm|m4a|mkv|ts|m4s|mp3|vtt|srt|aac|flv|mov)$""", RegexOption.IGNORE_CASE),
+            ""
+        ).let { stem ->
+            if (normalizedExt.isNotEmpty() && stem.lowercase(Locale.US).endsWith(normalizedExt)) {
+                stem.dropLast(normalizedExt.length)
+            } else {
+                stem
+            }
+        }.trim()
+
+        var cleanStem = if (RESERVED_NAMES.matches(withoutKnownExt)) {
+            "${withoutKnownExt}_media"
         } else {
-            name
+            withoutKnownExt
+        }
+        if (cleanStem.isBlank()) {
+            cleanStem = "download"
         }
 
-        val maxStem = (maxLength - normalizedExt.length).coerceAtLeast(16)
-        val stem = if (withoutDupExt.length > maxStem) {
-            withoutDupExt.substring(0, maxStem).trim()
-        } else {
-            withoutDupExt
-        }
+        val maxStemCp = (maxLength - normalizedExt.length).coerceAtLeast(16)
+        val stem = takeByCodePoints(cleanStem, maxStemCp).replace(Regex("""^[.\s]+|[.\s]+$"""), "").ifBlank { "download" }
         return stem + normalizedExt
     }
 

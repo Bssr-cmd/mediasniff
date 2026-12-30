@@ -10,9 +10,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import net.mediasniff.android.core.AudioOption
 import net.mediasniff.android.core.CookieHelper
+import net.mediasniff.android.core.DetectedPlaylist
 import net.mediasniff.android.core.DetectedStream
 import net.mediasniff.android.core.DownloadTask
 import net.mediasniff.android.core.FormatOption
+import net.mediasniff.android.core.PlaylistVideoItem
 import net.mediasniff.android.core.Protocol
 import net.mediasniff.android.core.SmartName
 import net.mediasniff.android.core.StreamFilters
@@ -106,32 +108,129 @@ class DownloadEngine(
         throw OnDeviceInspectException("Could not extract a playable stream on-device from this link.")
     }
 
+    suspend fun fetchPlaylistWithYtDlp(playlistUrl: String): DetectedPlaylist? = withContext(Dispatchers.IO) {
+        val listId = StreamFilters.extractYouTubePlaylistId(playlistUrl) ?: return@withContext null
+        val cookieFile = CookieHelper.exportEphemeralCookieFile(
+            context,
+            "https://www.youtube.com/",
+            "https://youtube.com/",
+            playlistUrl
+        )
+        try {
+            val request = YoutubeDLRequest(playlistUrl).apply {
+                addOption("--flat-playlist")
+                addOption("--dump-single-json")
+                addOption("--no-warnings")
+                addOption("--playlist-end", "120")
+                cookieFile?.let { addOption("--cookies", it.absolutePath) }
+            }
+            val resp = YoutubeDL.getInstance().execute(request)
+            val root = JSONObject(resp.out.orEmpty())
+            val entries = root.optJSONArray("entries") ?: return@withContext null
+            val videos = buildList {
+                for (i in 0 until entries.length()) {
+                    val e = entries.optJSONObject(i) ?: continue
+                    val vid = e.optString("id").takeIf { it.isNotBlank() } ?: continue
+                    val title = SmartName.cleanTitle(e.optString("title")).ifBlank { "YouTube Video $vid" }
+                    val chan = e.optString("channel").ifBlank { e.optString("uploader") }.takeIf { it.isNotBlank() }
+                    val dur = e.optLong("duration", 0L)
+                    add(
+                        PlaylistVideoItem(
+                            videoId = vid,
+                            url = "https://www.youtube.com/watch?v=$vid",
+                            title = title,
+                            channel = chan,
+                            durationSec = dur,
+                            thumbnailUrl = "https://i.ytimg.com/vi/$vid/hqdefault.jpg",
+                            index = size + 1
+                        )
+                    )
+                }
+            }
+            if (videos.isEmpty()) return@withContext null
+            DetectedPlaylist(
+                playlistId = listId,
+                url = playlistUrl,
+                title = SmartName.cleanTitle(root.optString("title")).ifBlank { "YouTube Playlist" },
+                author = root.optString("uploader").takeIf { it.isNotBlank() },
+                videos = videos
+            )
+        } catch (e: Exception) {
+            android.util.Log.w("DownloadEngine", "yt-dlp playlist fetch failed: ${e.message}")
+            null
+        } finally {
+            CookieHelper.safeDelete(cookieFile)
+        }
+    }
+
     suspend fun fetchInfoWithYtDlp(
         url: String,
         headers: Map<String, String> = emptyMap(),
         useCookies: Boolean = false
     ): DetectedStream = withContext(Dispatchers.IO) {
         val isYt = StreamFilters.isYouTubeUrl(url)
-        val cookieFile = if (useCookies && !isYt) {
-            CookieHelper.exportEphemeralCookieFile(context, url)
+        val cookieDomains = if (isYt) {
+            arrayOf("https://www.youtube.com/", "https://youtube.com/", "https://music.youtube.com/", url)
+        } else {
+            arrayOf(url)
+        }
+        val cookieFile = if (useCookies) {
+            CookieHelper.exportEphemeralCookieFile(context, *cookieDomains)
         } else {
             null
         }
         try {
-            val request = YoutubeDLRequest(url).apply {
-                addOption("--no-playlist")
-                addOption("--no-warnings")
-                if (isYt) {
-                    addOption("--extractor-args", "youtube:player_client=android_vr,ios,tv")
-                }
-                applyHeaders(headers)
-                cookieFile?.let { addOption("--cookies", it.absolutePath) }
+            val attempts = if (isYt) {
+                listOf(
+                    Triple("default,-ios", false, null),
+                    Triple("web_safari,mweb,android_vr", cookieFile != null, null),
+                    Triple("tv,web,android_vr", cookieFile != null, null)
+                )
+            } else {
+                listOf(Triple(null, cookieFile != null, null))
             }
-            val info: VideoInfo = YoutubeDL.getInstance().getInfo(request)
-            mapVideoInfoToStream(url, info, headers)
+
+            var lastErr: Exception? = null
+            for ((clientSpec, sendCookies, _) in attempts) {
+                try {
+                    val request = YoutubeDLRequest(url).apply {
+                        addOption("--no-playlist")
+                        addOption("--no-warnings")
+                        if (isYt && clientSpec != null) {
+                            addOption("--extractor-args", "youtube:player_client=$clientSpec")
+                        }
+                        applyHeaders(headers)
+                        if (sendCookies) cookieFile?.let { addOption("--cookies", it.absolutePath) }
+                    }
+                    val info: VideoInfo = YoutubeDL.getInstance().getInfo(request)
+                    return@withContext mapVideoInfoToStream(url, info, headers)
+                } catch (e: Exception) {
+                    if (e is InterruptedException) throw e
+                    android.util.Log.w("DownloadEngine", "yt-dlp getInfo attempt ($clientSpec, cookies=$sendCookies) failed: ${e.message}")
+                    lastErr = e
+                }
+            }
+            throw (lastErr ?: IllegalStateException("yt-dlp failed to inspect link"))
         } finally {
             CookieHelper.safeDelete(cookieFile)
         }
+    }
+
+    private fun buildYoutubeExtractorArgs(
+        clientSpec: String,
+        poToken: String?,
+        visitorData: String?
+    ): String {
+        val parts = mutableListOf("player_client=$clientSpec")
+        val pot = poToken?.trim()?.takeIf { it.length >= 20 }
+        if (pot != null) {
+            parts += "po_token=web.gvs+$pot"
+        }
+        val vd = visitorData?.trim()?.takeIf { it.isNotBlank() }
+        if (vd != null) {
+            parts += "visitor_data=$vd"
+        }
+        return "youtube:${parts.joinToString(";")}"
     }
 
     fun executeDownload(
@@ -142,49 +241,111 @@ class DownloadEngine(
         outputDir.mkdirs()
         val stem = task.filename.substringBeforeLast('.', missingDelimiterValue = task.filename)
         val isYt = task.streamType == StreamType.YOUTUBE || StreamFilters.isYouTubeUrl(task.url)
-        val cookieFile = if (task.useCookies && !isYt) {
-            CookieHelper.exportEphemeralCookieFile(context, task.cookieDomainUrl, task.url)
+        val cookieFile = if (task.useCookies) {
+            if (isYt) {
+                CookieHelper.exportEphemeralCookieFile(
+                    context,
+                    "https://www.youtube.com/",
+                    "https://youtube.com/",
+                    "https://music.youtube.com/",
+                    task.cookieDomainUrl,
+                    task.url
+                )
+            } else {
+                CookieHelper.exportEphemeralCookieFile(context, task.cookieDomainUrl, task.url)
+            }
         } else {
             null
         }
 
         try {
-            val request = YoutubeDLRequest(task.url).apply {
-                addOption("--no-playlist")
-                addOption("--no-mtime")
-                addOption("--newline")
-                addOption("--progress")
-                addOption("--no-warnings")
-
-                if (isYt) {
-                    addOption("--extractor-args", "youtube:player_client=android_vr,ios,tv")
+            val ytClients: List<Pair<String?, Boolean>> = if (isYt) {
+                buildList {
+                    // Use yt-dlp 2026 QuickJS defaults first (avoid forcing broken iOS/VR-only paths)
+                    add("default,-ios" to false)
+                    if (cookieFile != null) {
+                        add("web_safari,mweb,android_vr" to true)
+                        add("tv,web,android_vr" to true)
+                    } else {
+                        add("web_safari,mweb,android_vr" to false)
+                    }
                 }
-
-                if (task.isAudioOnly) {
-                    addOption("-f", task.formatSelector.ifBlank { "bestaudio/best" })
-                    addOption("-x")
-                    val audioExt = task.filename.substringAfterLast('.', "m4a").lowercase(Locale.US)
-                    addOption("--audio-format", if (audioExt in setOf("mp3", "m4a", "opus", "flac")) audioExt else "m4a")
-                } else {
-                    addOption("-f", task.formatSelector.ifBlank { "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best" })
-                    addOption("--merge-output-format", "mp4")
-                }
-
-                addOption("-o", "${outputDir.absolutePath}/$stem.%(ext)s")
-                applyHeaders(task.headers)
-                cookieFile?.let { addOption("--cookies", it.absolutePath) }
+            } else {
+                listOf(null to (cookieFile != null))
             }
 
-            YoutubeDL.getInstance().execute(request, task.id) { progress, etaInSeconds, line ->
-                onProgress(progress.coerceIn(0f, 100f), etaInSeconds, line ?: "")
+            var lastErr: Exception? = null
+            for (attemptIdx in ytClients.indices) {
+                val (clientSpec, sendCookies) = ytClients[attemptIdx]
+                // Clean partial remnants from a failed attempt before retrying
+                outputDir.listFiles()?.forEach { f ->
+                    if (f.isFile && (f.name.endsWith(".part") || f.name.endsWith(".ytdl"))) {
+                        runCatching { f.delete() }
+                    }
+                }
+                try {
+                    val request = YoutubeDLRequest(task.url).apply {
+                        addOption("--no-playlist")
+                        addOption("--no-mtime")
+                        addOption("--newline")
+                        addOption("--progress")
+                        addOption("--no-warnings")
+
+                        if (isYt && clientSpec != null) {
+                            addOption(
+                                "--extractor-args",
+                                buildYoutubeExtractorArgs(clientSpec, task.poToken, task.visitorData)
+                            )
+                        }
+
+                        if (task.isAudioOnly) {
+                            addOption("-f", task.formatSelector.ifBlank { "bestaudio/best" })
+                            addOption("-x")
+                            val audioExt = task.filename.substringAfterLast('.', "m4a").lowercase(Locale.US)
+                            addOption("--audio-format", if (audioExt in setOf("mp3", "m4a", "opus", "flac")) audioExt else "m4a")
+                        } else {
+                            val wantsMkv = task.embedMkv || task.selectedAudios.size > 1 || task.selectedSubtitles.isNotEmpty() || task.filename.endsWith(".mkv", ignoreCase = true)
+                            val fallbackSel = "bestvideo[height<=${task.targetHeight}]+bestaudio/best[height<=${task.targetHeight}]/best"
+                            val selector = when {
+                                attemptIdx > 0 || task.selectedAudios.size > 1 || wantsMkv -> fallbackSel
+                                else -> task.formatSelector.ifBlank { "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best" }
+                            }
+                            addOption("-f", selector)
+                            if (task.selectedAudios.size > 1) {
+                                addOption("--audio-multistreams")
+                            }
+                            if (task.selectedSubtitles.isNotEmpty()) {
+                                addOption("--embed-subs")
+                                val langs = task.selectedSubtitles.mapNotNull { it.language?.takeIf { l -> l.isNotBlank() && l != "und" } }.distinct()
+                                if (langs.isNotEmpty()) {
+                                    addOption("--sub-langs", langs.joinToString(","))
+                                }
+                            }
+                            addOption("--merge-output-format", if (wantsMkv) "mkv" else "mp4")
+                        }
+
+                        addOption("-o", "${outputDir.absolutePath}/$stem.%(ext)s")
+                        applyHeaders(task.headers)
+                        if (sendCookies) cookieFile?.let { addOption("--cookies", it.absolutePath) }
+                    }
+
+                    YoutubeDL.getInstance().execute(request, task.id) { progress, etaInSeconds, line ->
+                        onProgress(progress.coerceIn(0f, 100f), etaInSeconds, line ?: "")
+                    }
+
+                    val resultFile = outputDir.listFiles()
+                        ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
+                        ?.maxByOrNull { it.lastModified() }
+                        ?: throw IllegalStateException("Download finished but no output file was produced.")
+
+                    return resultFile
+                } catch (e: Exception) {
+                    if (e is InterruptedException) throw e
+                    android.util.Log.w("DownloadEngine", "yt-dlp execute attempt #$attemptIdx ($clientSpec, cookies=$sendCookies) failed: ${e.message}")
+                    lastErr = e
+                }
             }
-
-            val resultFile = outputDir.listFiles()
-                ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
-                ?.maxByOrNull { it.lastModified() }
-                ?: throw IllegalStateException("Download finished but no output file was produced.")
-
-            return resultFile
+            throw (lastErr ?: IllegalStateException("yt-dlp execution failed"))
         } finally {
             CookieHelper.safeDelete(cookieFile)
         }

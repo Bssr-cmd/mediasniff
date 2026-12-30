@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -26,6 +27,8 @@ class AppPreferences(private val context: Context) {
         val AD_BLOCK_ENABLED = booleanPreferencesKey("ad_block_enabled")
         val SNIFFER_ENABLED = booleanPreferencesKey("sniffer_enabled")
         val BACKGROUND_PLAY_ENABLED = booleanPreferencesKey("auto_background_play")
+        val MAX_CONCURRENT_DOWNLOADS = intPreferencesKey("max_concurrent_downloads")
+        val WIFI_ONLY_DOWNLOADS = booleanPreferencesKey("wifi_only_downloads")
         val YTDLP_VERSION = stringPreferencesKey("ytdlp_version")
         val SKIPPED_UPDATE_TAG = stringPreferencesKey("skipped_update_tag")
         val LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
@@ -42,6 +45,8 @@ class AppPreferences(private val context: Context) {
             adBlockEnabled = prefs[Keys.AD_BLOCK_ENABLED] ?: true,
             snifferEnabled = prefs[Keys.SNIFFER_ENABLED] ?: true,
             backgroundPlayEnabled = prefs[Keys.BACKGROUND_PLAY_ENABLED] ?: false,
+            maxConcurrentDownloads = (prefs[Keys.MAX_CONCURRENT_DOWNLOADS] ?: 2).coerceIn(1, 5),
+            wifiOnlyDownloads = prefs[Keys.WIFI_ONLY_DOWNLOADS] ?: false,
             ytDlpVersion = prefs[Keys.YTDLP_VERSION] ?: "bundled"
         )
     }
@@ -80,6 +85,14 @@ class AppPreferences(private val context: Context) {
 
     suspend fun setBackgroundPlayEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.BACKGROUND_PLAY_ENABLED] = enabled }
+    }
+
+    suspend fun setMaxConcurrentDownloads(limit: Int) {
+        context.dataStore.edit { it[Keys.MAX_CONCURRENT_DOWNLOADS] = limit.coerceIn(1, 5) }
+    }
+
+    suspend fun setWifiOnlyDownloads(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.WIFI_ONLY_DOWNLOADS] = enabled }
     }
 
     suspend fun setYtDlpVersion(version: String) {

@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material3.ButtonDefaults
@@ -30,6 +31,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -48,6 +50,7 @@ import net.mediasniff.android.core.AppSettings
 fun SettingsTab(
     settings: AppSettings,
     blockedCount: Int,
+    cacheUsageBytes: Long = 0L,
     isUpdatingYtDlp: Boolean,
     isCheckingAppUpdate: Boolean,
     onQualityChange: (String) -> Unit,
@@ -58,8 +61,12 @@ fun SettingsTab(
     onAdBlockToggle: (Boolean) -> Unit,
     onSnifferToggle: (Boolean) -> Unit,
     onBackgroundPlayToggle: (Boolean) -> Unit,
+    onMaxConcurrentChange: (Int) -> Unit = {},
+    onWifiOnlyToggle: (Boolean) -> Unit = {},
+    onClearCache: () -> Unit = {},
     onUpdateYtDlp: () -> Unit,
-    onCheckAppUpdate: () -> Unit
+    onCheckAppUpdate: () -> Unit,
+    onOpenChangelog: () -> Unit = {}
 ) {
     val sniffColors = MaterialTheme.sniffColors
 
@@ -155,6 +162,80 @@ fun SettingsTab(
                 checked = settings.backgroundPlayEnabled,
                 onCheckedChange = onBackgroundPlayToggle
             )
+            HorizontalDivider(color = sniffColors.outlineVariant.copy(alpha = 0.35f))
+            ToggleRow(
+                title = "Wi-Fi Only Downloads",
+                subtitle = "Pauses new/queued downloads on mobile data and resumes automatically on Wi-Fi.",
+                checked = settings.wifiOnlyDownloads,
+                onCheckedChange = onWifiOnlyToggle
+            )
+        }
+
+        // Concurrent Download Limit
+        SettingsCard(title = "Simultaneous Downloads") {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(1, 2, 3, 4).forEach { limit ->
+                    val isSel = settings.maxConcurrentDownloads == limit
+                    StitchFilterPill(
+                        label = "$limit at once",
+                        selected = isSel,
+                        icon = if (isSel) Icons.Default.Check else null,
+                        onClick = { onMaxConcurrentChange(limit) }
+                    )
+                }
+            }
+        }
+
+        // Storage & Cache Cleanup Card
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = sniffColors.surfaceCard.copy(alpha = 0.94f),
+            border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.45f)),
+            shadowElevation = 1.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "WebView & Temp Cache",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "${formatFileSize(cacheUsageBytes)} used (keeps saved files)",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                FilledTonalButton(
+                    onClick = onClearCache,
+                    shape = CircleShape,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = sniffColors.primarySoft,
+                        contentColor = sniffColors.onPrimarySoft
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.height(36.dp)
+                ) {
+                    Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Clear",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
         }
 
         // Embedded yt-dlp Engine (Compact horizontal card)
@@ -242,33 +323,51 @@ fun SettingsTab(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Spacer(Modifier.width(10.dp))
-                FilledTonalButton(
-                    onClick = onCheckAppUpdate,
-                    enabled = !isCheckingAppUpdate,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = sniffColors.primarySoft,
-                        contentColor = sniffColors.onPrimarySoft
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    modifier = Modifier.height(36.dp)
+                Spacer(Modifier.width(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (isCheckingAppUpdate) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 2.dp,
-                            color = sniffColors.onPrimarySoft
+                    OutlinedButton(
+                        onClick = onOpenChangelog,
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.6f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.height(36.dp)
+                    ) {
+                        Text(
+                            text = "Notes",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
                         )
-                    } else {
-                        Icon(Icons.Default.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(15.dp))
                     }
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = if (isCheckingAppUpdate) "Checking..." else "Check",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    FilledTonalButton(
+                        onClick = onCheckAppUpdate,
+                        enabled = !isCheckingAppUpdate,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = sniffColors.primarySoft,
+                            contentColor = sniffColors.onPrimarySoft
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.height(36.dp)
+                    ) {
+                        if (isCheckingAppUpdate) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = sniffColors.onPrimarySoft
+                            )
+                        } else {
+                            Icon(Icons.Default.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(15.dp))
+                        }
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = if (isCheckingAppUpdate) "Checking..." else "Check",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }

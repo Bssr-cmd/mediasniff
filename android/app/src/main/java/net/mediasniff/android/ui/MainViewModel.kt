@@ -18,18 +18,25 @@ import net.mediasniff.android.BuildConfig
 import net.mediasniff.android.MediaSniffApp
 import net.mediasniff.android.core.AppSettings
 import net.mediasniff.android.core.AudioOption
+import net.mediasniff.android.core.DetectedPlaylist
 import net.mediasniff.android.core.DetectedStream
 import net.mediasniff.android.core.DownloadActionMode
 import net.mediasniff.android.core.DownloadEngineMode
 import net.mediasniff.android.core.DownloadTask
 import net.mediasniff.android.core.FormatOption
+import net.mediasniff.android.core.PlaylistVideoItem
 import net.mediasniff.android.core.Protocol
 import net.mediasniff.android.core.SmartName
 import net.mediasniff.android.core.StreamFilters
 import net.mediasniff.android.core.StreamType
 import net.mediasniff.android.core.SubtitleOption
+import net.mediasniff.android.data.BrowserStateStore
+import net.mediasniff.android.data.SavedBookmarkItem
 import net.mediasniff.android.engine.AppUpdateManager
 import net.mediasniff.android.engine.DownloadService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -63,13 +70,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _manualBackgroundPlayActive = MutableStateFlow(false)
     val manualBackgroundPlayActive: StateFlow<Boolean> = _manualBackgroundPlayActive.asStateFlow()
 
+    private val _currentBrowserUrl = MutableStateFlow<String?>(null)
+    val currentBrowserUrl: StateFlow<String?> = _currentBrowserUrl.asStateFlow()
+
+    private val _resumeSeq = MutableStateFlow(0)
+    val resumeSeq: StateFlow<Int> = _resumeSeq.asStateFlow()
+
     private var activeBrowserTabId: String = "tab_1"
     private var manualBgPlayTabId: String? = null
 
     private var focusSeq = 0
 
+    fun notifyActivityResumed() {
+        _resumeSeq.value = _resumeSeq.value + 1
+        viewModelScope.launch {
+            val lastCheck = app.preferences.getLastUpdateCheckMs()
+            if (System.currentTimeMillis() - lastCheck >= 15L * 60_000L) {
+                checkForAppUpdate(manual = false)
+            }
+        }
+    }
+
+    fun updateCurrentBrowserUrl(url: String?) {
+        _currentBrowserUrl.value = url?.takeIf { it.isNotBlank() }
+    }
+
+    fun isMusicActiveSession(): Boolean =
+        StreamFilters.isMusicSiteUrl(playbackMetadata.value.pageUrl) ||
+            StreamFilters.isMusicSiteUrl(_currentBrowserUrl.value)
+
     fun isBackgroundPlayAllowedNow(): Boolean =
-        settings.value.backgroundPlayEnabled || _manualBackgroundPlayActive.value
+        settings.value.backgroundPlayEnabled ||
+            _manualBackgroundPlayActive.value ||
+            isMusicActiveSession()
 
     fun startBackgroundPlayNow() {
         _manualBackgroundPlayActive.value = true
@@ -164,6 +197,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedStream = MutableStateFlow<DetectedStream?>(null)
     val selectedStream: StateFlow<DetectedStream?> = _selectedStream.asStateFlow()
 
+    private val _selectedPlaylist = MutableStateFlow<DetectedPlaylist?>(null)
+    val selectedPlaylist: StateFlow<DetectedPlaylist?> = _selectedPlaylist.asStateFlow()
+
+    private val browserStore by lazy { BrowserStateStore(app) }
+    private val _bookmarks = MutableStateFlow<List<SavedBookmarkItem>>(emptyList())
+    val bookmarks: StateFlow<List<SavedBookmarkItem>> = _bookmarks.asStateFlow()
+
+    private val _cacheUsageBytes = MutableStateFlow(0L)
+    val cacheUsageBytes: StateFlow<Long> = _cacheUsageBytes.asStateFlow()
+
     private val _isFetchingInfo = MutableStateFlow(false)
     val isFetchingInfo: StateFlow<Boolean> = _isFetchingInfo.asStateFlow()
 
@@ -207,6 +250,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _updateStatusText = MutableStateFlow<String?>(null)
     val updateStatusText: StateFlow<String?> = _updateStatusText.asStateFlow()
 
+    private val _changelogText = MutableStateFlow<String?>(null)
+    val changelogText: StateFlow<String?> = _changelogText.asStateFlow()
+
     private var pendingInstallApk: java.io.File? = null
 
     private var lastSeenClipboardUrl: String? = null
@@ -243,6 +289,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             kotlinx.coroutines.delay(1800L)
             checkForAppUpdate(manual = false)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _bookmarks.value = browserStore.loadBookmarks()
+            _cacheUsageBytes.value = computeCacheSizeBytes(app)
         }
     }
 
@@ -315,6 +365,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun retryFailedTask(failedTask: DownloadTask) {
+        val retried = failedTask.copy(
+            id = UUID.randomUUID().toString(),
+            status = net.mediasniff.android.core.DownloadStatus.QUEUED,
+            progress = 0f,
+            etaSeconds = -1L,
+            statusLine = "Retrying...",
+            errorMessage = null,
+            errorType = null,
+            createdAt = System.currentTimeMillis(),
+            completedAt = null
+        )
+        app.registry.removeDownload(failedTask.id)
+        DownloadService.enqueue(app, retried)
+        showToast("Retrying: ${retried.filename}")
+    }
+
     fun retryFailedWithYtDlp(failedTask: DownloadTask) {
         _pendingYtDlpRetryTask.value = null
         val ytdlpTask = failedTask.copy(
@@ -352,6 +419,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _selectedStream.value = null
     }
 
+    fun closePlaylistBatch() {
+        _selectedPlaylist.value = null
+    }
+
+    fun openPlaylistBatch(playlistUrl: String) {
+        if (_isFetchingInfo.value) return
+        _selectedStream.value = null
+        _isFetchingInfo.value = true
+        viewModelScope.launch {
+            try {
+                val pl = app.youTubeEngine.fetchPlaylist(playlistUrl)
+                    ?: app.downloadEngine.fetchPlaylistWithYtDlp(playlistUrl)
+                if (pl != null && pl.videos.isNotEmpty()) {
+                    _selectedPlaylist.value = pl
+                } else {
+                    showToast("Could not load playlist videos.")
+                }
+            } catch (e: Exception) {
+                showToast("Playlist load failed: ${e.message ?: "unknown error"}")
+            } finally {
+                _isFetchingInfo.value = false
+            }
+        }
+    }
+
+    fun queuePlaylistBatch(
+        playlist: DetectedPlaylist,
+        selectedVideos: List<PlaylistVideoItem>,
+        qualityHeight: Int,
+        isAudioOnly: Boolean,
+        audioExt: String,
+        embedMkv: Boolean,
+        useYtDlp: Boolean
+    ) {
+        if (selectedVideos.isEmpty()) return
+        val currentSettings = settings.value
+        val ext = when {
+            isAudioOnly -> audioExt.ifBlank { "m4a" }
+            embedMkv || qualityHeight >= 1440 -> "mkv"
+            else -> "mp4"
+        }
+        val baseSelector = if (isAudioOnly) {
+            "bestaudio/best"
+        } else {
+            "bestvideo[height<=$qualityHeight][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$qualityHeight]+bestaudio/best[height<=$qualityHeight]/best"
+        }
+        val mode = if (useYtDlp) DownloadActionMode.YTDLP else if (isAudioOnly) DownloadActionMode.AUDIO else DownloadActionMode.SMART
+        val engine = if (useYtDlp) DownloadEngineMode.YTDLP else DownloadEngineMode.ON_DEVICE_YOUTUBE
+
+        selectedVideos.forEach { video ->
+            val rawName = if (video.channel != null && !video.title.startsWith(video.channel, ignoreCase = true)) {
+                "${video.channel} - ${video.title}"
+            } else {
+                video.title
+            }
+            val cleanBase = if (isAudioOnly) SmartName.stripQualityTagForAudio(rawName) else rawName
+            val sanitizedFilename = SmartName.sanitize(cleanBase, ext = ".$ext")
+            val task = DownloadTask(
+                id = UUID.randomUUID().toString(),
+                url = video.url,
+                title = cleanBase,
+                filename = sanitizedFilename,
+                streamType = StreamType.YOUTUBE,
+                formatSelector = baseSelector,
+                targetHeight = qualityHeight,
+                isAudioOnly = isAudioOnly,
+                actionMode = mode,
+                engineMode = engine,
+                embedMkv = !isAudioOnly && (embedMkv || qualityHeight >= 1440),
+                useCookies = currentSettings.useWebViewCookies,
+                cookieDomainUrl = playlist.url,
+                thumbnailUrl = video.thumbnailUrl,
+                durationSec = video.durationSec
+            )
+            DownloadService.enqueue(app, task)
+        }
+        _selectedPlaylist.value = null
+        showToast("Queued ${selectedVideos.size} items from ${playlist.title}")
+    }
+
     fun analyzeUrl(
         rawUrl: String,
         headers: Map<String, String> = emptyMap(),
@@ -360,6 +507,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val url = Protocol.extractFirstUrl(rawUrl) ?: rawUrl.trim().takeIf { it.startsWith("http") }
         if (url == null) {
             showToast("Enter a valid http/https video URL.")
+            return
+        }
+
+        if (StreamFilters.isPureYouTubePlaylistUrl(url)) {
+            openPlaylistBatch(url)
             return
         }
 
@@ -409,16 +561,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         format: FormatOption,
         customTitle: String,
         actionMode: DownloadActionMode = DownloadActionMode.SMART,
-        selectedAudio: AudioOption? = null
+        selectedAudios: List<AudioOption> = emptyList(),
+        selectedSubtitles: List<SubtitleOption> = emptyList(),
+        embedMkv: Boolean = false
     ) {
         val currentSettings = settings.value
-        val ext = if (format.isAudioOnly) {
-            format.ext.ifBlank { currentSettings.audioFormat }
+        val effectiveAudioOnly = actionMode == DownloadActionMode.AUDIO || format.isAudioOnly
+        val activeAudios = if (effectiveAudioOnly && selectedAudios.any { it.url == "__NONE__" }) {
+            emptyList()
         } else {
-            format.ext.ifBlank { "mp4" }
+            selectedAudios
+        }
+        val primaryAudio = activeAudios.firstOrNull()
+        val wantsMkv = !effectiveAudioOnly && (
+            embedMkv ||
+                activeAudios.size > 1 ||
+                (embedMkv && selectedSubtitles.isNotEmpty()) ||
+                format.ext.equals("mkv", ignoreCase = true)
+            )
+        val ext = when {
+            effectiveAudioOnly -> if (format.isAudioOnly && format.ext.isNotBlank()) format.ext else currentSettings.audioFormat.ifBlank { "m4a" }
+            wantsMkv -> "mkv"
+            else -> format.ext.ifBlank { "mp4" }
+        }
+        val baseTitle = if (effectiveAudioOnly) {
+            SmartName.stripQualityTagForAudio(customTitle.ifBlank { stream.title })
+        } else {
+            customTitle.ifBlank { stream.title }
         }
         val sanitizedFilename = SmartName.sanitize(
-            rawName = customTitle.ifBlank { stream.title },
+            rawName = baseTitle,
             ext = ".$ext"
         )
         val targetHeight = format.height.takeIf { it > 0 }
@@ -434,10 +606,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             stream.type == StreamType.HLS ||
             stream.type == StreamType.DASH ||
             stream.type == StreamType.VIMEO
-        val effectiveAudioUrl = if (selectedAudio?.url == "__NONE__") {
+        val effectiveAudioUrl = if (primaryAudio?.url == "__NONE__") {
             null
         } else {
-            selectedAudio?.url
+            primaryAudio?.url?.takeIf { it.isNotBlank() }
                 ?: format.audioUrl
                 ?: stream.audioUrl
                 ?: if (isAdaptiveOrManifest && !format.isDirect) stream.audioRenditions.firstOrNull()?.url else null
@@ -447,7 +619,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val engineMode = when (actionMode) {
             DownloadActionMode.YTDLP -> DownloadEngineMode.YTDLP
-            DownloadActionMode.MUX -> when {
+            DownloadActionMode.MUX, DownloadActionMode.AUDIO -> when {
                 stream.type == StreamType.YOUTUBE || StreamFilters.isYouTubeUrl(stream.url) ->
                     DownloadEngineMode.ON_DEVICE_YOUTUBE
                 isWebPageOnlyUrl ->
@@ -464,7 +636,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ".m3u8" in lowerEffectiveVideo || ".mpd" in lowerEffectiveVideo || "master.json" in lowerEffectiveVideo ||
                     stream.type == StreamType.HLS || stream.type == StreamType.DASH ->
                     DownloadEngineMode.ON_DEVICE_HLS_DASH
-                format.isDash || (effectiveAudioUrl != null && effectiveAudioUrl != effectiveVideoUrl) ->
+                wantsMkv || format.isDash || (effectiveAudioUrl != null && effectiveAudioUrl != effectiveVideoUrl) ->
                     DownloadEngineMode.ON_DEVICE_MUX
                 stream.type == StreamType.DIRECT || format.isDirect ->
                     DownloadEngineMode.DIRECT_HTTP
@@ -487,8 +659,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             stream.url
         }
 
-        val fallbackAudioWithVimeo = if (stream.type == StreamType.VIMEO && selectedAudio?.language?.isNotBlank() == true) {
-            stream.directAudioUrls + ("vimeo_aid" to selectedAudio.language)
+        val fallbackAudioWithVimeo = if (stream.type == StreamType.VIMEO && primaryAudio?.language?.isNotBlank() == true) {
+            stream.directAudioUrls + ("vimeo_aid" to primaryAudio.language)
         } else {
             stream.directAudioUrls
         }
@@ -496,12 +668,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val task = DownloadTask(
             id = UUID.randomUUID().toString(),
             url = taskUrl,
-            title = customTitle.ifBlank { stream.title },
+            title = baseTitle,
             filename = sanitizedFilename,
             streamType = stream.type,
-            formatSelector = format.selector,
+            formatSelector = if (effectiveAudioOnly) "bestaudio/best" else format.selector,
             targetHeight = targetHeight,
-            isAudioOnly = format.isAudioOnly,
+            isAudioOnly = effectiveAudioOnly,
             actionMode = actionMode,
             engineMode = engineMode,
             directVideoUrl = effectiveVideoUrl,
@@ -509,6 +681,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             fallbackVideoUrls = stream.directVideoUrls,
             fallbackAudioUrls = fallbackAudioWithVimeo,
             visitorData = stream.visitorData,
+            poToken = stream.poToken,
+            jsUrl = stream.jsUrl,
+            serverAbrStreamingUrl = stream.serverAbrStreamingUrl,
+            videoPlaybackUstreamerConfig = stream.videoPlaybackUstreamerConfig,
+            rawAdaptiveFormats = stream.rawAdaptiveFormats,
+            rawFormats = stream.rawFormats,
+            selectedAudios = activeAudios,
+            selectedSubtitles = if (wantsMkv) selectedSubtitles else emptyList(),
+            embedMkv = wantsMkv,
             cachedManifestContent = stream.cachedManifestContent,
             headers = stream.headers,
             useCookies = currentSettings.useWebViewCookies,
@@ -520,8 +701,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         DownloadService.enqueue(app, task)
         _selectedStream.value = null
         val modeTag = when (actionMode) {
-            DownloadActionMode.SMART -> "Download"
-            DownloadActionMode.MUX -> "On-Device Mux"
+            DownloadActionMode.SMART -> if (wantsMkv) "MKV Download" else "Download"
+            DownloadActionMode.MUX -> if (wantsMkv) "MKV Mux" else "On-Device Mux"
+            DownloadActionMode.AUDIO -> "Audio"
             DownloadActionMode.YTDLP -> "yt-dlp"
         }
         showToast("$modeTag started: $sanitizedFilename")
@@ -623,13 +805,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAdBlockEnabled(enabled: Boolean) = viewModelScope.launch { app.preferences.setAdBlockEnabled(enabled) }
     fun setSnifferEnabled(enabled: Boolean) = viewModelScope.launch { app.preferences.setSnifferEnabled(enabled) }
     fun setBackgroundPlayEnabled(enabled: Boolean) = viewModelScope.launch { app.preferences.setBackgroundPlayEnabled(enabled) }
+    fun setMaxConcurrentDownloads(limit: Int) = viewModelScope.launch { app.preferences.setMaxConcurrentDownloads(limit) }
+    fun setWifiOnlyDownloads(enabled: Boolean) = viewModelScope.launch { app.preferences.setWifiOnlyDownloads(enabled) }
+
+    fun toggleBookmark(title: String, url: String) {
+        val (updated, added) = browserStore.toggleBookmark(title, url)
+        _bookmarks.value = updated
+        showToast(if (added) "Saved to Bookmarks" else "Removed from Bookmarks")
+    }
+
+    fun removeBookmark(id: String) {
+        _bookmarks.value = browserStore.removeBookmark(id)
+    }
+
+    fun refreshCacheUsage(context: Context) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _cacheUsageBytes.value = computeCacheSizeBytes(context)
+        }
+    }
+
+    fun clearAppCaches(context: Context) {
+        net.mediasniff.android.sniffer.SnifferWebViewFactory.clearAllWebCaches()
+        viewModelScope.launch(Dispatchers.IO) {
+            val activeIds = downloads.value
+                .filter { it.status == net.mediasniff.android.core.DownloadStatus.RUNNING || it.status == net.mediasniff.android.core.DownloadStatus.QUEUED }
+                .mapTo(mutableSetOf()) { "dl_${it.id}" }
+
+            fun cleanDirSafe(dir: File?, keepPrefixes: Set<String> = emptySet()) {
+                dir?.listFiles()?.forEach { child ->
+                    if (child.name in keepPrefixes) return@forEach
+                    if (child.name.startsWith("dl_") && child.name in activeIds) return@forEach
+                    runCatching { child.deleteRecursively() }
+                }
+            }
+            cleanDirSafe(context.cacheDir, setOf("WebView", "HTTP"))
+            // Also wipe Android WebView HTTP cache directories inside cacheDir/WebView safely
+            File(context.cacheDir, "WebView/Default/HTTP Cache").let { runCatching { it.deleteRecursively() } }
+            File(context.cacheDir, "image_cache").let { runCatching { it.deleteRecursively() } }
+
+            val afterBytes = computeCacheSizeBytes(context)
+            _cacheUsageBytes.value = afterBytes
+            withContext(Dispatchers.Main) {
+                showToast("Cache cleared cleanly")
+            }
+        }
+    }
+
+    private fun computeCacheSizeBytes(context: Context): Long {
+        fun dirSize(f: File?): Long {
+            if (f == null || !f.exists()) return 0L
+            if (f.isFile) return f.length()
+            var total = 0L
+            f.listFiles()?.forEach { total += dirSize(it) }
+            return total
+        }
+        return dirSize(context.cacheDir)
+    }
 
     fun checkForAppUpdate(manual: Boolean) {
         if (_isCheckingUpdates.value) return
         viewModelScope.launch {
             if (!manual) {
                 val lastCheck = app.preferences.getLastUpdateCheckMs()
-                if (System.currentTimeMillis() - lastCheck < 10L * 60_000L) return@launch
+                if (System.currentTimeMillis() - lastCheck < 60_000L) return@launch
             }
             _isCheckingUpdates.value = true
             try {
@@ -653,6 +891,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _isCheckingUpdates.value = false
             }
         }
+    }
+
+    fun openChangelog() {
+        viewModelScope.launch {
+            _changelogText.value = app.appUpdateManager.fetchChangelogNotes()
+        }
+    }
+
+    fun closeChangelog() {
+        _changelogText.value = null
     }
 
     fun dismissUpdateDialog() {

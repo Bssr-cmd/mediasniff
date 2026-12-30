@@ -6,9 +6,11 @@ import net.mediasniff.android.core.AudioOption
 import net.mediasniff.android.core.DetectedStream
 import net.mediasniff.android.core.FormatOption
 import net.mediasniff.android.core.Protocol
+import net.mediasniff.android.core.RawYtFormat
 import net.mediasniff.android.core.SmartName
 import net.mediasniff.android.core.StreamFilters
 import net.mediasniff.android.core.StreamType
+import net.mediasniff.android.core.SubtitleOption
 import net.mediasniff.android.data.MediaRegistry
 import net.mediasniff.android.engine.BrowserDownloadHelper
 import org.json.JSONArray
@@ -57,7 +59,8 @@ class MediaSniffBridge(
                     val mediaTitle = payload.optString("title").takeIf { it.isNotBlank() }
                         ?: rawTitle?.takeIf { it.isNotBlank() }
                         ?: pageTitle
-                    val fallbackArt = pageThumb ?: extractActiveYouTubeId(pageUrl)?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
+                    val ytId = extractActiveYouTubeId(pageUrl)
+                    val fallbackArt = ytId?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" } ?: pageThumb
                     registry.updateMediaPlayState(
                         playing = payload.optBoolean("playing", false),
                         title = mediaTitle,
@@ -73,6 +76,11 @@ class MediaSniffBridge(
                 }
                 "MS_MANIFEST_DETECTED" -> handleManifest(payload, pageUrl, pageTitle, pageThumb)
                 "MS_YT_RESPONSE" -> handleYouTube(payload, pageUrl, pageTitle)
+                "MS_YT_POTOKEN" -> {
+                    val pot = payload.optString("poToken").takeIf { it.length >= 20 && it != "null" } ?: return
+                    val vid = payload.optString("videoId").takeIf { it.isNotBlank() && it != "null" }
+                    registry.attachYouTubePoToken(vid, pot, tabId = tabId)
+                }
                 "MS_VIMEO_RESPONSE" -> handleVimeo(payload, pageUrl, pageTitle)
                 "MS_INSTAGRAM_RESPONSE" -> handleInstagram(payload, pageUrl, pageTitle)
                 "MS_DOM_MEDIA" -> handleDomMedia(payload, pageUrl, pageTitle, pageThumb)
@@ -143,12 +151,40 @@ class MediaSniffBridge(
         val watchUrl = "https://www.youtube.com/watch?v=$videoId"
         val thumb = videoDetails.optJSONObject("thumbnail")
             ?.optJSONArray("thumbnails")
-            ?.let { arr -> if (arr.length() > 0) arr.optJSONObject(arr.length() - 1)?.optString("url") else null }
+            ?.let { arr ->
+                var chosen: String? = null
+                for (i in arr.length() - 1 downTo 0) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val u = item.optString("url").takeIf { it.startsWith("http", ignoreCase = true) } ?: continue
+                    val w = item.optInt("width", 0)
+                    if (w in 320..640 && "maxres" !in u) {
+                        chosen = u
+                        break
+                    }
+                    if (chosen == null && "maxres" !in u) chosen = u
+                }
+                chosen
+            }
             ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
         val durationSec = videoDetails.optString("lengthSeconds").toLongOrNull() ?: 0L
         val visitorData = payload.optString("visitorData").takeIf { it.isNotBlank() && it != "null" }
+        val poToken = payload.optString("poToken").takeIf { it.length >= 20 && it != "null" }
+        val jsUrl = payload.optString("jsUrl").takeIf { it.isNotBlank() && it != "null" }
 
-        val formats = parseYouTubeFormats(data.optJSONObject("streamingData"))
+        val streamingData = data.optJSONObject("streamingData")
+        val rawAdaptive = parseRawYtFormatArray(streamingData?.optJSONArray("adaptiveFormats"))
+        val rawCombined = parseRawYtFormatArray(streamingData?.optJSONArray("formats"))
+        val sabrUrl = streamingData?.optString("serverAbrStreamingUrl")?.takeIf { it.isNotBlank() }
+        val sabrConfig = data.optJSONObject("playerConfig")
+            ?.optJSONObject("mediaCommonConfig")
+            ?.optJSONObject("mediaUstreamerRequestConfig")
+            ?.optString("videoPlaybackUstreamerConfig")
+            ?.takeIf { it.isNotBlank() }
+
+        val formats = parseYouTubeFormats(rawAdaptive, rawCombined)
+        val audioRenditions = parseYouTubeAudioRenditions(rawAdaptive)
+        val subtitles = parseYouTubeCaptions(data)
+
         registry.upsertStream(
             DetectedStream(
                 id = Protocol.generateMediaId("youtube", watchUrl),
@@ -160,6 +196,14 @@ class MediaSniffBridge(
                 durationSec = durationSec,
                 uploader = author,
                 visitorData = visitorData,
+                poToken = poToken,
+                jsUrl = jsUrl,
+                serverAbrStreamingUrl = sabrUrl,
+                videoPlaybackUstreamerConfig = sabrConfig,
+                rawAdaptiveFormats = rawAdaptive,
+                rawFormats = rawCombined,
+                audioRenditions = audioRenditions,
+                subtitles = subtitles,
                 youtubeId = videoId,
                 qualityLabel = formats.firstOrNull { !it.isAudioOnly }?.label ?: "YouTube",
                 formats = formats,
@@ -168,6 +212,106 @@ class MediaSniffBridge(
             ),
             tabId = tabId
         )
+    }
+
+    private fun parseRawYtFormatArray(arr: JSONArray?): List<RawYtFormat> {
+        if (arr == null) return emptyList()
+        val list = ArrayList<RawYtFormat>(arr.length())
+        for (i in 0 until arr.length()) {
+            val f = arr.optJSONObject(i) ?: continue
+            val at = f.optJSONObject("audioTrack")
+            list += RawYtFormat(
+                itag = f.optInt("itag", 0),
+                mimeType = f.optString("mimeType"),
+                qualityLabel = f.optString("qualityLabel"),
+                bitrate = f.optLong("bitrate", 0L),
+                width = f.optInt("width", 0),
+                height = f.optInt("height", 0),
+                fps = f.optInt("fps", 0),
+                audioChannels = f.optInt("audioChannels", 2),
+                lastModified = f.optString("lastModified", "0"),
+                xtags = f.optString("xtags"),
+                targetDurationSec = f.optInt("targetDurationSec", 0),
+                contentLength = f.optString("contentLength").toLongOrNull() ?: 0L,
+                url = f.optString("url"),
+                signatureCipher = f.optString("signatureCipher").ifBlank { f.optString("cipher") },
+                audioTrackId = at?.optString("id")?.takeIf { it.isNotBlank() },
+                audioTrackName = at?.optString("displayName")?.takeIf { it.isNotBlank() },
+                audioIsDefault = at?.optBoolean("audioIsDefault", false) == true
+            )
+        }
+        return list
+    }
+
+    private fun parseYouTubeAudioRenditions(adaptive: List<RawYtFormat>): List<AudioOption> {
+        val audioFmts = adaptive.filter { it.mimeType.startsWith("audio/") }.sortedByDescending { it.bitrate }
+        if (audioFmts.isEmpty()) return emptyList()
+        val hasAnyDubDefault = audioFmts.any { it.audioIsDefault }
+        val byKey = LinkedHashMap<String, AudioOption>()
+        for (fmt in audioFmts) {
+            val tId = fmt.audioTrackId.orEmpty()
+            val disp = fmt.audioTrackName.orEmpty()
+            val isMp4 = "mp4" in fmt.mimeType.lowercase(Locale.US) || "aac" in fmt.mimeType.lowercase(Locale.US)
+            val hasDubs = tId.isNotBlank() || disp.isNotBlank()
+            val key = if (hasDubs) "track:${tId.ifBlank { disp }}:${if (isMp4) "mp4" else "webm"}"
+            else "codec:${if (isMp4) "mp4" else "webm"}"
+            if (byKey.containsKey(key)) continue
+            val langM = Regex("""^([a-zA-Z]{2,3}(?:-[a-zA-Z0-9]+)?)""").find(tId)?.groupValues?.getOrNull(1)
+            val lang = langM ?: if (disp.isNotBlank()) disp.lowercase(Locale.US).take(3) else "und"
+            val kbps = if (fmt.bitrate > 0L) " (${fmt.bitrate / 1000} kbps)" else ""
+            val label = if (disp.isNotBlank()) "$disp$kbps" else if (isMp4) "Original Audio (AAC$kbps)" else "WebM Audio (Opus$kbps)"
+            val isDef = if (hasDubs) (fmt.audioIsDefault || (!hasAnyDubDefault && isMp4)) else isMp4
+            byKey[key] = AudioOption(
+                id = tId.ifBlank { if (isMp4) "yt_aud_mp4_${fmt.itag}" else "yt_aud_webm_${fmt.itag}" },
+                label = label,
+                url = fmt.url,
+                language = lang,
+                bitrate = fmt.bitrate,
+                isDefault = isDef,
+                isContainerChoice = !hasDubs
+            )
+        }
+        val rends = byKey.values.toList()
+        val uniqueNames = rends.mapTo(HashSet()) { it.id.takeIf { id -> !id.startsWith("yt_aud_") } ?: it.label }
+        val filtered = if (uniqueNames.size > 1) {
+            val bestPerDub = LinkedHashMap<String, AudioOption>()
+            for (r in rends) {
+                val k = r.id.takeIf { !it.startsWith("yt_aud_") } ?: r.label
+                val prev = bestPerDub[k]
+                if (prev == null || ("WebM" in prev.label && "WebM" !in r.label)) bestPerDub[k] = r
+            }
+            bestPerDub.values.toList()
+        } else rends
+        return filtered.sortedByDescending { if (it.isDefault) 1 else 0 }
+    }
+
+    private fun parseYouTubeCaptions(data: JSONObject): List<SubtitleOption> {
+        val tracks = data.optJSONObject("captions")
+            ?.optJSONObject("playerCaptionsTracklistRenderer")
+            ?.optJSONArray("captionTracks") ?: return emptyList()
+        val list = mutableListOf<Pair<Boolean, SubtitleOption>>()
+        for (i in 0 until tracks.length()) {
+            val c = tracks.optJSONObject(i) ?: continue
+            val baseUrl = c.optString("baseUrl").takeIf { it.isNotBlank() } ?: continue
+            val lang = c.optString("languageCode").ifBlank { "und" }
+            val nameObj = c.optJSONObject("name")
+            val nameText = nameObj?.optString("simpleText")?.takeIf { it.isNotBlank() }
+                ?: nameObj?.optJSONArray("runs")?.let { arr ->
+                    (0 until arr.length()).joinToString("") { arr.optJSONObject(it)?.optString("text").orEmpty() }
+                }?.takeIf { it.isNotBlank() }
+                ?: lang
+            val isAuto = c.optString("kind") == "asr"
+            val vttUrl = if ("fmt=" in baseUrl) baseUrl else "$baseUrl&fmt=vtt"
+            val label = if (isAuto && !nameText.contains("auto", ignoreCase = true)) "$nameText (auto)" else nameText
+            list += isAuto to SubtitleOption(
+                id = "yt_sub_${i}_$lang",
+                label = label,
+                url = vttUrl,
+                language = lang,
+                ext = "vtt"
+            )
+        }
+        return list.sortedBy { if (it.first) 1 else 0 }.map { it.second }
     }
 
     private fun handleGoogleVideoUrl(gvUrl: String, pageUrl: String?, pageTitle: String) {
@@ -492,19 +636,18 @@ class MediaSniffBridge(
         return list.sortedByDescending { it.bitrate }
     }
 
-    private fun parseYouTubeFormats(streamingData: JSONObject?): List<FormatOption> {
-        val heights = mutableSetOf<Int>()
-        for (key in listOf("adaptiveFormats", "formats")) {
-            val arr = streamingData?.optJSONArray(key) ?: continue
-            for (i in 0 until arr.length()) {
-                val f = arr.optJSONObject(i) ?: continue
-                if (!f.optString("mimeType").startsWith("video/")) continue
-                val h = f.optInt("height", 0)
-                if (h >= 144) heights.add(h)
-            }
+    private fun parseYouTubeFormats(adaptive: List<RawYtFormat>, combined: List<RawYtFormat>): List<FormatOption> {
+        val byHeight = HashMap<Int, Triple<Long, Boolean, Boolean>>() // maxBytes, hasMp4, hasWebm
+        for (f in adaptive + combined) {
+            if (!f.mimeType.startsWith("video/") || f.height < 144) continue
+            val cur = byHeight[f.height] ?: Triple(0L, false, false)
+            val isMp4 = "video/mp4" in f.mimeType.lowercase(Locale.US)
+            val isWebm = "video/webm" in f.mimeType.lowercase(Locale.US)
+            byHeight[f.height] = Triple(maxOf(cur.first, f.contentLength), cur.second || isMp4, cur.third || isWebm)
         }
-        if (heights.isEmpty()) return defaultYouTubeFormats()
-        return heights.sortedDescending().take(6).map { h ->
+        if (byHeight.isEmpty()) return defaultYouTubeFormats()
+        return byHeight.entries.sortedByDescending { it.key }.take(7).map { (h, meta) ->
+            val webmOnly = !meta.second && meta.third
             FormatOption(
                 id = "yt_$h",
                 label = when {
@@ -516,7 +659,8 @@ class MediaSniffBridge(
                 },
                 selector = "bestvideo[height<=$h][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$h]+bestaudio/best[height<=$h]/best",
                 height = h,
-                ext = "mp4"
+                ext = if (webmOnly || h >= 1440) "mkv" else "mp4",
+                estimatedBytes = meta.first
             )
         } + listOf(
             FormatOption("audio_m4a", "Audio Only (M4A)", "bestaudio[ext=m4a]/bestaudio/best", ext = "m4a", isAudioOnly = true),

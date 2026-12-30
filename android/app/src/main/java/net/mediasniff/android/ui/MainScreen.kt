@@ -9,9 +9,13 @@ import android.webkit.WebChromeClient
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -31,6 +35,7 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -42,6 +47,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.ContentPasteGo
@@ -52,6 +58,7 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.PlaylistAddCheck
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdateAlt
@@ -113,6 +120,10 @@ fun MainScreen(
     val downloads by viewModel.downloads.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val selectedStream by viewModel.selectedStream.collectAsStateWithLifecycle()
+    val selectedPlaylist by viewModel.selectedPlaylist.collectAsStateWithLifecycle()
+    val bookmarks by viewModel.bookmarks.collectAsStateWithLifecycle()
+    val cacheUsageBytes by viewModel.cacheUsageBytes.collectAsStateWithLifecycle()
+    val currentBrowserUrl by viewModel.currentBrowserUrl.collectAsStateWithLifecycle()
     val isFetching by viewModel.isFetchingInfo.collectAsStateWithLifecycle()
     val isUpdatingYtDlp by viewModel.isUpdatingYtDlp.collectAsStateWithLifecycle()
     val engineReady by viewModel.engineReady.collectAsStateWithLifecycle()
@@ -131,7 +142,10 @@ fun MainScreen(
     val isCheckingUpdates by viewModel.isCheckingUpdates.collectAsStateWithLifecycle()
     val updateDownloadProgress by viewModel.updateDownloadProgress.collectAsStateWithLifecycle()
     val updateStatusText by viewModel.updateStatusText.collectAsStateWithLifecycle()
+    val changelogText by viewModel.changelogText.collectAsStateWithLifecycle()
     val manualBackgroundPlayActive by viewModel.manualBackgroundPlayActive.collectAsStateWithLifecycle()
+    val isMediaPlaying by viewModel.isMediaPlaying.collectAsStateWithLifecycle()
+    val resumeSeq by viewModel.resumeSeq.collectAsStateWithLifecycle()
 
     var activeTab by remember(initialTab) { mutableIntStateOf(initialTab) }
     var browserTabIsStartPage by remember { mutableStateOf(true) }
@@ -139,8 +153,31 @@ fun MainScreen(
     var browserMenuAction by remember { mutableStateOf<Pair<Int, String>?>(null) }
     var fullscreenEntry by remember { mutableStateOf<Pair<View, WebChromeClient.CustomViewCallback>?>(null) }
     var zoomBannerText by remember { mutableStateOf<String?>(null) }
+    var isMinimizingToBg by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val imeVisible = WindowInsets.isImeVisible
+
+    val bgAnimScale by animateFloatAsState(
+        targetValue = if (isMinimizingToBg) 0.91f else 1f,
+        animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+        label = "bgMinimizeScale"
+    )
+    val bgAnimAlpha by animateFloatAsState(
+        targetValue = if (isMinimizingToBg) 0.82f else 1f,
+        animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+        label = "bgMinimizeAlpha"
+    )
+
+    LaunchedEffect(resumeSeq) {
+        isMinimizingToBg = false
+    }
+
+    LaunchedEffect(isMinimizingToBg) {
+        if (isMinimizingToBg) {
+            kotlinx.coroutines.delay(145L)
+            onMoveToBackground()
+        }
+    }
 
     LaunchedEffect(fullscreenEntry, isSiteFullscreen, activeTab, zoomToFill) {
         onFullscreenChanged(fullscreenEntry != null, activeTab == 0 && isSiteFullscreen, zoomToFill)
@@ -173,6 +210,12 @@ fun MainScreen(
         }
     }
 
+    LaunchedEffect(activeTab) {
+        if (activeTab == 2) {
+            viewModel.refreshCacheUsage(context)
+        }
+    }
+
     LaunchedEffect(detectedStreams, autoOpenStreamOnDetect) {
         if (autoOpenStreamOnDetect && detectedStreams.isNotEmpty() && selectedStream == null) {
             val preferred = detectedStreams.firstOrNull {
@@ -194,6 +237,11 @@ fun MainScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .graphicsLayer {
+                scaleX = bgAnimScale
+                scaleY = bgAnimScale
+                alpha = bgAnimAlpha
+            }
             .then(
                 if (inPipMode || fullscreenEntry != null) {
                     Modifier.background(Color.Black)
@@ -226,6 +274,8 @@ fun MainScreen(
                         snifferEnabled = settings.snifferEnabled,
                         desktopMode = settings.desktopUserAgent,
                         isStartPage = browserTabIsStartPage,
+                        isPlaylistUrl = net.mediasniff.android.core.StreamFilters.extractYouTubePlaylistId(currentBrowserUrl) != null,
+                        bookmarksCount = bookmarks.size,
                         manualBackgroundPlayActive = manualBackgroundPlayActive,
                         activeDownloadCount = activeDownloadCount,
                         onSelectTab = { activeTab = it },
@@ -237,13 +287,20 @@ fun MainScreen(
                             activeTab = 0
                             viewModel.setSiteFullscreen(true)
                         },
+                        onOpenBookmarks = {
+                            activeTab = 0
+                            browserMenuAction = ++browserMenuSeq to "bookmarks"
+                        },
+                        onOpenBatchPlaylist = {
+                            currentBrowserUrl?.let { viewModel.openPlaylistBatch(it) }
+                        },
                         onToggleBackgroundPlayAction = {
                             activeTab = 0
                             if (manualBackgroundPlayActive) {
                                 viewModel.stopManualBackgroundPlay()
                             } else {
                                 viewModel.startBackgroundPlayNow()
-                                onMoveToBackground()
+                                isMinimizingToBg = true
                             }
                         },
                         onReloadRescan = {
@@ -282,6 +339,7 @@ fun MainScreen(
                     snifferEnabled = settings.snifferEnabled,
                     backgroundPlayEnabled = settings.backgroundPlayEnabled || manualBackgroundPlayActive,
                     isSiteFullscreen = isSiteFullscreen,
+                    isMediaPlaying = isMediaPlaying,
                     blockedCount = blockedCount,
                     defaultQuality = settings.defaultQuality,
                     inPipMode = inPipMode,
@@ -298,6 +356,7 @@ fun MainScreen(
                             viewModel.stopManualBackgroundPlay()
                         }
                     },
+                    onActiveUrlChanged = { viewModel.updateCurrentBrowserUrl(it) },
                     onToggleDesktopMode = { viewModel.setDesktopUserAgent(it) },
                     onToggleAdBlock = { viewModel.setAdBlockEnabled(it) },
                     onToggleSniffer = { viewModel.setSnifferEnabled(it) },
@@ -305,7 +364,7 @@ fun MainScreen(
                     onToggleSiteFullscreen = { viewModel.setSiteFullscreen(it) },
                     onStartBackgroundPlay = {
                         viewModel.startBackgroundPlayNow()
-                        onMoveToBackground()
+                        isMinimizingToBg = true
                     },
                     onRequestPip = onRequestPip,
                     onEnterFullscreen = { v, cb -> fullscreenEntry = v to cb },
@@ -319,7 +378,11 @@ fun MainScreen(
                     },
                     onCopyUrl = { viewModel.copyUrl(context, it) },
                     onClearStreams = { viewModel.clearDetectedStreams(it) },
-                    onInspectCurrentUrl = { viewModel.analyzeUrl(it) }
+                    onInspectCurrentUrl = { viewModel.analyzeUrl(it) },
+                    bookmarks = bookmarks,
+                    onToggleBookmark = { title, url -> viewModel.toggleBookmark(title, url) },
+                    onRemoveBookmark = { viewModel.removeBookmark(it) },
+                    onOpenPlaylistBatch = { viewModel.openPlaylistBatch(it) }
                 )
 
                 if (activeTab != 0 && !inPipMode && fullscreenEntry == null) {
@@ -348,6 +411,7 @@ fun MainScreen(
                                 engineError = engineError,
                                 onAnalyzeUrl = { viewModel.analyzeUrl(it) },
                                 onCancelDownload = { viewModel.cancelDownload(it) },
+                                onRetryTask = { viewModel.retryFailedTask(it) },
                                 onRetryWithYtDlp = { viewModel.retryFailedWithYtDlp(it) },
                                 onRemoveDownload = { viewModel.removeDownload(it) },
                                 onOpenFile = { viewModel.openDownloadedFile(context, it) },
@@ -356,6 +420,7 @@ fun MainScreen(
                             2 -> SettingsTab(
                                 settings = settings,
                                 blockedCount = blockedCount,
+                                cacheUsageBytes = cacheUsageBytes,
                                 isUpdatingYtDlp = isUpdatingYtDlp,
                                 isCheckingAppUpdate = isCheckingUpdates,
                                 onQualityChange = { viewModel.setDefaultQuality(it) },
@@ -366,8 +431,12 @@ fun MainScreen(
                                 onAdBlockToggle = { viewModel.setAdBlockEnabled(it) },
                                 onSnifferToggle = { viewModel.setSnifferEnabled(it) },
                                 onBackgroundPlayToggle = { viewModel.setBackgroundPlayEnabled(it) },
+                                onMaxConcurrentChange = { viewModel.setMaxConcurrentDownloads(it) },
+                                onWifiOnlyToggle = { viewModel.setWifiOnlyDownloads(it) },
+                                onClearCache = { viewModel.clearAppCaches(context) },
                                 onUpdateYtDlp = { viewModel.updateYtDlp() },
-                                onCheckAppUpdate = { viewModel.checkForAppUpdate(manual = true) }
+                                onCheckAppUpdate = { viewModel.checkForAppUpdate(manual = true) },
+                                onOpenChangelog = { viewModel.openChangelog() }
                             )
                         }
                     }
@@ -521,8 +590,8 @@ fun MainScreen(
             defaultQuality = settings.defaultQuality,
             isFetching = isFetching,
             onDismiss = { viewModel.closeStreamSheet() },
-            onDownload = { format, customTitle, actionMode, audio ->
-                viewModel.startDownload(stream, format, customTitle, actionMode, audio)
+            onDownload = { format, customTitle, actionMode, audios, subs, embedMkv ->
+                viewModel.startDownload(stream, format, customTitle, actionMode, audios, subs, embedMkv)
                 activeTab = 1
             },
             onDownloadSubtitle = { sub, customTitle ->
@@ -530,7 +599,21 @@ fun MainScreen(
                 activeTab = 1
             },
             onRefreshFormats = { viewModel.refreshStreamInfo(stream) },
-            onCopyUrl = { viewModel.copyUrl(context, stream.url) }
+            onCopyUrl = { viewModel.copyUrl(context, stream.url) },
+            onOpenPlaylist = { playlistUrl -> viewModel.openPlaylistBatch(playlistUrl) }
+        )
+    }
+
+    selectedPlaylist?.let { playlist ->
+        PlaylistBatchSheet(
+            playlist = playlist,
+            defaultQuality = settings.defaultQuality,
+            defaultAudioFormat = settings.audioFormat,
+            onDismiss = { viewModel.closePlaylistBatch() },
+            onQueueBatch = { videos, qualityH, audioOnly, audioExt, embedMkv, useYtDlp ->
+                viewModel.queuePlaylistBatch(playlist, videos, qualityH, audioOnly, audioExt, embedMkv, useYtDlp)
+                activeTab = 1
+            }
         )
     }
 
@@ -654,7 +737,7 @@ fun MainScreen(
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "Current v${net.mediasniff.android.BuildConfig.VERSION_NAME}$sizeMbText",
+                                text = "v${net.mediasniff.android.BuildConfig.VERSION_NAME} → ${release.tagName}$sizeMbText",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -666,7 +749,7 @@ fun MainScreen(
                         color = sniffColors.surfaceContainerLow,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(140.dp)
+                            .height(180.dp)
                     ) {
                         Text(
                             text = release.notes,
@@ -724,6 +807,58 @@ fun MainScreen(
                                 Text("Update", fontWeight = FontWeight.SemiBold)
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    changelogText?.let { notes ->
+        Dialog(onDismissRequest = { viewModel.closeChangelog() }) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = sniffColors.surfaceCard,
+                border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.5f)),
+                tonalElevation = 6.dp,
+                shadowElevation = 14.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = "MediaSniff Changelog",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Installed: v${net.mediasniff.android.BuildConfig.VERSION_NAME}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = sniffColors.surfaceContainerLow,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 160.dp, max = 380.dp)
+                    ) {
+                        Text(
+                            text = notes,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .verticalScroll(rememberScrollState())
+                                .padding(12.dp)
+                        )
+                    }
+                    Button(
+                        onClick = { viewModel.closeChangelog() },
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier.fillMaxWidth().height(42.dp)
+                    ) {
+                        Text("Close", fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -788,11 +923,15 @@ private fun FloatingNavDeck(
     snifferEnabled: Boolean,
     desktopMode: Boolean,
     isStartPage: Boolean,
+    isPlaylistUrl: Boolean = false,
+    bookmarksCount: Int = 0,
     manualBackgroundPlayActive: Boolean,
     activeDownloadCount: Int,
     onSelectTab: (Int) -> Unit,
     onToggleDesktopMode: () -> Unit,
     onEnterFullscreen: () -> Unit,
+    onOpenBookmarks: () -> Unit = {},
+    onOpenBatchPlaylist: () -> Unit = {},
     onToggleBackgroundPlayAction: () -> Unit,
     onReloadRescan: () -> Unit,
     onNewTab: () -> Unit
@@ -944,6 +1083,24 @@ private fun FloatingNavDeck(
                         }
                     )
                 }
+                if (!isStartPage && isPlaylistUrl) {
+                    DropdownMenuItem(
+                        text = { Text("Batch Queue Playlist") },
+                        leadingIcon = { Icon(Icons.Default.PlaylistAddCheck, contentDescription = null) },
+                        onClick = {
+                            showBottomMenu = false
+                            onOpenBatchPlaylist()
+                        }
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text(if (bookmarksCount > 0) "Bookmarks ($bookmarksCount)" else "Bookmarks") },
+                    leadingIcon = { Icon(Icons.Default.Bookmarks, contentDescription = null) },
+                    onClick = {
+                        showBottomMenu = false
+                        onOpenBookmarks()
+                    }
+                )
                 DropdownMenuItem(
                     text = { Text("New Tab") },
                     leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },

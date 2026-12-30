@@ -35,10 +35,13 @@ object Protocol {
             "not initialized" in text || "failed to initialize" in text ->
                 ClassifiedError(ErrorType.NATIVE_UNAVAILABLE, ErrorType.NATIVE_UNAVAILABLE.userMessage, errorMsg)
 
-            "401" in text || "403" in text || "auth" in text || "forbidden" in text ||
-                "unauthorized" in text || "login" in text || "sign in" in text ||
-                "cookies" in text && "required" in text ->
+            "401" in text || "unauthorized" in text || "sign in to confirm" in text ||
+                "login" in text || "sign in" in text ||
+                ("cookies" in text && "required" in text) ->
                 ClassifiedError(ErrorType.AUTH_FAILURE, ErrorType.AUTH_FAILURE.userMessage, errorMsg)
+
+            "403" in text || "forbidden" in text ->
+                ClassifiedError(ErrorType.AUTH_FAILURE, "Stream blocked (HTTP 403) — tap Retry or yt-dlp.", errorMsg)
 
             "drm" in text || "sample-aes" in text || "widevine" in text || "playready" in text ||
                 "fairplay" in text || "protected content" in text ->

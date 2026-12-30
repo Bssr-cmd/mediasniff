@@ -14,6 +14,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -41,6 +43,7 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.Button
@@ -73,10 +76,13 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import net.mediasniff.android.core.DownloadActionMode
+import net.mediasniff.android.core.DownloadEngineMode
 import net.mediasniff.android.core.DownloadStatus
 import net.mediasniff.android.core.DownloadTask
 import net.mediasniff.android.engine.BrowserDownloadHelper
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DownloadsTab(
     downloads: List<DownloadTask>,
@@ -85,6 +91,7 @@ fun DownloadsTab(
     engineError: String?,
     onAnalyzeUrl: (String) -> Unit,
     onCancelDownload: (String) -> Unit,
+    onRetryTask: (DownloadTask) -> Unit = {},
     onRetryWithYtDlp: (DownloadTask) -> Unit,
     onRemoveDownload: (String) -> Unit,
     onOpenFile: (DownloadTask) -> Unit,
@@ -93,6 +100,25 @@ fun DownloadsTab(
     val context = LocalContext.current
     val sniffColors = MaterialTheme.sniffColors
     var urlInput by remember { mutableStateOf("") }
+    var searchQuery by remember { mutableStateOf("") }
+    var activeFilter by remember { mutableStateOf("All") }
+
+    val filteredDownloads = remember(downloads, searchQuery, activeFilter) {
+        val q = searchQuery.trim().lowercase()
+        downloads.filter { task ->
+            val matchesFilter = when (activeFilter) {
+                "Video" -> !task.isAudioOnly
+                "Audio" -> task.isAudioOnly
+                "MKV" -> !task.isAudioOnly && (task.embedMkv || task.filename.endsWith(".mkv", ignoreCase = true))
+                "Failed" -> task.status == DownloadStatus.FAILED || task.status == DownloadStatus.CANCELLED
+                else -> true
+            }
+            val matchesQuery = q.isBlank() ||
+                task.title.lowercase().contains(q) ||
+                task.filename.lowercase().contains(q)
+            matchesFilter && matchesQuery
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -232,15 +258,15 @@ fun DownloadsTab(
                             contentAlignment = Alignment.CenterStart,
                             modifier = Modifier.weight(1f)
                         ) {
-                            if (urlInput.isEmpty()) {
-                                Text(
-                                    text = "Paste video link (YouTube, IG, Vimeo, HLS)",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.outline,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                                    if (urlInput.isEmpty()) {
+                                        Text(
+                                            text = "Paste video or YouTube playlist link",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.outline,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                             BasicTextField(
                                 value = urlInput,
                                 onValueChange = { urlInput = it },
@@ -318,14 +344,14 @@ fun DownloadsTab(
             }
         }
 
-        // Queue & Saved Header
+        // Queue & Saved Header + Search & Filter Chips
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Queue & Saved (${downloads.size})",
+                text = "Queue & Saved (${filteredDownloads.size})",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
@@ -343,7 +369,72 @@ fun DownloadsTab(
             }
         }
 
-        if (downloads.isEmpty()) {
+        if (downloads.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(
+                    shape = CircleShape,
+                    color = sniffColors.surfaceContainerLow,
+                    border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(38.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 12.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Search,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Box(contentAlignment = Alignment.CenterStart, modifier = Modifier.weight(1f)) {
+                            if (searchQuery.isEmpty()) {
+                                Text(
+                                    text = "Search downloads...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.outline
+                                )
+                            }
+                            BasicTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurface
+                                ),
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(22.dp)) {
+                                Icon(Icons.Default.Clear, contentDescription = "Clear search", modifier = Modifier.size(14.dp))
+                            }
+                        }
+                    }
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("All", "Video", "Audio", "MKV", "Failed").forEach { filter ->
+                        StitchFilterPill(
+                            label = filter,
+                            selected = activeFilter == filter,
+                            onClick = { activeFilter = filter }
+                        )
+                    }
+                }
+            }
+        }
+
+        if (filteredDownloads.isEmpty()) {
             Surface(
                 color = sniffColors.surfaceCard.copy(alpha = 0.9f),
                 shape = RoundedCornerShape(16.dp),
@@ -351,7 +442,11 @@ fun DownloadsTab(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "No downloads yet. Paste a link above, share a video to MediaSniff from another app, or browse in the Sniffer tab.",
+                    text = if (downloads.isEmpty()) {
+                        "No downloads yet. Paste a video or playlist link above, share to MediaSniff, or browse in Sniffer."
+                    } else {
+                        "No downloads match \"$searchQuery\" ($activeFilter)."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(18.dp)
@@ -363,10 +458,11 @@ fun DownloadsTab(
                 contentPadding = PaddingValues(bottom = 8.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(downloads, key = { it.id }) { task ->
+                items(filteredDownloads, key = { it.id }) { task ->
                     DownloadCard(
                         task = task,
                         onCancel = { onCancelDownload(task.id) },
+                        onRetry = { onRetryTask(task) },
                         onRetryWithYtDlp = { onRetryWithYtDlp(task) },
                         onRemove = { onRemoveDownload(task.id) },
                         onOpen = { onOpenFile(task) }
@@ -381,6 +477,7 @@ fun DownloadsTab(
 private fun DownloadCard(
     task: DownloadTask,
     onCancel: () -> Unit,
+    onRetry: () -> Unit,
     onRetryWithYtDlp: () -> Unit,
     onRemove: () -> Unit,
     onOpen: () -> Unit
@@ -438,6 +535,12 @@ private fun DownloadCard(
                 }
                 val localFrame = mediaMeta.first
                 val effectiveDurationSec = if (task.durationSec > 0L) task.durationSec else mediaMeta.second
+                val resolvedThumb = remember(task.thumbnailUrl, task.url, task.cookieDomainUrl) {
+                    resolveMediaThumbUrl(task.thumbnailUrl, task.url, task.cookieDomainUrl)
+                }
+                val thumbRequest = remember(resolvedThumb, task.cookieDomainUrl, task.headers) {
+                    resolvedThumb?.let { buildMediaThumbRequest(context, it, task.cookieDomainUrl, task.headers) }
+                }
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -445,26 +548,25 @@ private fun DownloadCard(
                         .clip(RoundedCornerShape(10.dp))
                         .background(Color(0xFF191B23))
                 ) {
-                    if (!task.thumbnailUrl.isNullOrBlank()) {
-                        AsyncImage(
-                            model = task.thumbnailUrl,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else if (localFrame != null) {
+                    Icon(
+                        imageVector = if (task.isAudioOnly) Icons.Default.AudioFile else Icons.Default.VideoFile,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(22.dp)
+                    )
+                    if (localFrame != null && thumbRequest == null) {
                         Image(
                             bitmap = localFrame.asImageBitmap(),
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
                         )
-                    } else {
-                        Icon(
-                            imageVector = if (task.isAudioOnly) Icons.Default.AudioFile else Icons.Default.VideoFile,
+                    } else if (thumbRequest != null) {
+                        AsyncImage(
+                            model = thumbRequest,
                             contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(22.dp)
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
                         )
                     }
                     if (effectiveDurationSec > 0) {
@@ -585,13 +687,24 @@ private fun DownloadCard(
                     }
                     DownloadStatus.FAILED, DownloadStatus.CANCELLED -> {
                         Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (task.status == DownloadStatus.FAILED && task.canOfferYtDlpFallback) {
+                            IconButton(onClick = onRetry, modifier = Modifier.size(32.dp)) {
+                                Icon(
+                                    Icons.Default.Refresh,
+                                    contentDescription = "Retry",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            if (task.status == DownloadStatus.FAILED &&
+                                task.actionMode != DownloadActionMode.YTDLP &&
+                                task.engineMode != DownloadEngineMode.YTDLP
+                            ) {
                                 IconButton(onClick = onRetryWithYtDlp, modifier = Modifier.size(32.dp)) {
                                     Icon(
                                         Icons.Default.Build,
-                                        contentDescription = "Retry with yt-dlp",
+                                        contentDescription = "Try with yt-dlp",
                                         tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(17.dp)
                                     )
                                 }
                             }

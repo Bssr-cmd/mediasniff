@@ -113,6 +113,7 @@ class BackgroundPlaybackService : Service() {
     @Volatile private var peakMediaCountWhilePaused = 0
     @Volatile private var ownStreamBaseline = 0
     @Volatile private var stableQuietSinceMs = 0L
+    @Volatile private var trackSwitchUntilMs = 0L
     @Volatile private var isDestroyed = false
 
     private val resumePollRunnable = object : Runnable {
@@ -213,11 +214,21 @@ class BackgroundPlaybackService : Service() {
                 }
 
                 override fun onSkipToNext() {
+                    pausedByUser = false
+                    pausedByOtherApp = false
+                    trackSwitchUntilMs = System.currentTimeMillis() + 8000L
+                    stopResumePolling()
+                    updateNotification(paused = false, statusHint = "Loading next...")
                     mainHandler.post { SnifferWebViewFactory.activeMediaHolder?.skipNextMedia() }
                     onNextRequested?.invoke()
                 }
 
                 override fun onSkipToPrevious() {
+                    pausedByUser = false
+                    pausedByOtherApp = false
+                    trackSwitchUntilMs = System.currentTimeMillis() + 8000L
+                    stopResumePolling()
+                    updateNotification(paused = false, statusHint = "Loading previous...")
                     mainHandler.post { SnifferWebViewFactory.activeMediaHolder?.skipPrevMedia() }
                     onPrevRequested?.invoke()
                 }
@@ -290,11 +301,21 @@ class BackgroundPlaybackService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_PREV -> {
+                pausedByUser = false
+                pausedByOtherApp = false
+                trackSwitchUntilMs = System.currentTimeMillis() + 8000L
+                stopResumePolling()
+                updateNotification(paused = false, statusHint = "Loading previous...")
                 mainHandler.post { SnifferWebViewFactory.activeMediaHolder?.skipPrevMedia() }
                 onPrevRequested?.invoke()
                 return START_NOT_STICKY
             }
             ACTION_NEXT -> {
+                pausedByUser = false
+                pausedByOtherApp = false
+                trackSwitchUntilMs = System.currentTimeMillis() + 8000L
+                stopResumePolling()
+                updateNotification(paused = false, statusHint = "Loading next...")
                 mainHandler.post { SnifferWebViewFactory.activeMediaHolder?.skipNextMedia() }
                 onNextRequested?.invoke()
                 return START_NOT_STICKY
@@ -341,6 +362,7 @@ class BackgroundPlaybackService : Service() {
             maybeFetchArtwork(meta.artworkUrl)
 
             if (meta.playing) {
+                trackSwitchUntilMs = 0L
                 pausedByOtherApp = false
                 pausedByUser = false
                 sawOtherAudioActive = false
@@ -357,11 +379,16 @@ class BackgroundPlaybackService : Service() {
                 syncMediaSession(meta)
                 updateNotification(paused = true, statusHint = "Playback ended")
             } else if (meta.byUser) {
+                trackSwitchUntilMs = 0L
                 pausedByUser = true
                 pausedByOtherApp = false
                 stopResumePolling()
                 syncMediaSession(meta)
                 updateNotification(paused = true, statusHint = "Paused")
+            } else if (System.currentTimeMillis() < trackSwitchUntilMs) {
+                // Intentional Next/Prev track transition in progress; do not pause incoming video for AudioFocus
+                syncMediaSession(meta)
+                updateNotification(paused = false, statusHint = "Loading...")
             } else if (prevPlaying && !pausedByUser) {
                 // Media stopped without user tap and without ending -> external AudioFocus or call interrupted Chromium!
                 val nowCount = currentActiveMediaCount()
@@ -506,12 +533,18 @@ class BackgroundPlaybackService : Service() {
     private fun maybeFetchArtwork(url: String?) {
         if (isDestroyed || url.isNullOrBlank() || url == cachedArtworkUrl) return
         if (artExecutor.isShutdown || artExecutor.isTerminated) return
-        cachedArtworkUrl = url
+        cachedArtworkBitmap = null
         try {
             artExecutor.execute {
                 if (isDestroyed) return@execute
-                val bmp = runCatching {
-                    val req = Request.Builder().url(url).build()
+                fun fetchBmp(targetUrl: String): Bitmap? = runCatching {
+                    val req = Request.Builder()
+                        .url(targetUrl)
+                        .header(
+                            "User-Agent",
+                            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                        )
+                        .build()
                     artHttpClient.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) return@use null
                         val bytes = resp.body?.bytes() ?: return@use null
@@ -519,7 +552,16 @@ class BackgroundPlaybackService : Service() {
                         scaleBitmap(raw, 360)
                     }
                 }.getOrNull()
+
+                var bmp = fetchBmp(url)
+                if (bmp == null && "i.ytimg.com/vi/" in url && !url.endsWith("/hqdefault.jpg")) {
+                    val ytId = Regex("""/vi/([a-zA-Z0-9_-]{11})/""").find(url)?.groupValues?.getOrNull(1)
+                    if (ytId != null) {
+                        bmp = fetchBmp("https://i.ytimg.com/vi/$ytId/hqdefault.jpg")
+                    }
+                }
                 if (bmp != null && !isDestroyed) {
+                    cachedArtworkUrl = url
                     mainHandler.post {
                         if (isDestroyed || !isStartingOrRunning) return@post
                         cachedArtworkBitmap = bmp

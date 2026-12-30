@@ -145,20 +145,6 @@ class HlsDashEngine(
                         }?.url ?: defaultAudioUrl
                         v.copy(audioUrl = matchedAudio)
                     }
-                val variants = when {
-                    uniqueVariants.isNotEmpty() -> uniqueVariants
-                    looksAudioOnlyHls -> emptyList()
-                    else -> listOf(
-                        FormatOption(
-                            id = "hls_best",
-                            label = if (parsed.isLive) "Live HLS → MP4" else "Best HLS → MP4",
-                            selector = "bestvideo+bestaudio/best",
-                            directUrl = cleanManifestUrl,
-                            audioUrl = defaultAudioUrl,
-                            ext = "mp4"
-                        )
-                    )
-                }
                 var hlsDuration = parsed.totalDurationSec
                 if (hlsDuration <= 0L && parsed.isMaster && uniqueVariants.isNotEmpty()) {
                     val sampleUrl = uniqueVariants.lastOrNull()?.directUrl
@@ -168,7 +154,28 @@ class HlsDashEngine(
                         }.getOrDefault(0L)
                     }
                 }
-                val formats = variants + listOf(
+                val variantsWithSize = (if (uniqueVariants.isNotEmpty()) {
+                    uniqueVariants
+                } else if (looksAudioOnlyHls) {
+                    emptyList()
+                } else {
+                    listOf(
+                        FormatOption(
+                            id = "hls_best",
+                            label = if (parsed.isLive) "Live HLS → MP4" else "Best HLS → MP4",
+                            selector = "bestvideo+bestaudio/best",
+                            directUrl = cleanManifestUrl,
+                            audioUrl = defaultAudioUrl,
+                            ext = "mp4"
+                        )
+                    )
+                }).map { v ->
+                    val est = if (hlsDuration > 0L && v.bitrate > 0L && v.estimatedBytes <= 0L) {
+                        ((v.bitrate + 128_000L) * hlsDuration / 8L)
+                    } else v.estimatedBytes
+                    v.copy(estimatedBytes = est)
+                }
+                val formats = variantsWithSize + listOf(
                     FormatOption("audio_m4a", "Audio Only (M4A)", "bestaudio/best", ext = "m4a", isAudioOnly = true, directUrl = defaultAudioUrl ?: cleanManifestUrl),
                     FormatOption("audio_mp3", "Audio Only (MP3)", "bestaudio/best", ext = "mp3", isAudioOnly = true, directUrl = defaultAudioUrl ?: cleanManifestUrl)
                 )
@@ -185,7 +192,7 @@ class HlsDashEngine(
                     subtitles = parsed.subtitles,
                     audioUrl = defaultAudioUrl,
                     cachedManifestContent = if (parsed.isMaster) text else null,
-                    qualityLabel = variants.firstOrNull()?.label ?: if (looksAudioOnlyHls) "HLS Audio" else "HLS",
+                    qualityLabel = variantsWithSize.firstOrNull()?.label ?: if (looksAudioOnlyHls) "HLS Audio" else "HLS",
                     isDrm = parsed.isDrm,
                     isLive = parsed.isLive,
                     parsed = true
@@ -193,11 +200,16 @@ class HlsDashEngine(
             }
             trimmed.contains("<MPD") || lowerUrl.contains(".mpd") -> {
                 val dash = parseDash(text, cleanManifestUrl)
-                val defaultAudio = dash.audioTracks.maxByOrNull { it.bitrate }?.url
+                val bestAudioTrack = dash.audioTracks.maxByOrNull { it.bitrate }
+                val defaultAudio = bestAudioTrack?.url
+                val audBw = bestAudioTrack?.bitrate ?: 128_000L
                 val variants = dash.videoTracks
                     .sortedByDescending { it.height * 10_000_000L + it.bitrate }
                     .distinctBy { if (it.height > 0) "h_${it.height}" else "b_${it.bitrate}" }
                     .mapIndexed { idx, v ->
+                        val est = if (dash.durationSec > 0L && v.bitrate > 0L) {
+                            ((v.bitrate + audBw) * dash.durationSec / 8L)
+                        } else 0L
                         FormatOption(
                             id = "dash_${v.height}_$idx",
                             label = v.label.ifBlank { if (v.height > 0) "${v.height}p (DASH)" else "DASH Stream" },
@@ -208,7 +220,8 @@ class HlsDashEngine(
                             ext = "mp4",
                             isDash = true,
                             directUrl = v.url,
-                            audioUrl = defaultAudio
+                            audioUrl = defaultAudio,
+                            estimatedBytes = est
                         )
                     }
                 val audioOptions = dash.audioTracks.mapIndexed { idx, a ->
@@ -246,6 +259,51 @@ class HlsDashEngine(
         }
     }
 
+    suspend fun downloadSubtitleFiles(
+        subtitles: List<SubtitleOption>,
+        headers: Map<String, String>,
+        subDir: File,
+        cancelFlag: AtomicBoolean? = null
+    ): List<OnDeviceMuxer.MuxSubtitleTrack> = withContext(Dispatchers.IO) {
+        if (subtitles.isEmpty()) return@withContext emptyList()
+        subDir.mkdirs()
+        val out = mutableListOf<OnDeviceMuxer.MuxSubtitleTrack>()
+        for ((idx, sub) in subtitles.withIndex()) {
+            if (cancelFlag?.get() == true) break
+            val url = sub.url
+            if (url.isBlank()) continue
+            runCatching {
+                val rawText = if (url.contains(".m3u8", ignoreCase = true)) {
+                    val m3u8Text = fetchText(url, headers)
+                    val parsed = parseHls(m3u8Text, url)
+                    val sb = StringBuilder("WEBVTT\n\n")
+                    for (seg in parsed.segments) {
+                        if (cancelFlag?.get() == true) break
+                        val segTxt = fetchText(seg.url, headers)
+                            .replace(Regex("""^WEBVTT.*[\r\n]*""", RegexOption.IGNORE_CASE), "")
+                            .replace(Regex("""^X-TIMESTAMP-MAP.*[\r\n]*""", setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)), "")
+                            .trim()
+                        if (segTxt.isNotEmpty()) sb.append(segTxt).append("\n\n")
+                    }
+                    sb.toString()
+                } else {
+                    fetchText(url, headers)
+                }
+                if (rawText.isNotBlank()) {
+                    val ext = if (rawText.trimStart().startsWith("WEBVTT", ignoreCase = true) || sub.ext.equals("vtt", ignoreCase = true)) "vtt" else "srt"
+                    val f = File(subDir, "sub_$idx.$ext")
+                    f.writeText(rawText, Charsets.UTF_8)
+                    out += OnDeviceMuxer.MuxSubtitleTrack(
+                        file = f,
+                        language = sub.language ?: "und",
+                        title = sub.label
+                    )
+                }
+            }
+        }
+        out
+    }
+
     suspend fun downloadHlsStream(
         playlistUrl: String,
         audioPlaylistUrl: String?,
@@ -259,6 +317,9 @@ class HlsDashEngine(
         preloadedText: String? = null,
         masterPlaylistUrl: String? = null,
         preferredAudioId: String? = null,
+        selectedAudios: List<AudioOption> = emptyList(),
+        subtitleTracks: List<OnDeviceMuxer.MuxSubtitleTrack> = emptyList(),
+        embedMkv: Boolean = false,
         onProgress: (Float, String) -> Unit
     ): File = withContext(Dispatchers.IO) {
         workDir.mkdirs()
@@ -274,6 +335,9 @@ class HlsDashEngine(
                 cancelFlag = cancelFlag,
                 preloadedText = preloadedText,
                 preferredAudioId = preferredAudioId,
+                selectedAudios = selectedAudios,
+                subtitleTracks = subtitleTracks,
+                embedMkv = embedMkv,
                 onProgress = onProgress
             )
         }
@@ -287,7 +351,9 @@ class HlsDashEngine(
                 (!preloadedIsMaster || masterPlaylistUrl.isNullOrBlank() || currentUrl == masterPlaylistUrl)
         } ?: fetchHlsTextValidated(currentUrl, headers)
         var currentParsed = parseHls(rootText, currentUrl)
-        var pickedAudioUrl = audioPlaylistUrl
+        val muteAudio = selectedAudios.any { it.url == "__NONE__" }
+        var pickedAudioUrl = if (muteAudio) null else audioPlaylistUrl
+        var extraAudioList = if (muteAudio) emptyList() else selectedAudios.filter { it.url.isNotBlank() && it.url != "__NONE__" }
         var hops = 0
 
         while (currentParsed.isMaster && currentParsed.variants.isNotEmpty() && hops < 3) {
@@ -300,7 +366,7 @@ class HlsDashEngine(
                 ?: sortedVariants.first()
             val nextUrl = pickedVariant.directUrl ?: break
 
-            if (pickedAudioUrl == null && currentParsed.audioRenditions.isNotEmpty()) {
+            if (!muteAudio && pickedAudioUrl == null && currentParsed.audioRenditions.isNotEmpty()) {
                 val desiredGroup = currentParsed.variantAudioGroups[nextUrl]
                 pickedAudioUrl = currentParsed.audioRenditions.firstOrNull { aud ->
                     val meta = currentParsed.audioGroupByUrl[aud.url]
@@ -325,16 +391,55 @@ class HlsDashEngine(
             onProgress(5f, "Downloading HLS video segments...")
             val rawVideo = File(workDir, if (currentParsed.initUrl != null) "hls_video.mp4" else "hls_video.ts")
             downloadSegmentsConcurrent(currentParsed, headers, rawVideo, cancelFlag) { pct, done, total ->
-                val scaled = if (pickedAudioUrl != null) 5f + pct * 0.65f else 5f + pct * 0.85f
+                val scaled = if (pickedAudioUrl != null || extraAudioList.isNotEmpty()) 5f + pct * 0.58f else 5f + pct * 0.85f
                 onProgress(scaled, "Video segments $done/$total (${pct.toInt()}%)")
             }
             rawVideo
         } else null
 
-        val audioFile = if (pickedAudioUrl != null || audioOnly) {
-            val targetAudioUrl = pickedAudioUrl ?: currentUrl
+        val wantMkv = !audioOnly && (embedMkv || extraAudioList.size > 1 || subtitleTracks.isNotEmpty() || outputFile.extension.equals("mkv", ignoreCase = true))
+
+        if (!audioOnly && wantMkv) {
+            val resolvedAudioTargets = if (extraAudioList.isNotEmpty()) {
+                extraAudioList
+            } else if (!pickedAudioUrl.isNullOrBlank()) {
+                listOf(AudioOption("hls_aud_0", "Audio 1", pickedAudioUrl))
+            } else {
+                emptyList()
+            }
+            val downloadedAudios = mutableListOf<OnDeviceMuxer.MuxAudioTrack>()
+            for ((aIdx, audOpt) in resolvedAudioTargets.withIndex()) {
+                if (cancelFlag.get()) throw InterruptedException("Cancelled")
+                onProgress(66f + (aIdx * 20f / resolvedAudioTargets.size.coerceAtLeast(1)), "Downloading audio (${audOpt.label})...")
+                val aFile = fetchAudioPlaylistOrDirect(
+                    targetUrl = audOpt.url,
+                    headers = headers,
+                    workDir = File(workDir, "aud_$aIdx"),
+                    audioOnly = false,
+                    cancelFlag = cancelFlag,
+                    onProgress = onProgress
+                )
+                if (aFile != null && aFile.exists()) {
+                    downloadedAudios += OnDeviceMuxer.MuxAudioTrack(
+                        file = aFile,
+                        language = audOpt.language ?: "und",
+                        title = audOpt.label
+                    )
+                }
+            }
+            val mkvOut = if (outputFile.extension.equals("mkv", ignoreCase = true)) {
+                outputFile
+            } else {
+                File(outputFile.parentFile, "${outputFile.nameWithoutExtension}.mkv")
+            }
+            onProgress(94f, "Muxing MKV on-device...")
+            return@withContext muxer.muxMkv(videoFile!!, downloadedAudios, subtitleTracks, mkvOut, cancelFlag)
+        }
+
+        val audioFile = if ((!muteAudio && pickedAudioUrl != null) || audioOnly) {
+            val targetAudioUrl = extraAudioList.firstOrNull()?.url ?: pickedAudioUrl ?: currentUrl
             onProgress(if (audioOnly) 10f else 72f, "Downloading HLS audio...")
-            val resolvedAudio = fetchAudioPlaylistOrDirect(
+            fetchAudioPlaylistOrDirect(
                 targetUrl = targetAudioUrl,
                 headers = headers,
                 workDir = workDir,
@@ -342,7 +447,6 @@ class HlsDashEngine(
                 cancelFlag = cancelFlag,
                 onProgress = onProgress
             )
-            resolvedAudio
         } else null
 
         onProgress(94f, "Muxing on-device...")
@@ -366,6 +470,9 @@ class HlsDashEngine(
         cancelFlag: AtomicBoolean,
         preloadedText: String? = null,
         audioTrackUrl: String? = null,
+        selectedAudios: List<AudioOption> = emptyList(),
+        subtitleTracks: List<OnDeviceMuxer.MuxSubtitleTrack> = emptyList(),
+        embedMkv: Boolean = false,
         onProgress: (Float, String) -> Unit
     ): File = withContext(Dispatchers.IO) {
         workDir.mkdirs()
@@ -379,17 +486,48 @@ class HlsDashEngine(
             .let { list -> list.firstOrNull { it.height in 1..targetHeight } ?: list.firstOrNull() }
             ?: throw IllegalStateException("No video tracks found in DASH manifest.")
 
-        val audioTrack = audioTrackUrl?.let { desired ->
-            dash.audioTracks.firstOrNull { it.url == desired }
-        } ?: dash.audioTracks.maxByOrNull { it.bitrate }
+        val muteAudio = selectedAudios.any { it.url == "__NONE__" }
+        val activeSelAudios = if (muteAudio) emptyList() else selectedAudios.filter { it.url.isNotBlank() && it.url != "__NONE__" }
+        val audioTrack = if (muteAudio) {
+            null
+        } else {
+            val desiredUrl = activeSelAudios.firstOrNull()?.url ?: audioTrackUrl
+            desiredUrl?.let { desired -> dash.audioTracks.firstOrNull { it.url == desired } }
+                ?: dash.audioTracks.maxByOrNull { it.bitrate }
+        }
 
         val videoFile = if (!audioOnly) {
             val dst = File(workDir, "dash_video.mp4")
             downloadDashTrack(videoTrack, headers, dst, cancelFlag) { pct, msg ->
-                onProgress(5f + pct * 0.65f, "Video: $msg")
+                onProgress(5f + pct * 0.60f, "Video: $msg")
             }
             dst
         } else null
+
+        val wantMkv = !audioOnly && (embedMkv || activeSelAudios.size > 1 || subtitleTracks.isNotEmpty() || outputFile.extension.equals("mkv", ignoreCase = true))
+        if (!audioOnly && wantMkv) {
+            val targets = if (activeSelAudios.isNotEmpty()) {
+                activeSelAudios.mapNotNull { opt ->
+                    val tr = dash.audioTracks.firstOrNull { it.url == opt.url } ?: audioTrack
+                    tr?.let { opt to it }
+                }
+            } else if (audioTrack != null) {
+                listOf(AudioOption("dash_aud_0", audioTrack.label, audioTrack.url) to audioTrack)
+            } else emptyList()
+
+            val downloadedAudios = mutableListOf<OnDeviceMuxer.MuxAudioTrack>()
+            for ((idx, pair) in targets.withIndex()) {
+                val (opt, tr) = pair
+                val dst = File(workDir, "dash_audio_$idx.m4a")
+                downloadDashTrack(tr, headers, dst, cancelFlag) { pct, msg ->
+                    onProgress(68f + (idx * 22f / targets.size.coerceAtLeast(1)) + pct * 0.10f, "Audio: $msg")
+                }
+                downloadedAudios += OnDeviceMuxer.MuxAudioTrack(dst, opt.language ?: "und", opt.label)
+            }
+            val mkvOut = if (outputFile.extension.equals("mkv", ignoreCase = true)) outputFile else File(outputFile.parentFile, "${outputFile.nameWithoutExtension}.mkv")
+            onProgress(94f, "Muxing MKV on-device...")
+            return@withContext muxer.muxMkv(videoFile!!, downloadedAudios, subtitleTracks, mkvOut, cancelFlag)
+        }
 
         val audioFile = if (audioTrack != null) {
             val dst = File(workDir, "dash_audio.m4a")
@@ -473,7 +611,7 @@ class HlsDashEngine(
                     val groupId = attrs["GROUP-ID"].orEmpty()
                     val isDef = attrs["DEFAULT"].equals("YES", ignoreCase = true)
                     if (type == "AUDIO" && uri != null) {
-                        audioRenditions += AudioOption("hls_aud_${audioRenditions.size}", name, uri, lang)
+                        audioRenditions += AudioOption("hls_aud_${audioRenditions.size}", name, uri, lang, isDefault = isDef)
                         audioGroupByUrl[uri] = groupId to isDef
                     } else if (type == "SUBTITLES" && uri != null) {
                         subtitles += SubtitleOption("hls_sub_${subtitles.size}", name, uri, lang)
@@ -805,6 +943,13 @@ class HlsDashEngine(
             val bestAudioBw = audioOptions.maxByOrNull { it.bitrate }?.bitrate ?: 0L
             val hasAudio = audioOptions.isNotEmpty()
 
+            val vimeoDur = kotlin.math.round(
+                root.optDouble("duration", 0.0).takeIf { !it.isNaN() && it > 0 }
+                    ?: (0 until videos.length()).firstNotNullOfOrNull { idx ->
+                        videos.optJSONObject(idx)?.optDouble("duration", 0.0)?.takeIf { !it.isNaN() && it > 0 }
+                    }
+                    ?: 0.0
+            ).toLong()
             val formats = mutableListOf<FormatOption>()
             for (i in 0 until videos.length()) {
                 val v = videos.optJSONObject(i) ?: continue
@@ -813,6 +958,7 @@ class HlsDashEngine(
                 val bw = v.optLong("avg_bitrate", v.optLong("bitrate", 0L))
                 if (h > 0 || bw > 0) {
                     val hLabel = if (h > 0) "${h}p" else "${bw / 1000} kbps"
+                    val est = if (vimeoDur > 0L && bw > 0L) ((bw + bestAudioBw) * vimeoDur / 8L) else 0L
                     formats += FormatOption(
                         id = "vimeo_${h}_$i",
                         label = if (hasAudio) "$hLabel (Vimeo Mux)" else "$hLabel (Vimeo)",
@@ -823,7 +969,8 @@ class HlsDashEngine(
                         ext = "mp4",
                         isDash = true,
                         directUrl = masterUrl,
-                        audioUrl = if (hasAudio) masterUrl else null
+                        audioUrl = if (hasAudio) masterUrl else null,
+                        estimatedBytes = est
                     )
                 }
             }
@@ -837,13 +984,6 @@ class HlsDashEngine(
             if (hasAudio) {
                 deduped += FormatOption("audio_m4a", "Audio Only (M4A)", "bestaudio/best", ext = "m4a", isAudioOnly = true, directUrl = masterUrl)
             }
-            val vimeoDur = kotlin.math.round(
-                root.optDouble("duration", 0.0).takeIf { !it.isNaN() && it > 0 }
-                    ?: (0 until videos.length()).firstNotNullOfOrNull { idx ->
-                        videos.optJSONObject(idx)?.optDouble("duration", 0.0)?.takeIf { !it.isNaN() && it > 0 }
-                    }
-                    ?: 0.0
-            ).toLong()
             DetectedStream(
                 id = Protocol.generateMediaId("vimeo", clipId ?: masterUrl),
                 url = masterUrl,
@@ -876,6 +1016,9 @@ class HlsDashEngine(
         cancelFlag: AtomicBoolean,
         preloadedText: String? = null,
         preferredAudioId: String? = null,
+        selectedAudios: List<AudioOption> = emptyList(),
+        subtitleTracks: List<OnDeviceMuxer.MuxSubtitleTrack> = emptyList(),
+        embedMkv: Boolean = false,
         onProgress: (Float, String) -> Unit
     ): File = withContext(Dispatchers.IO) {
         workDir.mkdirs()
@@ -893,11 +1036,15 @@ class HlsDashEngine(
             .sortedByDescending { it.optInt("height", 0) * 10_000_000L + it.optLong("avg_bitrate", it.optLong("bitrate", 0L)) }
         pickedVideo = videoList.firstOrNull { it.optInt("height", 0) in 1..targetHeight } ?: videoList.firstOrNull()
 
+        val muteAudio = selectedAudios.any { it.url == "__NONE__" }
         val audioList = (0 until audios.length()).mapNotNull { audios.optJSONObject(it) }
             .sortedByDescending { it.optLong("avg_bitrate", it.optLong("bitrate", 0L)) }
-        val pickedAudio = preferredAudioId?.takeIf { it.isNotBlank() }?.let { pid ->
-            audioList.firstOrNull { it.optString("id") == pid }
-        } ?: audioList.firstOrNull()
+        val pickedAudio = if (muteAudio) null else {
+            val wantId = selectedAudios.firstOrNull()?.language?.takeIf { it.isNotBlank() } ?: preferredAudioId
+            wantId?.takeIf { it.isNotBlank() }?.let { pid ->
+                audioList.firstOrNull { it.optString("id") == pid }
+            } ?: audioList.firstOrNull()
+        }
 
         val videoFile = if (!audioOnly) {
             val vObj = pickedVideo ?: throw IllegalStateException("No video track in Vimeo master.json")
@@ -909,6 +1056,7 @@ class HlsDashEngine(
             dst
         } else null
 
+        val wantMkv = !audioOnly && (embedMkv || selectedAudios.size > 1 || subtitleTracks.isNotEmpty() || outputFile.extension.equals("mkv", ignoreCase = true))
         val audioFile = if (pickedAudio != null) {
             val dst = File(workDir, "vimeo_audio.m4a")
             downloadVimeoJsonTrack(pickedAudio, rootBase, headers, dst, cancelFlag) { pct, msg ->
@@ -923,6 +1071,10 @@ class HlsDashEngine(
         if (audioOnly) {
             val src = audioFile ?: videoFile ?: throw IllegalStateException("No audio track in Vimeo master.json")
             muxer.muxVideoAndAudio(src, null, outputFile, audioOnly = true, audioExt = audioExt, cancelFlag = cancelFlag)
+        } else if (wantMkv) {
+            val mkvOut = if (outputFile.extension.equals("mkv", ignoreCase = true)) outputFile else File(outputFile.parentFile, "${outputFile.nameWithoutExtension}.mkv")
+            val auds = if (audioFile != null) listOf(OnDeviceMuxer.MuxAudioTrack(audioFile, title = "Vimeo Audio")) else emptyList()
+            muxer.muxMkv(videoFile!!, auds, subtitleTracks, mkvOut, cancelFlag)
         } else {
             val v = videoFile ?: throw IllegalStateException("No video track found")
             muxer.muxVideoAndAudio(v, audioFile, outputFile, cancelFlag = cancelFlag)
