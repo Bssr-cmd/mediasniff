@@ -365,22 +365,69 @@ def handle_ytdlp_download(msg):
 
     audio_only = bool(msg.get("audioOnly"))
     quality = msg.get("quality") or msg.get("ytQuality")
+    embed_subs = bool(msg.get("embedSubs"))
+    sub_langs = [str(s).strip() for s in (msg.get("subLangs") or []) if str(s).strip()]
+    all_audio = bool(msg.get("allAudio"))
+    audio_langs = [str(a).strip() for a in (msg.get("audioLangs") or []) if str(a).strip()]
+
     sort_spec = "ext:mp4:m4a"
-    if audio_only:
-        format_spec = "bestaudio[ext=m4a]/bestaudio/best"
-        sort_spec = "acodec:aac,ext:m4a"
-    elif quality:
+    qh_str = ""
+    if quality:
         q_match = re.search(r'\d+', str(quality))
         if q_match:
-            qh = int(q_match.group(0))
-            format_spec = f"bestvideo[height<={qh}]+bestaudio/best[height<={qh}]/best"
-            sort_spec = f"res:{qh},ext:mp4:m4a"
+            qh_str = f"[height<={int(q_match.group(0))}]"
+            sort_spec = f"res:{int(q_match.group(0))},ext:mp4:m4a"
+
+    if audio_only:
+        if len(audio_langs) == 1 and audio_langs[0].lower() != "und":
+            lang_b = audio_langs[0].split("-")[0]
+            format_spec = f"bestaudio[language^={lang_b}][ext=m4a]/bestaudio[language^={lang_b}]/bestaudio[ext=m4a]/bestaudio/best"
         else:
-            format_spec = "bestvideo+bestaudio/best"
+            format_spec = "bestaudio[ext=m4a]/bestaudio/best"
+        sort_spec = "acodec:aac,ext:m4a"
+    elif all_audio:
+        format_spec = f"bestvideo{qh_str}+mergeall[vcodec=none]/bestvideo{qh_str}+bestaudio/best{qh_str}/best"
+    elif len(audio_langs) > 1:
+        uniq_langs = []
+        for al in audio_langs:
+            lb = al.split("-")[0]
+            if lb and lb.lower() != "und" and lb not in uniq_langs:
+                uniq_langs.append(lb)
+        if len(uniq_langs) > 1:
+            aud_terms = "+".join(f"bestaudio[language^={lb}]" for lb in uniq_langs)
+            format_spec = f"bestvideo{qh_str}+{aud_terms}/bestvideo{qh_str}+bestaudio[language^={uniq_langs[0]}]/bestvideo{qh_str}+bestaudio/best{qh_str}/best"
+        else:
+            format_spec = f"bestvideo{qh_str}+mergeall[vcodec=none]/bestvideo{qh_str}+bestaudio/best{qh_str}/best"
+    elif len(audio_langs) == 1 and audio_langs[0].lower() != "und":
+        lang_b = audio_langs[0].split("-")[0]
+        format_spec = f"bestvideo{qh_str}+bestaudio[language^={lang_b}]/bestvideo{qh_str}+bestaudio/best{qh_str}/best"
+    elif qh_str:
+        format_spec = f"bestvideo{qh_str}+bestaudio/best{qh_str}/best"
     else:
         format_spec = "bestvideo+bestaudio/best"
 
-    merge_fmt = "webm" if output_path.lower().endswith(".webm") else "mp4"
+    wants_subs = bool((embed_subs or len(sub_langs) > 0) and not audio_only)
+    wants_mkv = bool(wants_subs or all_audio or len(audio_langs) > 1 or output_path.lower().endswith(".mkv"))
+    if wants_mkv and not audio_only:
+        merge_fmt = "mkv"
+        if not output_path.lower().endswith(".mkv"):
+            output_path = os.path.splitext(output_path)[0] + ".mkv"
+            output_path = uniquify_output_path(output_path)
+            filename = os.path.basename(output_path)
+    else:
+        merge_fmt = "webm" if output_path.lower().endswith(".webm") else "mp4"
+
+    # Track pre-existing subtitle sidecars so we never delete files the user already had,
+    # while ensuring newly downloaded .vtt/.srt files are embedded and never left loose in Downloads.
+    out_dir = os.path.dirname(output_path)
+    out_stem = os.path.splitext(os.path.basename(output_path))[0]
+    preexisting_files = set()
+    try:
+        preexisting_files = set(os.listdir(out_dir))
+    except Exception:
+        pass
+
+    sub_temp_dir = tempfile.mkdtemp(prefix=f"ms_ytdlp_{uuid.uuid4().hex[:8]}_")
     report("progress", percent=3, status_label="Starting yt-dlp (audio only)..." if audio_only else "Starting yt-dlp...")
     cmd = [
         ytdlp_bin,
@@ -388,9 +435,19 @@ def handle_ytdlp_download(msg):
         "--newline",
         "--socket-timeout", "15",
         "--retries", "2",
+        "-P", f"temp:{sub_temp_dir}",
         "-f", format_spec,
         "-S", sort_spec,
     ]
+    if all_audio or len(audio_langs) > 1:
+        cmd.append("--audio-multistreams")
+    if wants_subs:
+        sub_lang_arg = ",".join(sub_langs) if sub_langs else "en.*,en"
+        cmd.extend(["--write-subs", "--write-auto-subs", "--sub-langs", sub_lang_arg, "--sub-format", "srt/vtt/best"])
+        if ffmpeg_bin:
+            cmd.extend(["--convert-subs", "srt", "--embed-subs"])
+        else:
+            cmd.append("--embed-subs")
     if audio_only:
         audio_ext = "mp3" if output_path.lower().endswith(".mp3") else "m4a"
         if ffmpeg_bin:
@@ -567,6 +624,29 @@ def handle_ytdlp_download(msg):
         report("failed", status_label=f"yt-dlp Error: {str(e)}", error=str(e))
     finally:
         unregister_process(job_id)
+        # Clean up any loose sidecar subtitle files created during this job when embedding into MKV
+        if wants_subs:
+            sub_exts = (".vtt", ".srt", ".ass", ".ssa", ".ttml", ".srv1", ".srv2", ".srv3", ".lrc", ".json3")
+            try:
+                for entry in os.listdir(out_dir):
+                    if entry in preexisting_files:
+                        continue
+                    low = entry.lower()
+                    if entry.startswith(out_stem) and low.endswith(sub_exts):
+                        sidecar = os.path.join(out_dir, entry)
+                        try:
+                            os.remove(sidecar)
+                            log(f"Removed sidecar subtitle file after embed: {entry}")
+                        except Exception as s_err:
+                            log(f"Warning: could not remove sidecar subtitle {entry}: {s_err}")
+            except Exception:
+                pass
+        if sub_temp_dir and os.path.exists(sub_temp_dir):
+            try:
+                import shutil
+                shutil.rmtree(sub_temp_dir, ignore_errors=True)
+            except Exception:
+                pass
         # Secure cleanup: delete temporary cookie file immediately upon completion/failure
         if cookie_file:
             with TEMP_COOKIE_FILES_LOCK:

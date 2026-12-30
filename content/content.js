@@ -288,10 +288,10 @@
           const name = entry.name;
           if (!name || typeof name !== 'string' || isChunkUrl(name)) continue;
           const nameLower = name.toLowerCase();
-          if (nameLower.includes('.m3u8') || nameLower.includes('.mpd') || nameLower.includes('master.json') ||
+          if (/\.m3u8(\?|#|$)/i.test(name) || /\.mpd(\?|#|$)/i.test(name) || nameLower.includes('master.json') ||
               (name.includes('vimeocdn.com') && (name.includes('playlist.m3u8') || name.includes('/v2/playlist/av/') || name.includes('/avf/')))) {
             urls.push(name);
-          } else if (MEDIA_REGEX.test(name) && !/\.(ts|m4s|m4f|cmfv|cmfa|js|css|png|jpg|jpeg|gif|webp|woff|woff2|svg|ico)(\?|#|$)/i.test(name)) {
+          } else if (MEDIA_REGEX.test(name) && !/\.(ts|m4s|m4f|cmfv|cmfa|cmft|m2ts|js|css|png|jpg|jpeg|gif|webp|woff|woff2|svg|ico)(\?|#|$)/i.test(name)) {
             urls.push(name);
           }
         }
@@ -313,9 +313,9 @@
     if (newUrls.length > 0) {
       newUrls.forEach(u => reportedUrls.add(u));
 
-      const m3u8Urls = newUrls.filter(u => /\.m3u8(\/|\?|#|$)/i.test(u));
-      const mpdUrls = newUrls.filter(u => /\.mpd(\/|\?|#|$)/i.test(u));
-      const directUrls = newUrls.filter(u => !/\.(m3u8|mpd)(\/|\?|#|$)/i.test(u));
+      const m3u8Urls = newUrls.filter(u => !isChunkUrl(u) && /\.m3u8(\?|#|$)/i.test(u));
+      const mpdUrls = newUrls.filter(u => !isChunkUrl(u) && /\.mpd(\?|#|$)/i.test(u));
+      const directUrls = newUrls.filter(u => !isChunkUrl(u) && !/\.(m3u8|mpd)(\?|#|$)/i.test(u));
 
       for (const u of m3u8Urls) {
         try {
@@ -379,6 +379,7 @@
   let lastReportedVideoId = null;
   let lastReportedJsUrl = null;
   let lastReportedFormatCount = 0;
+  let lastReportedCaptionsCount = -1;
 
   // Listen for messages from the MAIN execution world (inject.js)
   window.addEventListener('message', (event) => {
@@ -400,7 +401,16 @@
       } catch (e) { /* Extension context invalidated */ }
     }
     if (event.data && event.data.type === 'MS_YT_RESPONSE') {
-      processYouTubePlayerResponse(event.data.data, event.data.jsUrl, event.data.visitorData || null);
+      processYouTubePlayerResponse(event.data.data, event.data.jsUrl, event.data.visitorData || null, event.data.poToken || null);
+    }
+    if (event.data && event.data.type === 'MS_YT_POTOKEN' && event.data.poToken) {
+      try {
+        chrome.runtime.sendMessage({
+          type: 'YOUTUBE_POTOKEN',
+          poToken: event.data.poToken,
+          videoId: event.data.videoId || getActiveYouTubePageVideoId() || null
+        }).catch(() => {});
+      } catch (e) {}
     }
     if (event.data && event.data.type === 'MS_GOOGLEVIDEO_URL') {
       try {
@@ -426,7 +436,7 @@
     window.postMessage({ type: 'MS_REQUEST_YT_DATA' }, '*');
   }
 
-  function processYouTubePlayerResponse(data, mainWorldJsUrl, visitorData = null) {
+  function processYouTubePlayerResponse(data, mainWorldJsUrl, visitorData = null, poToken = null) {
     if (!data) return;
     if (data.adPlacement || data.playerAds || data.adSlots) return;
     
@@ -456,9 +466,15 @@
           bitrate: fmt.bitrate || 0,
           width: fmt.width || 0,
           height: fmt.height || 0,
+          fps: fmt.fps || 0,
+          audioChannels: fmt.audioChannels || 2,
+          lastModified: fmt.lastModified || '0',
+          xtags: fmt.xtags || '',
+          targetDurationSec: fmt.targetDurationSec || 0,
           contentLength: parseInt(fmt.contentLength) || 0,
           url: fmt.url || '',
           signatureCipher: fmt.signatureCipher || fmt.cipher || '',
+          audioTrack: fmt.audioTrack || null,
         });
       }
     }
@@ -476,6 +492,7 @@
           contentLength: parseInt(fmt.contentLength) || 0,
           url: fmt.url || '',
           signatureCipher: fmt.signatureCipher || fmt.cipher || '',
+          audioTrack: fmt.audioTrack || null,
         });
       }
     }
@@ -508,16 +525,42 @@
       }
     }
 
+    const rawCaptions = data.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+    const subtitles = rawCaptions
+      .filter(c => c && c.baseUrl)
+      .map(c => {
+        const lang = c.languageCode || 'und';
+        const nameText = c.name?.simpleText || (c.name?.runs ? c.name.runs.map(r => r.text).join('') : '') || lang;
+        const isAuto = c.kind === 'asr';
+        const vttUrl = c.baseUrl.includes('fmt=') ? c.baseUrl : `${c.baseUrl}&fmt=vtt`;
+        return {
+          url: vttUrl,
+          format: 'vtt',
+          language: lang,
+          filename: isAuto && !/auto/i.test(nameText) ? `${nameText} (auto)` : nameText,
+          isAuto
+        };
+      })
+      .sort((a, b) => (a.isAuto ? 1 : 0) - (b.isAuto ? 1 : 0));
+
     const formatCount = adaptiveFormats.length + formats.length;
+    const captionsCount = subtitles.length;
 
     // Check if we already reported this identical video & state to avoid spamming the background registry
-    if (lastReportedVideoId === videoId && lastReportedJsUrl === jsUrl && lastReportedFormatCount === formatCount && formatCount > 0) {
+    if (
+      lastReportedVideoId === videoId &&
+      lastReportedJsUrl === jsUrl &&
+      lastReportedFormatCount === formatCount &&
+      lastReportedCaptionsCount === captionsCount &&
+      formatCount > 0
+    ) {
       return;
     }
 
     lastReportedVideoId = videoId;
     lastReportedJsUrl = jsUrl;
     lastReportedFormatCount = formatCount;
+    lastReportedCaptionsCount = captionsCount;
     ytDataReported = true;
 
     const info = {
@@ -529,14 +572,22 @@
       isLive: videoDetails.isLiveContent || false,
     };
 
+    const serverAbrStreamingUrl = streamingData.serverAbrStreamingUrl || '';
+    const videoPlaybackUstreamerConfig = data.playerConfig?.mediaCommonConfig?.mediaUstreamerRequestConfig?.videoPlaybackUstreamerConfig || '';
+
     try {
       chrome.runtime.sendMessage({
         type: 'YOUTUBE_DATA',
+        pageUrl: location.href,
         videoInfo: info,
         adaptiveFormats: adaptiveFormats,
         formats: formats,
+        subtitles: subtitles,
         jsUrl: jsUrl,
         visitorData: visitorData,
+        poToken: poToken,
+        serverAbrStreamingUrl: serverAbrStreamingUrl,
+        videoPlaybackUstreamerConfig: videoPlaybackUstreamerConfig,
         hasAdaptiveFormats: adaptiveFormats.length > 0,
       }).catch(() => {});
     } catch (e) { /* message send failed */ }
@@ -915,7 +966,7 @@
   // ─── Message Listener ──────────────────────────────────────────────
   if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-      if (message.type === 'SCAN_MEDIA_NOW') {
+      if (message.type === 'SCAN_MEDIA_NOW' || message.type === 'MS_RESCAN_NOW') {
         lastMetaSignature = '';
         fullRescan();
         sendResponse({ status: 'scanned' });
@@ -1025,6 +1076,7 @@
     lastReportedVideoId = null;
     lastReportedJsUrl = null;
     lastReportedFormatCount = 0;
+    lastReportedCaptionsCount = -1;
     try {
       window.postMessage({ type: 'MS_TRIGGER_INJECT_SCAN' }, '*');
     } catch (_) {}
@@ -1085,8 +1137,11 @@
       lastReportedVideoId = null;
       lastReportedJsUrl = null;
       lastReportedFormatCount = 0;
+      lastReportedCaptionsCount = -1;
+      try { window.postMessage({ type: 'MS_TRIGGER_INJECT_SCAN' }, '*'); } catch (_) {}
       setTimeout(extractInstagramData, 1200);
-      setTimeout(extractYouTubeData, 2000);
+      setTimeout(extractYouTubeData, 400);
+      setTimeout(extractYouTubeData, 1500);
       setTimeout(extractVimeoData, 2000);
     }
   }, 1000);
@@ -1099,6 +1154,8 @@
       lastReportedVideoId = null;
       lastReportedJsUrl = null;
       lastReportedFormatCount = 0;
+      lastReportedCaptionsCount = -1;
+      try { window.postMessage({ type: 'MS_TRIGGER_INJECT_SCAN' }, '*'); } catch (_) {}
       setTimeout(extractYouTubeData, 200);
       setTimeout(extractYouTubeData, 1000);
     });

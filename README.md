@@ -14,9 +14,9 @@ Modern streaming platforms (YouTube, Instagram, Twitter/X, Vimeo, and video port
 **MediaSniff** solves this with a **dual-engine architecture** across **Windows**, **macOS**, and **Linux (Ubuntu, Debian, Fedora, Arch, Mint, Pop!_OS)**:
 
 1. **In-Browser Muxing & Stream Engine (Zero Extra Setup — Works Everywhere):**
-   Runs inside a Chrome Manifest V3 extension using `content/inject.js`, `background/service-worker.js`, and a sandboxed `background/offscreen.js` document. Downloads separate video/audio streams and HLS/DASH segments concurrently and remuxes them in-browser into validated standard `.mp4` files (`WASMMuxer`, `FMP4ToMP4Converter`, `TSToMP4Converter`).
-2. **Cross-Platform Native Companion App (`coapp` — Optional 4K / `yt-dlp` Acceleration):**
-   Connects over Chrome's Native Messaging API (`chrome.runtime.connectNative`) to `coapp/coapp.py`, wrapping `yt-dlp` and `ffmpeg` on **Windows**, **macOS**, and **Ubuntu/Linux** for 4K/2160p, WebM/VP9/AV1, and authenticated manifest streams, saving directly into your system `Downloads` folder with automatic fallback back to the in-browser engine if `coapp` is unavailable or fails.
+   Runs inside a Chrome Manifest V3 extension using `content/inject.js`, `background/service-worker.js`, an MV3 sandbox (`sandbox.html` / `sandbox.js`), and a background `background/offscreen.js` document. Downloads separate video/audio tracks, UMP/SABR streams, and HLS/DASH segments concurrently and remuxes them in-browser into validated standard `.mp4` (`WASMMuxer`, `FMP4ToMP4Converter`, `TSToMP4Converter`) or pure-JS Matroska `.mkv` (`MKVMuxer` for 4K VP9/AV1/H.264 + Opus/AAC + multi-audio + embedded subtitles).
+2. **Cross-Platform Native Companion App (`coapp` — Optional Native `yt-dlp` Acceleration):**
+   Connects over Chrome's Native Messaging API (`chrome.runtime.connectNative`) to `coapp/coapp.py`, wrapping `yt-dlp`, `ffmpeg`, and `ffprobe` on **Windows**, **macOS**, and **Ubuntu/Linux** for native `yt-dlp` downloads, multi-language audio/subtitle muxing, and integrity checks directly into your system `Downloads` folder, with automatic fallback back to the in-browser engine if `coapp` is unavailable or fails.
 
 ---
 
@@ -51,16 +51,17 @@ See [android/README.md](android/README.md) for full Android architecture, detail
 ## 🌟 Key Features
 
 * **Site-Specific & Universal Protocol Support:**
-  * **YouTube (`/watch`, `/shorts/`, `/live/`, `youtu.be`):** Innertube multi-client pipeline (`VISIONOS` primary with `visitorData` + `credentials: 'omit'`, `innertube_hls` fallback, `IOS` / `ANDROID_VR` / `ANDROID` / `TVHTML5` / `WEB` fallback, direct signature deciphering, Cobalt/Invidious/Piped), 4 MB ranged chunking with per-chunk retries and in-tab fetch delegation, plus `yt-dlp` native mode.
-  * **Instagram (Reels & Video Posts):** Deep JSON/GraphQL scanning for progressive `video_versions` alongside `<MPD>` `video_dash_manifest` parsing, merging both to pick the highest true resolution (up to 1080p DASH muxed cleanly in-browser).
-  * **Vimeo:** Direct extraction of `playerConfig` / `window.vimeo.config` progressive `.mp4` streams and `vimeocdn.com` `master.json` HLS manifests.
-  * **Twitter/X & Generic HLS / DASH:** Full `.m3u8` (MPEG-TS, fMP4/CMAF, `#EXT-X-MAP`, AES-128, `#EXT-X-BYTERANGE`, ID3v2-prefixed ADTS AAC audio) and `.mpd` (`SegmentTemplate`, `SegmentList`, `ContentProtection` DRM detection).
+  * **YouTube (`/watch`, `/shorts/`, `/live/`, `youtu.be`):** Innertube multi-client pipeline (`VISIONOS`, `IOS`, `ANDROID_VR`, `ANDROID`, `TVHTML5`, `WEB` with `SAPISIDHASH` support), passive/minted WebPO token support (`att/get` + `Waa/GenerateIT` + `?pot=`), pure-JS UMP/SABR streaming (`lib/yt-sabr.js`), MV3 V8 sandbox `n`-challenge & signature cipher solver (`sandbox.html` / `lib/yt-player-solver.js`), instant SPA transition hydration without page reloads, Cobalt/Invidious/Piped fallbacks, 4 MB ranged chunking, and optional native `yt-dlp`.
+  * **Instagram (Reels & Video Posts):** Deep JSON/GraphQL scanning for progressive `video_versions` alongside `<MPD>` `video_dash_manifest` parsing, merging both to pick the highest true resolution (up to 1080p DASH muxed cleanly in-browser) with `@username` / caption smart naming.
+  * **Vimeo, Wistia & Course Portals:** Direct extraction of `playerConfig` / `window.vimeo.config` progressive `.mp4` streams and `vimeocdn.com` `master.json` HLS manifests, plus mid-path segment filtering (e.g., Wistia `.m3u8/seg-*.ts`) so multi-lecture course pages list clean video cards without segment floods.
+  * **Twitter/X & Generic HLS / DASH:** Full `.m3u8` (MPEG-TS, fMP4/CMAF, `#EXT-X-MAP`, AES-128, `#EXT-X-BYTERANGE`, ID3v2-prefixed ADTS AAC audio) and `.mpd` (`SegmentTemplate`, `SegmentList`, `ContentProtection` DRM detection) with `MediaEligibilityDetector` badges (`CLEAR` / `DRM_PROTECTED` / `UNKNOWN`).
 * **In-Browser Container Converters & Muxers (`lib/`):**
-  * **ISO BMFF fMP4 → Standard MP4 (`FMP4ToMP4Converter`):** Rebuilds flat `moov`/`mdat` sample tables (`stts`, `stsz`, `stco`/`co64`, `ctts`, `stss`) from fragmented `moof`/`traf`/`trun` streams.
+  * **Pure-JS Matroska Muxer (`MKVMuxer` — `lib/mkv-muxer.js`):** Muxes 4K VP9/AV1 or H.264 (including decode-ordered High Profile B-frames) + Opus/AAC + multiple dubbed audio languages + UTF-8 WebVTT/SRT/XML subtitles directly into `.mkv` (in memory via `muxToArrayBuffer` or straight to disk via `muxToWritable`) with subtitle PTS/duration clamping.
+  * **ISO BMFF fMP4 → Standard MP4 (`FMP4ToMP4Converter`):** Rebuilds flat `moov`/`mdat` sample tables (`isom` brand with `stts`, `stsz`, `stco`/`co64`, `ctts`, `stss`, `nb_frames`) from fragmented `moof`/`traf`/`trun` streams for smooth seeking across editors and players.
   * **MPEG-TS & ADTS AAC → MP4 (`TSToMP4Converter`):** Demuxes PAT/PMT/PES packets (`H.264` Annex-B → AVCC + `SPS`/`PPS` + AAC ADTS frames, including raw `ID3v2`+ADTS HLS audio segments) into ISO BMFF `.mp4`.
-  * **Unified Mux Coordinator & Validator (`WASMMuxer`):** Routes `mp4+mp4`, `mp4+ts`, `ts+mp4`, `ts+ts`, and `fmp4` combinations and runs structural validation (`validateMP4`) before saving.
-* **Stream to Disk (`downloader.html`):** Writes large streams via the File System Access API without holding the entire file twice in extension memory.
-* **Subtitles, Smart Filenames & Metadata:** Inline renaming, multi-track `.vtt` subtitle extraction (including segmented VTT HLS playlists with duplicate header stripping), and thumbnail previews.
+  * **Unified Mux Coordinator & Validator (`WASMMuxer`):** Routes `mp4+mp4`, `mp4+ts`, `ts+mp4`, `ts+ts`, `fmp4`, and `webm` tracks and runs structural validation (`validateMP4`) before saving.
+* **Stream to Disk (`downloader.html` / `downloader.js`):** Writes multi-hour / >2 GB YouTube 4K, HLS, and DASH streams directly to local storage via the File System Access API (`MKVMuxer.muxToWritable` / `convertToWritable`) without holding the entire file in RAM.
+* **Audio Tracks, Captions, Smart Filenames & Recovery:** Compact side-by-side Audio Track & Caption pills with **All / None** toggles, unchecked defaults, optional **Embed checked captions into single `.mkv`**, standalone in-browser **Audio** extraction, cold-start offscreen readiness handshakes, and NFC Unicode / bidi / surrogate sanitization with automatic `Invalid filename` recovery.
 * **Privacy & Credential Hygiene:** Zero cloud backend. Delegated browser cookies (`chrome.cookies.getAll`) are never persisted to `chrome.storage` or content scripts; for native `yt-dlp` jobs they are written strictly to ephemeral temporary files (`0600` on POSIX), removed inside `finally` / cleanup hooks, and masked in `coapp/coapp.log`.
 
 ---
@@ -163,13 +164,14 @@ The extension downloads YouTube (up to 1080p MP4), Instagram, Vimeo, Twitter/X, 
    * If a site loads streams lazily, click the **Rescan** button inside the popup header.
 3. **Configure your download card:**
    * **Rename (optional):** Click the pencil icon beside the title to edit the output filename inline.
-   * **Select Quality:** Pick a target resolution (e.g., `2160p (4K)`, `1080p`, `720p`, `480p`) from the dropdown.
-   * **Select Audio / Subtitles (when present):** Choose an audio rendition or check subtitle tracks (`.vtt`) to save alongside the video.
+   * **Select Quality:** Pick a target resolution (including pure in-browser `2160p (4K)` / `1440p` VP9/AV1, `1080p`, `720p`, `480p`) from the dropdown.
+   * **Select Audio Tracks & Captions (when present):** Use the compact pills with **All / None** buttons to select specific audio tracks/dubbed languages (`Original Audio`, `WebM Audio`, or multi-language tracks) and caption tracks (unchecked by default). Optionally check **Embed checked captions into single `.mkv`** (or leave unchecked to download separate `.vtt`/`.srt` files).
 4. **Choose a download action:**
-   * **Download:** Default smart action — routes YouTube/authenticated streams through `coapp` when installed (automatically falling back to the in-browser engine if `coapp` is absent or fails), muxes 1080p DASH Instagram Reels in-browser, muxes split HLS/DASH playlists cleanly, or saves direct progressive MP4s.
-   * **Mux:** Forces in-browser dual-track download and remuxing (`video + audio -> .mp4`) via `offscreen.js` and `WASMMuxer`, without using the native `coapp` host (except as a last resort for WebM-only tracks).
-   * **Stream to Disk:** Opens `downloader.html` and writes incoming chunks directly to a local file via the File System Access API (`showSaveFilePicker`) to reduce RAM footprint on long streams.
-   * **yt-dlp:** Forces acquisition directly through the native companion app (`coapp/coapp.py` running `yt-dlp` + `ffmpeg`).
+   * **Download:** Default smart action — muxes in-browser (`4K/1080p` `.mp4` or `.mkv` via `WASMMuxer` / `MKVMuxer`) or delegates via `coapp` when selected/needed, muxes 1080p DASH Instagram Reels in-browser, muxes split HLS/DASH playlists cleanly, or saves direct progressive MP4s.
+   * **Mux:** Forces in-browser dual/multi-track download and remuxing (`video + audio [+ subtitles]` → `.mp4` or `.mkv`) via `offscreen.js` (`WASMMuxer` / `MKVMuxer`) entirely in-browser without calling `coapp`.
+   * **Audio:** Extracts and downloads strictly the selected audio track in-browser (`audioOnly`, e.g., `.m4a` / `.webm`) without triggering `yt-dlp`.
+   * **Stream to Disk:** Opens `downloader.html` and writes incoming chunks (including large YouTube 4K `.mkv` / `.mp4` streams) directly to a local file via the File System Access API (`showSaveFilePicker`) to keep RAM usage minimal.
+   * **yt-dlp:** Forces acquisition directly through the native companion app (`coapp/coapp.py` running `yt-dlp` + `ffmpeg`), honoring the selected quality, audio languages, and checked captions.
    * **Copy URL:** Copies the currently selected stream/variant URL to your clipboard.
 5. **Monitor or Cancel:** Live percentage, downloaded size, speed, and active stage labels appear on the card. Click `✕` on the progress bar at any time to abort in-flight browser fetches or terminate the native `yt-dlp` process group.
 
@@ -196,11 +198,11 @@ flowchart TB
         CNT -->|YOUTUBE_DATA / VIMEO_DATA /<br/>INSTAGRAM_DATA / MANIFEST_DETECTED| REG
     end
 
-    subgraph Off["Sandboxed Offscreen Engine (background/offscreen.js)"]
-        TASK["DownloadTask Controller<br/>YouTube / Stream / Mux"]
-        YTDL["YouTubeDownloader<br/>Innertube, Decipher, Ranged Chunks"]
+    subgraph Off["Offscreen Engine & MV3 Sandbox (background/offscreen.js + sandbox.js)"]
+        TASK["DownloadTask Controller<br/>YouTube / Stream / Mux / Audio-Only"]
+        YTDL["YouTubeDownloader<br/>Innertube, WebPO Minting, SABR/UMP,<br/>V8 Sandbox Solver, Ranged Chunks"]
         SEGD["SegmentDownloader<br/>8-way Concurrent Fetch + Retries"]
-        MUX["WASMMuxer / FMP4ToMP4Converter / TSToMP4Converter"]
+        MUX["WASMMuxer / MKVMuxer / FMP4ToMP4Converter / TSToMP4Converter"]
         TASK --> YTDL
         TASK --> SEGD
         YTDL --> MUX
@@ -243,36 +245,36 @@ flowchart TB
 
 ### 1. YouTube Architecture
 
-YouTube presents three distinct hurdles for browser extensions: **SPA URL transitions** where globals lag or pre-roll ads overwrite `movie_player`, **PO token / session-cookie `HTTP 403` blocks** after ~8–20 MB on desktop/iOS streams, and **split high-res MP4/M4A/TS/ADTS adaptive tracks**.
+YouTube presents four distinct hurdles for browser extensions: **SPA URL transitions** where globals lag or pre-roll ads overwrite `movie_player`, **PO token / session-cookie `HTTP 403` blocks**, **SABR-only (`UMP`) formats** with no plain progressive HTTPS URLs, and **split high-res VP9/AV1/H.264 + Opus/AAC dubbed tracks & captions**.
 
 ```mermaid
 flowchart LR
-    A["YouTube Page / SPA<br/>(watch / shorts / live)"] -->|MAIN world| B["inject.js<br/>movie_player + ytInitialPlayerResponse<br/>+ ytcfg visitorData"]
-    A -->|Tab URL Check| C["GET_MEDIA Fallback<br/>(if inject hasn't fired yet)"]
+    A["YouTube Page / SPA<br/>(watch / shorts / live)"] -->|MAIN world + _ytPlayerCache| B["inject.js<br/>movie_player + get_watch + Waa/GenerateIT + ?pot="]
+    A -->|Tab URL + Watch Hydrate| C["GET_MEDIA Self-Healing Hydration<br/>(no page reload required)"]
     B --> D["service-worker.js<br/>mediaRegistry + SPA preservation"]
     C --> D
     D --> E{"Routing Decision"}
-    E -->|Native Download & coapp connected| F["coapp.py -> yt-dlp + ffmpeg"]
-    E -->|In-Browser Download / forceMux / Fallback| G["offscreen.js DownloadTask.downloadYouTube"]
+    E -->|Explicit yt-dlp button & coapp connected| F["coapp.py -> yt-dlp + ffmpeg + ffprobe"]
+    E -->|In-Browser Download / Mux / Audio / Fallback| G["offscreen.js DownloadTask.downloadYouTube"]
 
-    subgraph YTPipe["In-Browser YouTube Resolution & Chunk Recovery"]
-        G --> H["1. YouTubeDownloader.getDownloadUrl<br/>VISIONOS (visitorData + omit cookies + Safari DNR)<br/>-> IOS / ANDROID_VR / ANDROID / TVHTML5 / WEB<br/>-> Watch Decipher -> Cobalt / Invidious / Piped"]
-        H -->|"Primary Adaptive MP4+M4A"| I["_downloadChunkedDirect<br/>4 MB Range chunks, credentials: omit<br/>3x Retry + per-chunk YT_FETCH_CHUNK_SW"]
-        H -->|"Fallback hlsManifestUrl"| J["_downloadYouTubeHlsCandidate<br/>HLSParser + SegmentDownloader<br/>TS Video + ID3v2/ADTS AAC Audio"]
-        H -->|"Direct / Raw Candidates"| K["direct_captured / raw_adaptive / raw_combined"]
-        I --> L["WASMMuxer.mux -> MP4"]
+    subgraph YTPipe["In-Browser YouTube Resolution, SABR & WebPO Recovery"]
+        G --> H["1. YouTubeDownloader.getDownloadUrl<br/>VISIONOS / IOS / ANDROID_VR / ANDROID / TVHTML5 / WEB (SAPISIDHASH)<br/>+ MV3 V8 Sandbox n-sig Solver + Attestation WebPO Minting"]
+        H -->|"Primary Adaptive (MP4/WebM/Opus/Dubs)"| I["_downloadChunkedDirect<br/>4 MB Range chunks, 3x Retry + YT_FETCH_CHUNK_SW"]
+        H -->|"SABR-Only Formats"| S["SabrDownloader (lib/yt-sabr.js)<br/>UMPReader + ProtoWriter/Reader"]
+        H -->|"Fallback hlsManifestUrl"| J["_downloadYouTubeHlsCandidate<br/>HLSParser + SegmentDownloader"]
+        I --> L["WASMMuxer -> .mp4 | MKVMuxer -> .mkv"]
+        S --> L
         J --> L
-        K --> L
     end
 ```
 
-* **Detection & SPA Handling:**
-  * `content/inject.js` extracts `movie_player.getPlayerResponse()`, falling back to `window.ytInitialPlayerResponse` if `movie_player` has an empty `streamingData` object or is currently showing an ad (`videoDetails.videoId` mismatch). It also extracts `visitorData` from `ytcfg` and resets tracking state on `yt-navigate-start`, `yt-navigate-finish`, `yt-page-data-updated`, `popstate`, and scan requests.
-  * `chrome.tabs.onUpdated` preserves the active YouTube registry item when URL updates race against `YOUTUBE_DATA`, and `GET_MEDIA` synthesizes a valid fallback card directly from any active `/watch`, `/shorts/`, `/live/`, or `youtu.be` URL if no entry exists yet.
-* **Resolving Unthrottled Streams without HTTP 403 (`lib/youtube-downloader.js`):**
-  * `VISIONOS` Innertube (`clientName: 'VISIONOS'`, paired with anonymous `visitorData` fetched via `credentials: 'omit'` and Safari DNR header rules on `tabIds: [-1]` + `initiatorDomains`) returns unencrypted, direct HTTPS `avc1` MP4 video + `mp4a` audio streams alongside an `hlsManifestUrl`.
-  * `_downloadChunkedDirect` pulls `googlevideo.com` URLs in **4 MB `Range` slices** (`bytes=offset-end`) with `credentials: 'omit'` (so desktop Google cookies are never leaked onto `VISIONOS` requests), retrying failed chunks up to 3 times and recovering mid-stream (`offset > 0`) failures on the affected slice via `YT_FETCH_CHUNK_SW` instead of discarding tens of megabytes already fetched.
-  * If a CDN edge node rejects the direct HTTPS stream, `offscreen.js` immediately switches to the `innertube_hls` candidate parsed from `hlsManifestUrl`, downloading segmented MPEG-TS video + `ID3v2`-prefixed ADTS AAC audio (`parseRawAdtsAudio`) before falling through remaining Innertube clients or decipher pipelines.
+* **Zero-Reload SPA Detection & Self-Healing Hydration:**
+  * `content/inject.js` caches per-video player payloads (`_ytPlayerCache`), harvests live `poToken`s (`serviceIntegrityDimensions.poToken`, `Waa/GenerateIT`, `?pot=`, SABR requests), and immediately fetches `/youtubei/v1/get_watch` or the watch page on SPA navigation (`yt-navigate-start`, `yt-navigate-finish`, `history.pushState`/`replaceState`) so dubbed audio tracks and captions populate without reloading the page.
+  * On popup open (`GET_MEDIA`), `background/service-worker.js` purges stale entries from previous video IDs and runs `hydrateYouTubeTabFromWatchPage()` if any SPA transition outran the content script.
+* **Resolving Unthrottled Streams, Solving Challenges & Bypassing HTTP 403 (`lib/youtube-downloader.js`, `lib/yt-player-solver.js`, `lib/yt-sabr.js`, `sandbox.js`):**
+  * Rotates un-gated and signed-in Innertube clients (`VISIONOS`, `IOS`, `ANDROID_VR`, `ANDROID`, `TVHTML5`, `WEB` with `SAPISIDHASH`), mints BotGuard WebPO tokens via `att/get` + `sandbox.html` + `Waa/GenerateIT` (or cold-start tokens), and solves `base.js` `n`-challenge and signature ciphers inside the MV3 V8 sandbox (`sandbox.html` / `sandbox.js`).
+  * Downloads direct adaptive tracks via 4 MB `Range` slices (`_downloadChunkedDirect`) with lazy `raw_adaptive` / `raw_combined` fallback, switches seamlessly to `SabrDownloader` (`UmpReader` + protobuf `VideoPlaybackAbrRequest`) for SABR-only clients, or falls back to `innertube_hls` (`HLSParser` + `parseRawAdtsAudio`).
+  * Routes standard H.264+AAC downloads into `isom` `.mp4` (`WASMMuxer`) and 4K VP9/AV1, multi-language audio, or embedded-caption downloads into Matroska `.mkv` (`MKVMuxer`).
 
 ---
 
@@ -311,9 +313,9 @@ flowchart LR
 
 ---
 
-### 4. In-Browser Muxer Architecture (`lib/muxer.js`, `fmp4-converter.js`, `ts-converter.js`, `transmuxer.js`)
+### 4. In-Browser Muxer Architecture (`lib/muxer.js`, `mkv-muxer.js`, `fmp4-converter.js`, `ts-converter.js`, `transmuxer.js`)
 
-Depending on what container each track uses, `WASMMuxer.mux(videoBuffer, audioBuffer)` selects the appropriate ISO BMFF or Transport Stream pipeline cleanly in browser memory:
+Depending on what container and tracks are selected, `WASMMuxer.mux(videoBuffer, audioBuffer)` produces a standard `isom` `.mp4`, or `MKVMuxer` (`lib/mkv-muxer.js`) writes a Matroska `.mkv` with multiple audio languages and embedded UTF-8 subtitles:
 
 ```mermaid
 flowchart TD
@@ -340,13 +342,14 @@ flowchart TD
 
 | Component | File Path | Responsibility |
 | :--- | :--- | :--- |
-| **Manifest** | `manifest.json` | MV3 extension manifest declaring permissions (`webRequest`, `declarativeNetRequest`, `offscreen`, `cookies`, `nativeMessaging`, etc.) and `MAIN` + `ISOLATED` content scripts. |
-| **Main-World Sniffer** | `content/inject.js` | Hooks `fetch`, `XHR`, `Hls.js`, `PerformanceObserver`, and YouTube/Vimeo/Instagram page objects. |
+| **Manifest** | `manifest.json` | MV3 extension manifest declaring permissions (`webRequest`, `declarativeNetRequest`, `offscreen`, `cookies`, `nativeMessaging`, etc.), `sandbox.html`, and `MAIN` + `ISOLATED` content scripts. |
+| **MV3 V8 Sandbox** | `sandbox.html`, `sandbox.js`, `lib/yt-player-solver.js` | Sandboxed V8 iframe for evaluating YouTube `base.js` `n`-challenge / signature cipher functions and BotGuard WebPO attestation scripts without Deno. |
+| **Main-World Sniffer** | `content/inject.js` | Hooks `fetch`, `XHR`, `Hls.js`, `PerformanceObserver`, WebPO/`?pot=` harvesting, and YouTube/Vimeo/Instagram page objects. |
 | **Content Bridge & Tab Proxy** | `content/content.js` | Relays detected streams, handles SPA reset events, and executes `YT_FETCH_CHUNK` / `MS_TRIGGER_INJECT_SCAN`. |
-| **Service Worker Orchestrator** | `background/service-worker.js` | Per-tab `mediaRegistry`, `webRequest` interception, DNR session header rules, Native vs. Offscreen routing, `fallbackTracker`, and error classification (`ERROR_TYPE`). |
-| **Offscreen Worker** | `background/offscreen.js` | Executes `DownloadTask` (`youtube`, `stream`, `mux`), manages `SegmentDownloader` + `WASMMuxer` + HLS fallback, and triggers `chrome.downloads` saves. |
-| **YouTube Engine** | `lib/youtube-downloader.js` | `VISIONOS`/`IOS`/`ANDROID_VR`/etc. Innertube clients, `visitorData` lookup, JS cipher extraction, Cobalt/Invidious/Piped fallbacks, 4 MB ranged downloads, and chunk recovery. |
-| **Muxers & Parsers** | `lib/muxer.js`, `lib/fmp4-converter.js`, `lib/ts-converter.js`, `lib/transmuxer.js`, `lib/hls-parser.js`, `lib/dash-parser.js`, `lib/segment-downloader.js`, `lib/smartname.js` | Protocol manifest parsers, 8-way segment downloader, ISO BMFF / MPEG-TS / ID3-ADTS muxers, and smart filename sanitization. |
+| **Service Worker Orchestrator** | `background/service-worker.js` | Per-tab `mediaRegistry`, `webRequest` interception, Wistia/segment gating, DNR session header rules, Native vs. Offscreen routing, `fallbackTracker`, and error classification (`ERROR_TYPE`). |
+| **Offscreen Worker** | `background/offscreen.js` | Executes `DownloadTask` (`youtube`, `stream`, `mux`), manages `SegmentDownloader` + `WASMMuxer` + `MKVMuxer` + HLS/SABR fallback, and triggers `chrome.downloads` saves. |
+| **YouTube Engine** | `lib/youtube-downloader.js`, `lib/yt-sabr.js` | Multi-client Innertube (`VISIONOS`–`WEB` + `SAPISIDHASH`), passive/minted WebPO tokens, pure-JS UMP/SABR streaming (`SabrDownloader`, `UmpReader`), and 4 MB ranged chunk recovery. |
+| **Muxers & Parsers** | `lib/muxer.js`, `lib/mkv-muxer.js`, `lib/fmp4-converter.js`, `lib/ts-converter.js`, `lib/transmuxer.js`, `lib/hls-parser.js`, `lib/dash-parser.js`, `lib/segment-downloader.js`, `lib/smartname.js`, `lib/media-eligibility.js` | Pure-JS Matroska `.mkv` & standard `isom` `.mp4` muxers, MPEG-TS/ID3-ADTS converters, HLS/DASH parsers, 8-way segment downloader, protection eligibility classifier, and NFC/bidi-safe filename sanitization. |
 | **Popup & Streaming UI** | `popup/popup.js`, `popup/popup.html`, `downloader.js`, `downloader.html`, `shared/protocol.js` | Quality/track controls, inline renaming, progress updates, cancellation, File System Access API streaming, and shared Native Messaging error/protocol schemas. |
 | **Companion Host** | `coapp/coapp.py`, `coapp/platform_bins.py` | Cross-platform Native Messaging host wrapping `yt-dlp` and `ffmpeg` with XDG/OS Downloads detection, ephemeral `0600` cookies, and process-group cancellation. |
 | **Installers & Packager** | `coapp/install_coapp.py`, `coapp/install.sh`, `coapp/uninstall.sh`, `coapp/install.bat`, `coapp/install_coapp.ps1`, `package_release.py` | Automated browser registration and release ZIP builder for Windows, macOS, and Linux. |

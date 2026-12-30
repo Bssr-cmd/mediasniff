@@ -269,6 +269,7 @@ const pendingDownloadFilenames = new Map(); // downloadId -> filename
 const pendingDownloadUrlFilenames = new Map(); // url -> { filename, expiresAt }
 const pendingYouTubeAudio = new Map(); // `${tabId}_${videoId}` -> { mp4, webm, default }
 const pendingYouTubeVideo = new Map(); // `${tabId}_${videoId}` -> { [heightStr]: url, default: url }
+const pendingYouTubePoTokens = new Map(); // tabId -> { poToken, videoId }
 
 function getActiveYouTubeVideoId(tabUrl) {
   if (!tabUrl || typeof tabUrl !== 'string') return null;
@@ -635,8 +636,8 @@ async function handleRequest(details) {
         160: 144, 278: 144, 394: 144
       };
 
-      const isHls = url.includes('.m3u8') || contentType.includes('mpegurl');
-      const isDash = url.includes('.mpd') || contentType.includes('dash');
+      const isHls = HLS_EXTENSIONS.test(url) || contentType.includes('mpegurl');
+      const isDash = DASH_EXTENSIONS.test(url) || contentType.includes('dash');
       const itag = urlParams.get('itag') || '';
       const mime = urlParams.get('mime') || contentType || '';
 
@@ -756,12 +757,24 @@ async function handleRequest(details) {
       const itagRanks = { 141: 300, 140: 200, 139: 100, 251: 250, 250: 150, 249: 50 };
       const incomingAudioRank = itagRanks[itagNum] || 100;
 
+      // Harvest live BotGuard PO token (`pot=`) from any YouTube videoplayback request on this tab
+      const capturedPot = urlParams.get('pot');
+      if (capturedPot && capturedPot.length >= 20) {
+        pendingYouTubePoTokens.set(details.tabId, {
+          poToken: capturedPot,
+          videoId: docId || activeVideoId || null
+        });
+      }
+
       // ─── Case A: Request belongs to an already-known active YouTube item ───
       let ytItem = existingYt || Array.from(tabMedia.values()).find(m => 
         m.source === 'youtube' && (m.youtubeId === activeVideoId || !m.youtubeId)
       );
 
       if (ytItem) {
+        if (capturedPot && capturedPot.length >= 20) {
+          ytItem.poToken = capturedPot;
+        }
         if (!ytItem.directVideoUrls) ytItem.directVideoUrls = {};
         if (!ytItem.directAudioUrls) ytItem.directAudioUrls = {};
 
@@ -1006,10 +1019,15 @@ async function handleRequest(details) {
     handleInstagramCdnRequest(details, url, headers, contentType, contentLength);
     return;
   }
+  // ─── Intercept individual streaming segments before manifest/media regexes ────
+  const isSegment = SEGMENT_PATTERNS.test(url) || SEGMENT_URL_PATTERNS.some(p => p.test(url)) || contentType.includes('mp2t');
+  if (isSegment) {
+    handleSegmentRequest(details, url, contentType);
+    return;
+  }
   // 1. Check for HLS manifest
   else if (
     HLS_EXTENSIONS.test(url) ||
-    url.toLowerCase().includes('.m3u8') ||
     url.toLowerCase().includes('master.json') ||
     contentType.includes('mpegurl') ||
     contentType.includes('x-mpegurl')
@@ -1063,12 +1081,6 @@ async function handleRequest(details) {
     mediaType = 'subtitle';
     streamType = 'direct';
     mimeType = contentType || 'text/vtt';
-  }
-  // ─── Detect or attach individual streaming segments ───────────────
-  const isSegment = SEGMENT_PATTERNS.test(url) || SEGMENT_URL_PATTERNS.some(p => p.test(url)) || contentType.includes('mp2t');
-  if (isSegment) {
-    handleSegmentRequest(details, url, contentType);
-    return;
   }
   if (!mediaType) return;
 
@@ -1902,6 +1914,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           try {
             const tab = await chrome.tabs.get(tabId);
             const activeYtId = tab?.url ? getActiveYouTubeVideoId(tab.url) : null;
+            if (activeYtId) {
+              const liveMap = mediaRegistry.get(tabId);
+              if (liveMap) {
+                let purged = false;
+                for (const [mId, m] of liveMap.entries()) {
+                  if (m && m.source === 'youtube' && m.youtubeId && m.youtubeId !== activeYtId) {
+                    liveMap.delete(mId);
+                    purged = true;
+                  }
+                }
+                if (purged) items = Array.from(liveMap.values());
+              }
+              const hasFullYt = items.some(i =>
+                i && i.source === 'youtube' && i.youtubeId === activeYtId &&
+                Array.isArray(i.rawAdaptiveFormats) && i.rawAdaptiveFormats.length > 0
+              );
+              if (!hasFullYt) {
+                chrome.tabs.sendMessage(tabId, { type: 'MS_RESCAN_NOW', videoId: activeYtId }).catch(() => {});
+                await hydrateYouTubeTabFromWatchPage(tabId, activeYtId);
+                const refreshedMap = mediaRegistry.get(tabId);
+                if (refreshedMap) {
+                  items = Array.from(refreshedMap.values());
+                }
+              }
+            }
             if (activeYtId && !items.some(i => i && (i.youtubeId === activeYtId || (i.source === 'youtube' && i.id === `yt-${activeYtId}`)))) {
               const cleanTitle = (tab.title || `YouTube Video (${activeYtId})`).replace(/\s*-\s*YouTube$/i, '').trim() || `YouTube Video (${activeYtId})`;
               const pendingAudio = pendingYouTubeAudio.get(`${tabId}_${activeYtId}`);
@@ -2076,10 +2113,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const itemTitle = (ctxMeta?.title && !isBoilerplateTitle(ctxMeta.title)) ? ctxMeta.title : pageMetaTitle;
         const itemThumb = ctxMeta?.thumbnail || pageThumb;
 
-        if (INSTAGRAM_CDN_PATTERN.test(mediaUrl) || /[?&](?:bytestart|byteend|sq)=/i.test(mediaUrl) || SEGMENT_PATTERNS.test(mediaUrl)) {
+        if (
+          INSTAGRAM_CDN_PATTERN.test(mediaUrl) ||
+          /[?&](?:bytestart|byteend|sq)=/i.test(mediaUrl) ||
+          SEGMENT_PATTERNS.test(mediaUrl) ||
+          SEGMENT_URL_PATTERNS.some(p => p.test(mediaUrl))
+        ) {
           continue;
         }
-        if (mediaUrl.toLowerCase().includes('.m3u8')) {
+        if (HLS_EXTENSIONS.test(mediaUrl)) {
           handleManifestDetected({
             tabId,
             url: mediaUrl,
@@ -2090,7 +2132,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           });
           continue;
         }
-        if (mediaUrl.toLowerCase().includes('.mpd')) {
+        if (DASH_EXTENSIONS.test(mediaUrl)) {
           handleManifestDetected({
             tabId,
             url: mediaUrl,
@@ -2238,6 +2280,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     return;
   }
+  if (message.type === 'YOUTUBE_POTOKEN' && sender.tab && message.poToken) {
+    const tabId = sender.tab.id;
+    pendingYouTubePoTokens.set(tabId, { poToken: message.poToken, videoId: message.videoId || null });
+    const tabMedia = getTabMedia(tabId);
+    for (const m of tabMedia.values()) {
+      if (m.source === 'youtube' && (!message.videoId || !m.youtubeId || m.youtubeId === message.videoId)) {
+        m.poToken = message.poToken;
+      }
+    }
+    return;
+  }
   // YouTube player data from content script
   if (message.type === 'YOUTUBE_DATA') {
     if (sender.tab) {
@@ -2246,9 +2299,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const info = message.videoInfo;
       if (!info || !info.videoId) return;
 
-      // Filter ads and non-matching background requests when on a YouTube watch/shorts/live page
-      const tabUrl = sender.tab?.url || '';
-      const activeVid = getActiveYouTubeVideoId(tabUrl);
+      // Prefer message.pageUrl (synchronous in-tab location.href) over sender.tab.url (can lag on pushState)
+      const tabUrl = message.pageUrl || sender.tab?.url || '';
+      const activeVid = getActiveYouTubeVideoId(tabUrl) || getActiveYouTubeVideoId(sender.tab?.url || '');
       if (activeVid && info.videoId !== activeVid) {
         console.log(`[MediaSniff] Ignoring YouTube ad / secondary player response for ${info.videoId} (expected ${activeVid})`);
         return;
@@ -2263,150 +2316,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
       }
 
-      const reliableThumbnail = info.thumbnail || `https://i.ytimg.com/vi/${info.videoId}/hqdefault.jpg`;
-
-      // Check if we already have this YouTube video (could be placeholder registered by DOM_EMBED or Case C fallback)
-      let existing = Array.from(tabMedia.values()).find(m => m.source === 'youtube' && (m.youtubeId === info.videoId || !m.youtubeId));
-      if (!existing && tabMedia.size === 1) {
-        const onlyItem = Array.from(tabMedia.values())[0];
-        if (onlyItem.source === 'youtube') existing = onlyItem;
-      }
-
-      const pendingKey = `${tabId}_${info.videoId}`;
-      const pendingAudio = Object.assign({}, pendingYouTubeAudio.get(`${tabId}_active`) || {}, pendingYouTubeAudio.get(pendingKey) || {});
-      const pendingVideo = Object.assign({}, pendingYouTubeVideo.get(`${tabId}_active`) || {}, pendingYouTubeVideo.get(pendingKey) || {});
-
-      if (existing) {
-        // Update placeholder or fallback card with latest official player data
-        const videoFormats = (message.adaptiveFormats || []).filter(f => f.mimeType?.startsWith('video/'));
-        const bestVideo = videoFormats.sort((a, b) => b.height - a.height)[0];
-        const qualityLabel = bestVideo
-          ? `${bestVideo.qualityLabel || bestVideo.height + 'p'} · ${formatBitrate(bestVideo.bitrate)}`
-          : (existing.quality || 'Unknown');
-
-        existing.quality = qualityLabel;
-        existing.filename = info.author ? `${info.author} - ${info.title}` : info.title || existing.filename;
-        existing.thumbnail = reliableThumbnail;
-        existing.youtubeId = info.videoId;
-        existing.url = `https://www.youtube.com/watch?v=${info.videoId}`;
-        existing.totalDuration = info.lengthSeconds || existing.totalDuration;
-        existing.isLive = info.isLive !== undefined ? info.isLive : existing.isLive;
-        if (message.jsUrl) existing.jsUrl = message.jsUrl;
-        if (message.visitorData) existing.visitorData = message.visitorData;
-        if (message.adaptiveFormats && message.adaptiveFormats.length > 0) {
-          existing.rawAdaptiveFormats = message.adaptiveFormats;
-        }
-        if (message.formats && message.formats.length > 0) {
-          existing.rawFormats = message.formats;
-        }
-        if (videoFormats.length > 0) {
-          existing.variants = [];
-          existing.availableQualities = videoFormats
-            .sort((a, b) => (b.height || 0) - (a.height || 0))
-            .map(f => ({
-              label: f.qualityLabel || `${f.height}p`,
-              height: f.height,
-              width: f.width,
-              bitrate: f.bitrate,
-              itag: f.itag
-            }));
-        }
-
-        // Merge any captured direct audio/video URLs
-        if (Object.keys(pendingAudio).length > 0) {
-          existing.directAudioUrls = Object.assign(existing.directAudioUrls || {}, pendingAudio);
-          if (!existing.audioUrl && (pendingAudio.mp4 || pendingAudio.default || pendingAudio.webm)) {
-            existing.audioUrl = pendingAudio.mp4 || pendingAudio.default || pendingAudio.webm;
-          }
-        }
-        if (Object.keys(pendingVideo).length > 0) {
-          existing.directVideoUrls = Object.assign(existing.directVideoUrls || {}, pendingVideo);
-          if (!existing.videoUrl) {
-            existing.videoUrl = pendingVideo['1080'] || Object.values(pendingVideo)[0] || null;
-          }
-        }
-
-        console.log('[YT ITEM AFTER AUDIO]', {
-          itemId: existing.id,
-          youtubeId: existing.youtubeId,
-          directAudioKeys: Object.keys(existing.directAudioUrls || {}),
-          hasMp4Audio: Boolean(existing.directAudioUrls?.mp4),
-          hasWebmAudio: Boolean(existing.directAudioUrls?.webm),
-          hasAudioUrl: Boolean(existing.audioUrl)
-        });
-
-        updateBadge(tabId);
-        notifyPopup(tabId);
-        return true;
-      }
-      // Build quality info from adaptive formats
-      const videoFormats = (message.adaptiveFormats || []).filter(f => f.mimeType?.startsWith('video/'));
-      const audioFormats = (message.adaptiveFormats || []).filter(f => f.mimeType?.startsWith('audio/'));
-      const watchUrl = `https://www.youtube.com/watch?v=${info.videoId}`;
-      // Build quality label for display (best available)
-      const bestVideo = videoFormats.sort((a, b) => b.height - a.height)[0];
-      const qualityLabel = bestVideo
-        ? `${bestVideo.qualityLabel || bestVideo.height + 'p'} · ${formatBitrate(bestVideo.bitrate)}`
-        : 'Unknown';
-      const id = `media_${++idCounter}`;
-      const smartTitle = info.author
-        ? `${info.author} - ${info.title}`
-        : info.title || 'YouTube Video';
-      const initialAudioUrls = pendingAudio ? { ...pendingAudio } : {};
-      const initialVideoUrls = pendingVideo ? { ...pendingVideo } : {};
-      tabMedia.set(id, {
-        id,
-        url: watchUrl,
-        type: 'video',
-        streamType: 'direct',
-        mimeType: 'video/mp4',
-        contentLength: 0,
-        sizeLabel: 'YouTube',
-        filename: smartTitle,
-        quality: qualityLabel,
-        variants: [],  // YouTube downloads go through Cobalt API, not direct variant URLs
-        audioRenditions: [],
-        subtitles: [],
-        isEncrypted: false,
-        isLive: info.isLive,
-        totalDuration: info.lengthSeconds,
-        segmentCount: 0,
-        parsed: true,
-        source: 'youtube',
-        youtubeId: info.videoId,
-        thumbnail: reliableThumbnail,
-        jsUrl: message.jsUrl,
-        visitorData: message.visitorData || null,
-        rawAdaptiveFormats: message.adaptiveFormats || [],
-        rawFormats: message.formats || [],
-        directAudioUrls: initialAudioUrls,
-        directVideoUrls: initialVideoUrls,
-        audioUrl: initialAudioUrls.mp4 || initialAudioUrls.default || initialAudioUrls.webm || null,
-        videoUrl: initialVideoUrls['1080'] || Object.values(initialVideoUrls)[0] || null,
-        availableQualities: videoFormats
-          .sort((a, b) => (b.height || 0) - (a.height || 0))
-          .map(f => ({
-            label: f.qualityLabel || `${f.height}p`,
-            height: f.height,
-            width: f.width,
-            bitrate: f.bitrate,
-            itag: f.itag
-          })),
-        timestamp: Date.now()
-      });
-
-      const newItem = tabMedia.get(id);
-      console.log('[YT ITEM AFTER AUDIO]', {
-        itemId: newItem.id,
-        youtubeId: newItem.youtubeId,
-        directAudioKeys: Object.keys(newItem.directAudioUrls || {}),
-        hasMp4Audio: Boolean(newItem.directAudioUrls?.mp4),
-        hasWebmAudio: Boolean(newItem.directAudioUrls?.webm),
-        hasAudioUrl: Boolean(newItem.audioUrl)
-      });
-
-      updateBadge(tabId);
-      notifyPopup(tabId);
+      upsertYouTubeDataForTab(tabId, message);
     }
     return;
   }
@@ -2534,9 +2444,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const shortcode = item.shortcode || item.id;
         const existing = Array.from(tabMedia.values()).find(m => m.source === 'instagram' && (m.shortcode === shortcode || m.id === item.id));
 
-        // Format clean title
+        // Format clean title (code-point safe truncation preserves emojis)
         let captionSnippet = (item.caption || '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
-        if (captionSnippet.length > 60) captionSnippet = captionSnippet.substring(0, 57) + '...';
+        const capChars = Array.from(captionSnippet);
+        if (capChars.length > 60) captionSnippet = capChars.slice(0, 57).join('') + '...';
         let smartTitle = 'Instagram Reel';
         if (item.username && captionSnippet) {
           smartTitle = `@${item.username} - ${captionSnippet}`;
@@ -2605,6 +2516,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
           if (smartTitle && smartTitle !== 'Instagram Reel' && (existing.filename === 'Instagram Reel' || !existing.filename)) {
             existing.filename = smartTitle;
+            existing.title = smartTitle;
           }
           continue;
         }
@@ -2620,6 +2532,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           contentLength: 0,
           sizeLabel: 'Instagram',
           filename: smartTitle,
+          title: smartTitle !== 'Instagram Reel' ? smartTitle : null,
           quality: bestVideo?.height ? `${bestVideo.height}p${isDashTop ? ' (HD Mux)' : ''}` : 'HD Video',
           variants,
           audioRenditions,
@@ -2772,6 +2685,39 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     })();
     return true;
   }
+  // Compute authenticated SAPISIDHASH Authorization header from Chrome's YouTube cookies
+  if (message.type === 'GET_YT_AUTH_HEADERS') {
+    (async () => {
+      try {
+        const origin = 'https://www.youtube.com';
+        let cookies = [];
+        if (chrome.cookies?.getAll) {
+          cookies = await chrome.cookies.getAll({ domain: '.youtube.com' });
+        }
+        const getVal = (name) => cookies.find(c => c.name === name)?.value || null;
+        const sapisid = getVal('SAPISID') || getVal('__Secure-3PAPISID');
+        const apisid1p = getVal('__Secure-1PAPISID');
+        const apisid3p = getVal('__Secure-3PAPISID');
+        const ts = Math.floor(Date.now() / 1000);
+        const sha1Hex = async (str) => {
+          const buf = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(str));
+          return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+        };
+        const authParts = [];
+        if (sapisid) authParts.push(`SAPISIDHASH ${ts}_${await sha1Hex(`${ts} ${sapisid} ${origin}`)}`);
+        if (apisid1p) authParts.push(`SAPISID1PHASH ${ts}_${await sha1Hex(`${ts} ${apisid1p} ${origin}`)}`);
+        if (apisid3p) authParts.push(`SAPISID3PHASH ${ts}_${await sha1Hex(`${ts} ${apisid3p} ${origin}`)}`);
+        sendResponse({
+          ok: authParts.length > 0,
+          authorization: authParts.join(' ') || null,
+          hasCookies: cookies.length > 0
+        });
+      } catch (err) {
+        sendResponse({ ok: false, authorization: null, error: err.message });
+      }
+    })();
+    return true;
+  }
 
   // Fetch manifest on behalf of offscreen document with full service worker network privileges & DNR rules
   if (message.type === 'FETCH_MANIFEST') {
@@ -2816,6 +2762,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         // Clone so we don't mutate registry objects unexpectedly
         item = JSON.parse(JSON.stringify(item));
+        const yId = item?.youtubeId || (item?.url && getActiveYouTubeVideoId(item.url));
+        if (yId) {
+          for (const [key, pendingA] of pendingYouTubeAudio.entries()) {
+            if (key.endsWith(`_${yId}`) || key.endsWith('_active')) {
+              item.directAudioUrls = Object.assign({}, item.directAudioUrls || {}, pendingA);
+              if (!item.audioUrl && (pendingA.mp4 || pendingA.default || pendingA.webm)) {
+                item.audioUrl = pendingA.mp4 || pendingA.default || pendingA.webm;
+              }
+            }
+          }
+          for (const [key, pendingV] of pendingYouTubeVideo.entries()) {
+            if (key.endsWith(`_${yId}`) || key.endsWith('_active')) {
+              item.directVideoUrls = Object.assign({}, item.directVideoUrls || {}, pendingV);
+              if (!item.videoUrl) {
+                item.videoUrl = pendingV['1080'] || Object.values(pendingV)[0];
+              }
+            }
+          }
+          const ptEntry = pendingYouTubePoTokens.get(tabId);
+          if (ptEntry?.poToken && !item.poToken) item.poToken = ptEntry.poToken;
+        }
         const referer = item.referer || null;
         const selectedVariant = item.variants?.[qualityIndex] || item.variants?.[0] || null;
         const selectedAudio = item.audioRenditions?.[audioIndex] || item.audioRenditions?.[0] || null;
@@ -2830,7 +2797,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ].filter(Boolean);
         const capturedHeaders = item.requestHeaders || getCapturedRequestHeaders(item.url);
 
-        if (referer || capturedHeaders) {
+        const isYtPrep = item?.source === 'youtube' || (item?.url && (item.url.includes('youtube.com') || item.url.includes('googlevideo.com')));
+        if (!isYtPrep && (referer || capturedHeaders)) {
           await setDownloadHeadersRule(item.url || selectedVariant?.url, referer, involvedUrls, capturedHeaders);
         }
 
@@ -2921,12 +2889,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (regItem.rawAdaptiveFormats) item.rawAdaptiveFormats = regItem.rawAdaptiveFormats;
           if (regItem.rawFormats) item.rawFormats = regItem.rawFormats;
           if (regItem.jsUrl) item.jsUrl = regItem.jsUrl;
+          if (regItem.visitorData) item.visitorData = regItem.visitorData;
+          if (regItem.poToken) item.poToken = regItem.poToken;
           break;
         }
       }
 
       const yId = item?.youtubeId || (item?.url && getActiveYouTubeVideoId(item.url));
       if (yId) {
+        for (const [key, ptEntry] of pendingYouTubePoTokens.entries()) {
+          if (ptEntry?.poToken && (!ptEntry.videoId || ptEntry.videoId === yId) && !item.poToken) {
+            item.poToken = ptEntry.poToken;
+          }
+        }
         for (const [key, pendingA] of pendingYouTubeAudio.entries()) {
           if (key.endsWith(`_${yId}`) || key.endsWith('_active')) {
             item.directAudioUrls = Object.assign({}, item.directAudioUrls || {}, pendingA);
@@ -3164,27 +3139,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       // Source-aware routing (Phase C):
       // 1. YouTube / yt-dlp / Instagram:
+      //    ├─ Explicit audio-only button -> always run in-browser audio extractor
       //    ├─ Native available → native yt-dlp
       //    └─ Native unavailable → existing browser pipeline
+      const isExplicitAudioOnly = downloadType === 'audio' || Boolean(options?.audioOnly);
       const isInstagram = item.source === 'instagram' || (item.url && (item.url.includes('instagram.com') || item.url.includes('cdninstagram.com')));
       const isYouTubeItem = item.source === 'youtube' || (item.url && (item.url.includes('youtube.com') || item.url.includes('googlevideo.com')));
-      const isYouTube = downloadType !== 'mux' && (downloadType === 'youtube' || isYouTubeItem);
+      const isYouTube = !isExplicitAudioOnly && downloadType !== 'mux' && (downloadType === 'youtube' || isYouTubeItem);
       const isYtDlp = downloadType === 'ytdlp';
 
       // 2. Authenticated / Native-Required HLS / DASH:
       //    ├─ Native available → native yt-dlp (streams HLS/DASH manifest with cookies/headers)
       //    └─ Native unavailable → existing browser path (stream/mux)
       const isAuthStream = Boolean(
-        downloadType === 'native_stream' ||
-        options?.useNative ||
-        item.needsAuth ||
-        item.requiresNative
+        !isExplicitAudioOnly && (
+          downloadType === 'native_stream' ||
+          options?.useNative ||
+          item.needsAuth ||
+          item.requiresNative
+        )
       );
 
       if ((isYouTube && !options?.forceMux) || isAuthStream || isYtDlp) {
-        const isNativeAvailable = (downloadType === 'ytdlp' || downloadType === 'native_stream')
-          ? await nativeBridge.connect()
-          : await nativeBridge.ping();
+        const isNativeAvailable = await nativeBridge.ping();
 
         if (isNativeAvailable) {
           let targetUrl = item.streamType === 'direct' ? item.url : (item.masterUrl || item.url || item.pageUrl);
@@ -3204,13 +3181,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           
           const selectedVariant = (options?.qualityIndex !== undefined && item.variants?.[options.qualityIndex]) || null;
           const targetQuality = options?.ytQuality || options?.quality || (selectedVariant?.height ? String(selectedVariant.height) : null) || '1080';
+          const wantsNativeSubs = Boolean((Array.isArray(options?.subIndices) && options.subIndices.length > 0) || (Array.isArray(options?.subLangs) && options.subLangs.length > 0));
+          const wantsMultiAudio = Boolean(options?.allAudio || (options?.audioIndices?.length > 1));
+          const wantsAllAudio = Boolean(options?.allAudio);
+          let targetFilename = options.filename || (options?.audioOnly ? 'audio.m4a' : 'download.mp4');
+          if ((wantsNativeSubs || wantsMultiAudio) && !options?.audioOnly) {
+            targetFilename = targetFilename.replace(/\.[^.]+$/, '') + '.mkv';
+          }
           const payload = {
             action: 'ytdlp_download',
             jobId: itemId,
             url: targetUrl,
             quality: targetQuality,
             audioOnly: Boolean(downloadType === 'audio' || options?.audioOnly),
-            filename: options.filename || (options?.audioOnly ? 'audio.m4a' : 'download.mp4'),
+            embedSubs: wantsNativeSubs,
+            subLangs: Array.isArray(options?.subLangs) ? options.subLangs : [],
+            allAudio: wantsAllAudio,
+            audioLangs: Array.isArray(options?.audioLangs) ? options.audioLangs : [],
+            filename: targetFilename,
             headers: {
               'User-Agent': navigator.userAgent,
               'Referer': isInstagram ? 'https://www.instagram.com/' : (item.pageUrl || item.url || 'https://www.youtube.com/')
@@ -3225,6 +3213,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             onProgress: (msg) => broadcastProgress('downloading', msg.percent || 0, msg.statusLabel || 'Downloading...', null, msg.speedLabel || ''),
             onComplete: (msg) => broadcastProgress('complete', 100, msg.statusLabel || 'Completed by yt-dlp!'),
             onFailed: async (errorMsg) => {
+              if (isYtDlp || downloadType === 'native_stream') {
+                const isHostMissing = /host disconnected|not found|specified native messaging/i.test(errorMsg || '');
+                broadcastProgress(
+                  'failed',
+                  0,
+                  isHostMissing ? 'Native companion app (coapp) is not installed or registered. Run coapp\\install.bat.' : (errorMsg || 'yt-dlp failed'),
+                  isHostMissing ? 'NATIVE_UNAVAILABLE' : errorMsg
+                );
+                return;
+              }
               console.warn('[MediaSniff] Native yt-dlp failed, falling back to browser offscreen pipeline:', errorMsg);
               if (isInstagram && (item.url || item.directMp4Urls)) {
                 let dlUrl = item.url;
@@ -3247,8 +3245,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           });
           return;
         } else if (downloadType === 'ytdlp' || downloadType === 'native_stream') {
-          // If native companion app is unavailable, for Instagram fallback directly to progressive MP4
-          if (isInstagram && (item.url || item.directMp4Urls)) {
+          if (isInstagram && (item.url || item.directMp4Urls) && !isYtDlp) {
             let dlUrl = item.url;
             if (item.availableQualities?.length > 0) {
               dlUrl = item.availableQualities[0].url;
@@ -3261,8 +3258,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             broadcastProgress('complete', 100, 'Downloaded via direct MP4');
             return;
           }
-          // If the user explicitly clicked an advanced native-only button but companion host is missing
-          broadcastProgress('failed', 0, 'Native companion app not installed or not running.', 'NATIVE_UNAVAILABLE');
+          // Explicitly report missing native companion instead of silently running in-browser downloader
+          broadcastProgress('failed', 0, 'Native companion app (coapp) not installed or not running. Run coapp\\install.bat.', 'NATIVE_UNAVAILABLE');
           return;
         }
         console.log(`[MediaSniff] Native host unavailable; routing ${isInstagram ? 'Instagram' : isYouTube ? 'YouTube' : 'HLS/DASH'} to in-browser pipeline.`);
@@ -3449,8 +3446,15 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       const oldUrlPath = tabLastOrigin.get(tabId);
       tabLastOrigin.set(tabId, newUrlPath);
       
-      // If user navigates to a different page, clear previous media
-      if (oldUrlPath && oldUrlPath !== newUrlPath) {
+      const newYtId = getActiveYouTubeVideoId(newUrlPath);
+      const existingMap = mediaRegistry.get(tabId);
+      const hasStaleYt = Boolean(
+        newYtId && existingMap &&
+        Array.from(existingMap.values()).some(it => it && it.source === 'youtube' && it.youtubeId && it.youtubeId !== newYtId)
+      );
+
+      // Clear previous media on URL change (or when MV3 worker woke with stale YouTube items)
+      if ((oldUrlPath && oldUrlPath !== newUrlPath) || hasStaleYt) {
         console.log(`[MediaSniff] Tab ${tabId} navigated from ${oldUrlPath} to ${newUrlPath}, clearing media.`);
         const newYtId = getActiveYouTubeVideoId(newUrlPath);
         const existingMap = mediaRegistry.get(tabId);
@@ -3479,6 +3483,14 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         }
         updateBadge(tabId);
         notifyPopup(tabId);
+        if (newYtId) {
+          setTimeout(() => {
+            chrome.tabs.sendMessage(tabId, { type: 'MS_RESCAN_NOW', videoId: newYtId }).catch(() => {});
+          }, 250);
+          setTimeout(() => {
+            chrome.tabs.sendMessage(tabId, { type: 'MS_RESCAN_NOW', videoId: newYtId }).catch(() => {});
+          }, 1100);
+        }
       }
     } catch (_) {}
   }
@@ -4017,6 +4029,17 @@ async function processVimeoConfig(config, tabId, pageUrl, defaultTitle = '') {
 // ─── Universal Manifest Handler ──────────────────────────────────────
 async function handleManifestDetected({ tabId, url, content, manifestType, pageUrl, title, thumbnail = null }) {
   if (!tabId || !url) return;
+
+  // Reject streaming segment chunks (including mid-path .m3u8/*.ts like Wistia) unless caller passed valid manifest text
+  const trimmedBody = typeof content === 'string' ? content.trim() : '';
+  const hasExplicitManifestBody =
+    trimmedBody.startsWith('#EXTM3U') ||
+    (trimmedBody.includes('<MPD') && trimmedBody.includes('</MPD>')) ||
+    (trimmedBody.startsWith('{') && trimmedBody.includes('"video"'));
+  if (!hasExplicitManifestBody && (SEGMENT_PATTERNS.test(url) || SEGMENT_URL_PATTERNS.some(p => p.test(url)))) {
+    return;
+  }
+
   const tabMedia = getTabMedia(tabId);
   const tabUrl = tabLastOrigin.get(tabId) || pageUrl || '';
 
@@ -4147,6 +4170,19 @@ async function handleManifestDetected({ tabId, url, content, manifestType, pageU
       try {
         const fetchedContent = await fetchManifest(url, pageUrl, item.requestHeaders);
         if (fetchedContent) {
+          const trimmedFetched = fetchedContent.trim();
+          const isValidFetchedManifest =
+            trimmedFetched.startsWith('#EXTM3U') ||
+            (trimmedFetched.includes('<MPD') && trimmedFetched.includes('</MPD>')) ||
+            (trimmedFetched.startsWith('{') && (trimmedFetched.includes('"video"') || trimmedFetched.includes('"base_url"')));
+          if (!isValidFetchedManifest) {
+            if (!existing) {
+              tabMedia.delete(id);
+              updateBadge(tabId);
+              notifyPopup(tabId);
+            }
+            return;
+          }
           if (manifestType === 'hls') {
             await parseHLSManifest(item, fetchedContent, url, tabId);
           } else {
@@ -4240,7 +4276,13 @@ function isBoilerplateTitle(raw) {
     s === 'document' ||
     s === 'untitled' ||
     s === 'loading...' ||
-    s === 'loading';
+    s === 'loading' ||
+    s === 'instagram' ||
+    s === 'youtube' ||
+    s === 'vimeo' ||
+    s === 'facebook' ||
+    s === 'watch' ||
+    /^\(\d+\)\s*(?:instagram|youtube|facebook|x|twitter)$/i.test(s);
 }
 
 function parseContentRangeTotal(contentRange) {
@@ -4439,6 +4481,297 @@ function extractSubLanguage(url) {
   const langMatch = url.match(/[._-](en|es|fr|de|it|pt|ja|ko|zh|ru|ar|hi|nl|sv|no|da|fi|pl|tr|cs|el|he|th|vi|id|ms|uk|ro|hu|bg|hr|sr|sk|sl|lt|lv|et)[-_.]/i);
   return langMatch ? langMatch[1].toLowerCase() : null;
 }
+function buildYouTubeAudioRenditions(adaptiveFormats = []) {
+  const audioFormats = adaptiveFormats
+    .filter(f => f && f.mimeType?.startsWith('audio/'))
+    .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+  if (audioFormats.length === 0) return [];
+
+  const byKey = new Map();
+  for (const fmt of audioFormats) {
+    const trackId = fmt.audioTrack?.id || '';
+    const displayName = fmt.audioTrack?.displayName || '';
+    const isMp4 = Boolean(fmt.mimeType?.includes('mp4') || fmt.mimeType?.includes('aac'));
+    const langMatch = trackId.match(/^([a-zA-Z]{2,3}(?:-[a-zA-Z0-9]+)?)/);
+    const language = (langMatch ? langMatch[1] : (displayName ? displayName.toLowerCase().slice(0, 3) : 'und'));
+    const hasDubTracks = Boolean(trackId || displayName);
+    const groupKey = hasDubTracks ? `track:${trackId || displayName}:${isMp4 ? 'mp4' : 'webm'}` : `codec:${isMp4 ? 'mp4' : 'webm'}`;
+    if (byKey.has(groupKey)) continue;
+
+    const codecName = isMp4 ? 'AAC' : 'Opus';
+    const kbps = fmt.bitrate ? `${Math.round(fmt.bitrate / 1000)}k` : '';
+    const labelParts = [codecName, kbps].filter(Boolean).join(' ');
+    const hasAnyDubDefault = audioFormats.some(f => Boolean(f.audioTrack?.audioIsDefault));
+    byKey.set(groupKey, {
+      id: trackId || null,
+      name: displayName || (isMp4 ? 'Original Audio' : 'WebM Audio'),
+      language,
+      label: labelParts,
+      mimeType: fmt.mimeType || '',
+      isDefault: hasDubTracks ? (Boolean(fmt.audioTrack?.audioIsDefault) || (!hasAnyDubDefault && isMp4)) : isMp4,
+      isContainerChoice: !hasDubTracks,
+      isYoutube: true,
+      itag: fmt.itag
+    });
+  }
+
+  // Collapse same dubbed language to highest priority MP4 entry unless single-language where both AAC & Opus are useful
+  const renditions = Array.from(byKey.values());
+  const uniqueNames = new Set(renditions.map(r => r.id || r.name));
+  let filtered = renditions;
+  if (uniqueNames.size > 1) {
+    const bestPerDub = new Map();
+    for (const r of renditions) {
+      const k = r.id || r.name;
+      const existing = bestPerDub.get(k);
+      if (!existing || (!existing.mimeType.includes('mp4') && r.mimeType.includes('mp4'))) {
+        bestPerDub.set(k, r);
+      }
+    }
+    filtered = Array.from(bestPerDub.values());
+  }
+
+  filtered.sort((a, b) => (b.isDefault ? 1 : 0) - (a.isDefault ? 1 : 0));
+  return filtered;
+}
+
+/**
+ * Shared upserter for YouTube player metadata coming from content script (YOUTUBE_DATA)
+ * or background watch-page hydration (hydrateYouTubeTabFromWatchPage).
+ */
+function upsertYouTubeDataForTab(tabId, message) {
+  const info = message?.videoInfo;
+  if (!info || !info.videoId) return null;
+  const tabMedia = getTabMedia(tabId);
+  const reliableThumbnail = info.thumbnail || `https://i.ytimg.com/vi/${info.videoId}/hqdefault.jpg`;
+
+  let existing = Array.from(tabMedia.values()).find(m => m.source === 'youtube' && (m.youtubeId === info.videoId || !m.youtubeId));
+  if (!existing && tabMedia.size === 1) {
+    const onlyItem = Array.from(tabMedia.values())[0];
+    if (onlyItem.source === 'youtube') existing = onlyItem;
+  }
+
+  const pendingKey = `${tabId}_${info.videoId}`;
+  const pendingAudio = Object.assign({}, pendingYouTubeAudio.get(`${tabId}_active`) || {}, pendingYouTubeAudio.get(pendingKey) || {});
+  const pendingVideo = Object.assign({}, pendingYouTubeVideo.get(`${tabId}_active`) || {}, pendingYouTubeVideo.get(pendingKey) || {});
+
+  const videoFormats = (message.adaptiveFormats || []).filter(f => f.mimeType?.startsWith('video/'));
+  const bestVideo = [...videoFormats].sort((a, b) => (b.height || 0) - (a.height || 0))[0];
+  const qualityLabel = bestVideo
+    ? `${bestVideo.qualityLabel || bestVideo.height + 'p'} · ${formatBitrate(bestVideo.bitrate)}`
+    : (existing?.quality || 'Unknown');
+  const ytAuds = buildYouTubeAudioRenditions(message.adaptiveFormats || []);
+  const smartTitle = info.author ? `${info.author} - ${info.title}` : (info.title || existing?.filename || 'YouTube Video');
+
+  const item = existing || {
+    id: `media_${++idCounter}`,
+    url: `https://www.youtube.com/watch?v=${info.videoId}`,
+    type: 'video',
+    streamType: 'direct',
+    mimeType: 'video/mp4',
+    contentLength: 0,
+    sizeLabel: 'YouTube',
+    variants: [],
+    audioRenditions: [],
+    subtitles: [],
+    isEncrypted: false,
+    segmentCount: 0,
+    source: 'youtube',
+    youtubeId: info.videoId,
+    directAudioUrls: {},
+    directVideoUrls: {},
+    timestamp: Date.now()
+  };
+
+  item.quality = qualityLabel;
+  item.parsed = true;
+  item.sizeLabel = 'YouTube';
+  item.filename = smartTitle;
+  item.title = smartTitle;
+  item.thumbnail = reliableThumbnail;
+  item.youtubeId = info.videoId;
+  item.url = `https://www.youtube.com/watch?v=${info.videoId}`;
+  item.totalDuration = info.lengthSeconds || item.totalDuration || 0;
+  item.isLive = info.isLive !== undefined ? info.isLive : Boolean(item.isLive);
+  if (message.jsUrl) item.jsUrl = message.jsUrl;
+  if (message.visitorData) item.visitorData = message.visitorData;
+  if (message.serverAbrStreamingUrl) item.serverAbrStreamingUrl = message.serverAbrStreamingUrl;
+  if (message.videoPlaybackUstreamerConfig) item.videoPlaybackUstreamerConfig = message.videoPlaybackUstreamerConfig;
+  const tabPoToken = message.poToken || pendingYouTubePoTokens.get(tabId)?.poToken || null;
+  if (tabPoToken) item.poToken = tabPoToken;
+  if (Array.isArray(message.adaptiveFormats) && message.adaptiveFormats.length > 0) {
+    item.rawAdaptiveFormats = message.adaptiveFormats;
+    if (ytAuds.length > 0) item.audioRenditions = ytAuds;
+  }
+  if (Array.isArray(message.subtitles) && message.subtitles.length > 0) {
+    item.subtitles = message.subtitles;
+  }
+  if (Array.isArray(message.formats) && message.formats.length > 0) {
+    item.rawFormats = message.formats;
+  }
+  if (videoFormats.length > 0) {
+    item.variants = [];
+    item.availableQualities = videoFormats
+      .sort((a, b) => (b.height || 0) - (a.height || 0))
+      .map(f => ({
+        label: f.qualityLabel || `${f.height}p`,
+        height: f.height,
+        width: f.width,
+        bitrate: f.bitrate,
+        itag: f.itag
+      }));
+  }
+  if (Object.keys(pendingAudio).length > 0) {
+    item.directAudioUrls = Object.assign(item.directAudioUrls || {}, pendingAudio);
+    if (!item.audioUrl && (pendingAudio.mp4 || pendingAudio.default || pendingAudio.webm)) {
+      item.audioUrl = pendingAudio.mp4 || pendingAudio.default || pendingAudio.webm;
+    }
+  }
+  if (Object.keys(pendingVideo).length > 0) {
+    item.directVideoUrls = Object.assign(item.directVideoUrls || {}, pendingVideo);
+    if (!item.videoUrl) {
+      item.videoUrl = pendingVideo['1080'] || Object.values(pendingVideo)[0] || null;
+    }
+  }
+
+  tabMedia.set(item.id, item);
+  console.log('[YT ITEM AFTER AUDIO]', {
+    itemId: item.id,
+    youtubeId: item.youtubeId,
+    directAudioKeys: Object.keys(item.directAudioUrls || {}),
+    hasMp4Audio: Boolean(item.directAudioUrls?.mp4),
+    hasWebmAudio: Boolean(item.directAudioUrls?.webm),
+    hasAudioUrl: Boolean(item.audioUrl)
+  });
+  updateBadge(tabId);
+  notifyPopup(tabId);
+  return item;
+}
+
+const _ytWatchHydrateInflight = new Map(); // videoId -> Promise
+function _extractBalancedJson(text, marker) {
+  let from = 0;
+  while (true) {
+    const idx = text.indexOf(marker, from);
+    if (idx === -1) return null;
+    const after = text.slice(idx + marker.length, idx + marker.length + 12);
+    if (!/^\s*=/.test(after)) { from = idx + marker.length; continue; }
+    const eqIdx = text.indexOf('{', idx);
+    if (eqIdx === -1) return null;
+    let depth = 0, inStr = false, esc = false;
+    for (let i = eqIdx; i < text.length; i++) {
+      const ch = text[i];
+      if (esc) { esc = false; continue; }
+      if (ch === '\\' && inStr) { esc = true; continue; }
+      if (ch === '"') { inStr = !inStr; continue; }
+      if (inStr) continue;
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          try { return JSON.parse(text.slice(eqIdx, i + 1)); } catch (_) { break; }
+        }
+      }
+    }
+    from = idx + marker.length;
+  }
+}
+
+async function hydrateYouTubeTabFromWatchPage(tabId, videoId) {
+  if (!videoId || typeof globalThis.fetch !== 'function') return null;
+  if (_ytWatchHydrateInflight.has(videoId)) return await _ytWatchHydrateInflight.get(videoId);
+  const p = (async () => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 1800);
+    try {
+      const resp = await fetch(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`, {
+        credentials: 'include',
+        signal: ctrl.signal
+      });
+      if (!resp || !resp.ok) return null;
+      const html = await resp.text();
+      const playerResp = _extractBalancedJson(html, 'ytInitialPlayerResponse');
+      if (!playerResp || playerResp.videoDetails?.videoId !== videoId) return null;
+
+      const streamingData = playerResp.streamingData || {};
+      const videoDetails = playerResp.videoDetails || {};
+      const adaptiveFormats = (streamingData.adaptiveFormats || []).map(fmt => ({
+        itag: fmt.itag,
+        mimeType: fmt.mimeType || '',
+        qualityLabel: fmt.qualityLabel || '',
+        bitrate: fmt.bitrate || 0,
+        width: fmt.width || 0,
+        height: fmt.height || 0,
+        fps: fmt.fps || 0,
+        audioChannels: fmt.audioChannels || 2,
+        lastModified: fmt.lastModified || '0',
+        xtags: fmt.xtags || '',
+        targetDurationSec: fmt.targetDurationSec || 0,
+        contentLength: parseInt(fmt.contentLength, 10) || 0,
+        url: fmt.url || '',
+        signatureCipher: fmt.signatureCipher || fmt.cipher || '',
+        audioTrack: fmt.audioTrack || null,
+      }));
+      const formats = (streamingData.formats || []).map(fmt => ({
+        itag: fmt.itag,
+        mimeType: fmt.mimeType || '',
+        qualityLabel: fmt.qualityLabel || '',
+        bitrate: fmt.bitrate || 0,
+        width: fmt.width || 0,
+        height: fmt.height || 0,
+        contentLength: parseInt(fmt.contentLength, 10) || 0,
+        url: fmt.url || '',
+        signatureCipher: fmt.signatureCipher || fmt.cipher || '',
+        audioTrack: fmt.audioTrack || null,
+      }));
+      const rawCaptions = playerResp.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+      const subtitles = rawCaptions.filter(c => c && c.baseUrl).map(c => {
+        const lang = c.languageCode || 'und';
+        const nameText = c.name?.simpleText || (c.name?.runs ? c.name.runs.map(r => r.text).join('') : '') || lang;
+        const isAuto = c.kind === 'asr';
+        const vttUrl = c.baseUrl.includes('fmt=') ? c.baseUrl : `${c.baseUrl}&fmt=vtt`;
+        return {
+          url: vttUrl,
+          format: 'vtt',
+          language: lang,
+          filename: isAuto && !/auto/i.test(nameText) ? `${nameText} (auto)` : nameText,
+          isAuto
+        };
+      }).sort((a, b) => (a.isAuto ? 1 : 0) - (b.isAuto ? 1 : 0));
+
+      let jsUrl = html.match(/"PLAYER_JS_URL"\s*:\s*"([^"]+)"/)?.[1] || html.match(/"jsUrl"\s*:\s*"([^"]+)"/)?.[1] || null;
+      if (jsUrl && jsUrl.startsWith('//')) jsUrl = 'https:' + jsUrl;
+      else if (jsUrl && jsUrl.startsWith('/')) jsUrl = 'https://www.youtube.com' + jsUrl;
+      const visitorData = html.match(/"VISITOR_DATA"\s*:\s*"([^"]+)"/)?.[1] || null;
+
+      return upsertYouTubeDataForTab(tabId, {
+        videoInfo: {
+          title: videoDetails.title || '',
+          author: videoDetails.author || '',
+          videoId,
+          lengthSeconds: parseInt(videoDetails.lengthSeconds, 10) || 0,
+          thumbnail: videoDetails.thumbnail?.thumbnails?.[videoDetails.thumbnail.thumbnails.length - 1]?.url || '',
+          isLive: Boolean(videoDetails.isLiveContent),
+        },
+        adaptiveFormats,
+        formats,
+        subtitles,
+        jsUrl,
+        visitorData,
+        serverAbrStreamingUrl: streamingData.serverAbrStreamingUrl || '',
+        videoPlaybackUstreamerConfig: playerResp.playerConfig?.mediaCommonConfig?.mediaUstreamerRequestConfig?.videoPlaybackUstreamerConfig || '',
+      });
+    } catch (_) {
+      return null;
+    } finally {
+      clearTimeout(timer);
+      _ytWatchHydrateInflight.delete(videoId);
+    }
+  })();
+  _ytWatchHydrateInflight.set(videoId, p);
+  return await p;
+}
+
 function sanitizeFilename(rawName, fallbackExt = '') {
   if (!rawName || typeof rawName !== 'string') {
     return fallbackExt ? `download${fallbackExt.startsWith('.') ? fallbackExt : '.' + fallbackExt}` : null;

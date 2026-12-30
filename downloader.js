@@ -1,5 +1,7 @@
 import { TSToMP4Converter } from "./lib/ts-converter.js";
 import { FMP4ToMP4Converter } from "./lib/fmp4-converter.js";
+import { MKVMuxer } from "./lib/mkv-muxer.js";
+import { YouTubeDownloader } from "./lib/youtube-downloader.js";
 import { Transmuxer } from "./lib/transmuxer.js";
 import { WASMMuxer } from "./lib/muxer.js";
 import { SegmentDownloader } from "./lib/segment-downloader.js";
@@ -12,9 +14,16 @@ const itemId = urlParams.get("itemId");
 const tabId = parseInt(urlParams.get("tabId"));
 const qualityIndex = parseInt(urlParams.get("qualityIndex") || "0");
 const audioIndex = parseInt(urlParams.get("audioIndex") || "0");
+const ytQualityParam = urlParams.get("ytQuality") || "1080";
+const isYouTubeParam = urlParams.get("isYouTube") === "1";
+const embedMkvParam = urlParams.get("embedMkv") === "1";
+const subIndicesParam = (urlParams.get("subIndices") || "")
+  .split(",").map(s => parseInt(s, 10)).filter(n => !isNaN(n));
+const audioIndicesParam = (urlParams.get("audioIndices") || "")
+  .split(",").map(s => parseInt(s, 10)).filter(n => !isNaN(n));
 let filename = urlParams.get("filename") || "download.mp4";
 
-if (!/\.mp4$/i.test(filename) && !/\.m4a$/i.test(filename)) {
+if (!/\.(mp4|m4a|mkv|webm)$/i.test(filename)) {
   filename = filename.replace(/\.[^.]+$/, '') + '.mp4';
 }
 
@@ -193,6 +202,13 @@ async function startDownload() {
     const initialElig = item.eligibility || MediaEligibilityDetector.classify(item);
     if (initialElig.showWarning) {
       statusEl.textContent = `⚠️ ${initialElig.warning}`;
+    }
+
+    const isYtItem = isYouTubeParam || item.source === 'youtube' || (item.url && (item.url.includes('youtube.com') || item.url.includes('googlevideo.com')));
+    if (isYtItem) {
+      await handleYouTubeStreamToDisk(item, writable, statusEl, fillEl);
+      writable = null;
+      return;
     }
 
     // Resolve video segments (exact parity with offscreen downloadMux/downloadStream)
@@ -403,6 +419,78 @@ async function startDownload() {
       return;
     }
 
+    const wantsMkvDisk = Boolean(
+      embedMkvParam ||
+      audioIndicesParam.length > 1 ||
+      /\.mkv$/i.test(filename) ||
+      videoDetectedFmt === 'webm'
+    );
+
+    if (wantsMkvDisk && !drmDetected) {
+      const subs = await fetchSubtitleEntries(item, subIndicesParam, referer);
+      const selectedAIndices = audioIndicesParam.length > 0
+        ? audioIndicesParam
+        : (audioRendition ? [audioIndex] : []);
+      const audioInputs = [];
+
+      if (selectedAIndices.length === 1 && audioResult && selectedAIndices[0] === audioIndex) {
+        let aIn = isTsAudio
+          ? await TSToMP4Converter.convertToArrayBuffer(audioResult.segments)
+          : { init: audioResult.init, segments: audioResult.segments };
+        audioInputs.push({
+          buffer: aIn,
+          language: audioRendition?.language || 'und',
+          name: audioRendition?.name || audioRendition?.language || 'Audio 1'
+        });
+        audioResult = null;
+      } else {
+        audioResult = null;
+        for (let k = 0; k < selectedAIndices.length; k++) {
+          const r = item.audioRenditions?.[selectedAIndices[k]];
+          if (!r) continue;
+          let rSegs = r.segments;
+          let rInit = r.initUrl;
+          const rUrl = r.url || r.uri;
+          if ((!rSegs || rSegs.length === 0 || !rInit) && rUrl) {
+            const rRes = await resolvePlaylistSegments(rUrl, referer, 0);
+            rSegs = rRes.segments;
+            rInit = rRes.initUrl;
+          }
+          if (!rSegs || rSegs.length === 0) continue;
+          const dlA = new SegmentDownloader({ concurrency: 8, referer });
+          const resA = await dlA.downloadAll(rSegs, rInit || null);
+          const aFmt = Transmuxer.detectFormat(resA.init, resA.segments[0]);
+          const aIn = aFmt === 'ts'
+            ? await TSToMP4Converter.convertToArrayBuffer(resA.segments)
+            : { init: resA.init, segments: resA.segments };
+          audioInputs.push({
+            buffer: aIn,
+            language: r.language || 'und',
+            name: r.name || r.language || `Audio ${k + 1}`
+          });
+        }
+      }
+
+      statusEl.textContent = "Muxing Matroska (.mkv) directly to disk...";
+      const vIn = videoDetectedFmt === 'ts'
+        ? await TSToMP4Converter.convertToArrayBuffer(videoResult.segments)
+        : { init: videoResult.init, segments: videoResult.segments };
+      await MKVMuxer.muxToWritable({ video: vIn, audios: audioInputs, subtitles: subs }, writable, (p) => {
+        const overall = Math.round(88 + p * 11);
+        fillEl.style.width = overall + "%";
+        statusEl.textContent = `Writing MKV to disk (${Math.round(p * 100)}%)...`;
+      });
+      videoResult.segments.length = 0;
+      videoResult = null;
+      fillEl.style.width = "100%";
+      statusEl.textContent = "Finalizing file on disk (flushing & closing)...";
+      await writable.close();
+      writable = null;
+      statusEl.textContent = "Download Complete! Saved as MKV.";
+      statusEl.style.color = "#4caf50";
+      return;
+    }
+
     // Mux & stream directly to disk
     if (videoDetectedFmt === 'ts' && (!hasSeparateAudio || isTsAudio)) {
       statusEl.textContent = "Transmuxing & writing MP4 to disk...";
@@ -523,3 +611,267 @@ document.addEventListener("DOMContentLoaded", () => {
   };
   document.querySelector(".card").appendChild(btn);
 });
+
+async function fetchSubtitleEntries(item, subIndices, referer = null, fallbackCaptions = null) {
+  const subs = Array.isArray(item?.subtitles) ? item.subtitles : [];
+  if (subs.length === 0) return [];
+  const targets = (Array.isArray(subIndices) && subIndices.length > 0)
+    ? subIndices
+    : (embedMkvParam ? subs.map((_, i) => i) : []);
+  if (targets.length === 0) return [];
+
+  let fbCaps = Array.isArray(fallbackCaptions) ? [...fallbackCaptions] : [];
+  let loadedInnertubeCaps = false;
+  const getCaps = async () => {
+    if (loadedInnertubeCaps) return fbCaps;
+    loadedInnertubeCaps = true;
+    if (fbCaps.length > 0 || !item?.youtubeId) return fbCaps;
+    try {
+      const it = await YouTubeDownloader.getInnertubeStreams(item.youtubeId, {
+        hintVisitorData: item.visitorData || null,
+        hintPoToken: item.poToken || null
+      });
+      const c = YouTubeDownloader.extractCaptionsList(it?.playerResponse);
+      if (c.length > 0) fbCaps = c;
+    } catch (_) {}
+    return fbCaps;
+  };
+
+  const tryReadText = async (url) => {
+    if (!url) return '';
+    if (url.includes('.m3u8')) {
+      const m3u8Text = await fetchPlaylist(url, referer);
+      const parsed = HLSParser.parse(m3u8Text, url);
+      const parts = ['WEBVTT\n'];
+      for (const seg of (parsed.segments || [])) {
+        const sUrl = typeof seg === 'string' ? seg : seg?.url;
+        if (!sUrl) continue;
+        const segTxt = await fetchPlaylist(sUrl, referer);
+        parts.push(segTxt.replace(/^WEBVTT.*[\r\n]*/i, '').replace(/^X-TIMESTAMP-MAP.*[\r\n]*/im, '').trim());
+      }
+      return parts.join('\n\n');
+    }
+    const txt = await fetchPlaylist(url, referer);
+    return (txt && txt.trim()) ? txt : '';
+  };
+
+  const out = [];
+  for (const idx of targets) {
+    const sub = subs[idx];
+    if (!sub?.url) continue;
+    let text = '';
+    const urls = [sub.url];
+    if (item?.poToken && sub.url.includes('youtube.com/api/timedtext') && !sub.url.includes('pot=')) {
+      urls.push(`${sub.url}&pot=${encodeURIComponent(item.poToken)}&potc=1`);
+    }
+    for (const u of urls) {
+      try {
+        text = await tryReadText(u);
+        if (text) break;
+      } catch (_) {}
+    }
+    if (!text && item?.youtubeId) {
+      const caps = await getCaps();
+      const wantLang = String(sub.language || '').toLowerCase();
+      const wantBase = wantLang.split(/[-_]/)[0];
+      const mCap = caps.find(c => String(c.language || '').toLowerCase() === wantLang)
+        || caps.find(c => wantBase && String(c.language || '').toLowerCase().split(/[-_]/)[0] === wantBase);
+      if (mCap?.url && !urls.includes(mCap.url)) {
+        try { text = await tryReadText(mCap.url); } catch (_) {}
+      }
+    }
+    if (text && text.trim()) {
+      out.push({
+        text,
+        language: sub.language || 'und',
+        name: sub.filename || sub.language || `Subtitle ${idx + 1}`
+      });
+    }
+  }
+  return out;
+}
+
+async function handleYouTubeStreamToDisk(item, writable, statusEl, fillEl) {
+  const watchUrl = item.url || item.pageUrl || (item.youtubeId ? `https://www.youtube.com/watch?v=${item.youtubeId}` : null);
+  if (!watchUrl) throw new Error('Missing YouTube URL');
+
+  statusEl.textContent = "Resolving YouTube stream URLs...";
+  fillEl.style.width = "5%";
+
+  const selectedAudioIndices = audioIndicesParam.length > 0 ? audioIndicesParam : [audioIndex];
+  const primaryAudioIdx = selectedAudioIndices[0] || 0;
+  const primaryRend = item.audioRenditions?.[primaryAudioIdx] || null;
+  const targetAudioLang = primaryRend?.language || null;
+  const targetAudioTrackId = primaryRend?.id || null;
+  const targetAudioName = primaryRend?.name || null;
+  const wantsNonDefaultAudio = Boolean(
+    (targetAudioLang && targetAudioLang !== 'und' && !primaryRend?.isDefault) ||
+    (targetAudioTrackId && !primaryRend?.isDefault) ||
+    selectedAudioIndices.length > 1
+  );
+
+  try {
+    let resolved = await YouTubeDownloader.getDownloadUrl(watchUrl, ytQualityParam, {
+      preferMp4: true,
+      allowWebmForHd: true,
+      hintVisitorData: item.visitorData || null,
+      hintPoToken: item.poToken || null,
+      hintJsUrl: item.jsUrl || null,
+      targetAudioLang,
+      targetAudioTrackId,
+      targetAudioName,
+      strictAudioMatch: wantsNonDefaultAudio
+    });
+
+    if (!resolved && wantsNonDefaultAudio) {
+      resolved = await YouTubeDownloader.getDownloadUrl(watchUrl, ytQualityParam, {
+        preferMp4: true,
+        allowWebmForHd: true,
+        hintVisitorData: item.visitorData || null,
+        hintPoToken: item.poToken || null,
+        hintJsUrl: item.jsUrl || null,
+        targetAudioLang,
+        targetAudioTrackId,
+        targetAudioName,
+        strictAudioMatch: false
+      });
+    }
+
+    if (!resolved && item.rawAdaptiveFormats?.length > 0) {
+      const solvedJsUrl = await YouTubeDownloader.getWatchJsUrl(item.youtubeId || YouTubeDownloader._extractVideoId(watchUrl), item.jsUrl);
+      const solvedList = await YouTubeDownloader.resolveFormatsWithSolver(item.rawAdaptiveFormats, solvedJsUrl, item.poToken || null);
+      const targetHeight = parseInt(ytQualityParam, 10) || 1080;
+      const vPool = solvedList.filter(f => f.resolvedUrl && f.mimeType?.startsWith('video/'))
+        .sort((a, b) => ((b.height || 0) - (a.height || 0)) || ((b.bitrate || 0) - (a.bitrate || 0)));
+      const aPool = solvedList.filter(f => f.resolvedUrl && f.mimeType?.startsWith('audio/'))
+        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+      const vBest = vPool.find(f => (f.height || 0) <= targetHeight) || vPool[0];
+      const aBest = YouTubeDownloader.selectAudioStream(aPool, { targetAudioLang, targetAudioTrackId, targetAudioName, strict: false });
+      if (vBest?.resolvedUrl && aBest?.resolvedUrl) {
+        resolved = {
+          url: vBest.resolvedUrl,
+          audioUrl: aBest.resolvedUrl,
+          audioTracks: YouTubeDownloader.extractAudioTracksMap(aPool),
+          isCombined: false,
+          clientOrigin: 'https://www.youtube.com',
+          clientReferer: 'https://www.youtube.com/'
+        };
+      }
+    }
+
+    if (!resolved) {
+      const targetHeight = parseInt(ytQualityParam, 10) || 1080;
+      const directVideos = item.directVideoUrls || {};
+      const vUrl = directVideos[String(targetHeight)] || directVideos['default'] || Object.values(directVideos)[0] || item.videoUrl;
+      const directAud = item.directAudioUrls || {};
+      const isWebmV = Boolean(vUrl && (vUrl.includes('mime=video%2Fwebm') || vUrl.includes('mime=video/webm')));
+      const aUrl = isWebmV ? (directAud.webm || directAud.default || item.audioUrl) : (directAud.mp4 || directAud.default || directAud.webm || item.audioUrl);
+      if (vUrl) {
+        resolved = {
+          url: vUrl,
+          audioUrl: aUrl || null,
+          isCombined: !aUrl,
+          clientOrigin: 'https://www.youtube.com',
+          clientReferer: 'https://www.youtube.com/'
+        };
+      }
+    }
+
+    if (!resolved || !resolved.url) {
+      throw new Error('Unable to resolve YouTube stream URLs.');
+    }
+
+    const fetchOpts = {
+      userAgent: resolved.clientUserAgent || null,
+      origin: resolved.clientOrigin || null,
+      referer: resolved.clientReferer || null
+    };
+
+    if (resolved.isCombined) {
+      const buf = await YouTubeDownloader.downloadStreamBuffer(resolved.url, (p) => {
+        const pct = Math.round(10 + p.percent * 0.78);
+        fillEl.style.width = pct + "%";
+        statusEl.textContent = `Downloading video: ${p.sizeLabel} (${pct}%)${p.speedLabel ? ' · ' + p.speedLabel : ''}`;
+      }, null, fetchOpts);
+
+      statusEl.textContent = "Writing video directly to disk...";
+      fillEl.style.width = "90%";
+      await writeBufferInBatches(buf, writable, (p) => {
+        fillEl.style.width = Math.round(90 + p * 9) + "%";
+      });
+    } else {
+      const videoBuf = await YouTubeDownloader.downloadStreamBuffer(resolved.url, (p) => {
+        const pct = Math.round(10 + p.percent * 0.40);
+        fillEl.style.width = pct + "%";
+        statusEl.textContent = `Downloading video: ${p.sizeLabel} (${pct}%)${p.speedLabel ? ' · ' + p.speedLabel : ''}`;
+      }, null, fetchOpts);
+
+      let audioBuf = await YouTubeDownloader.downloadStreamBuffer(resolved.audioUrl, (p) => {
+        const pct = Math.round(50 + p.percent * 0.30);
+        fillEl.style.width = pct + "%";
+        statusEl.textContent = `Downloading audio: ${p.sizeLabel} (${pct}%)${p.speedLabel ? ' · ' + p.speedLabel : ''}`;
+      }, null, fetchOpts);
+
+      const vFmt = WASMMuxer.detectFormat(videoBuf);
+      const aFmt = WASMMuxer.detectFormat(audioBuf);
+      const wantsMultiAudio = selectedAudioIndices.length > 1 && resolved.audioTracks?.length > 1;
+      const useMkv = embedMkvParam || wantsMultiAudio || vFmt === 'webm' || aFmt === 'webm' || /\.mkv$/i.test(filename);
+
+      if (useMkv) {
+        const audioInputs = [{
+          buffer: audioBuf,
+          language: targetAudioLang || primaryRend?.language || 'und',
+          name: primaryRend?.name || 'Audio 1'
+        }];
+        if (wantsMultiAudio) {
+          const seenAud = new Set([resolved.audioUrl]);
+          for (const aIdx of selectedAudioIndices) {
+            if (aIdx === primaryAudioIdx) continue;
+            const r = item.audioRenditions?.[aIdx];
+            const tr = resolved.audioTracks.find(t =>
+              (r?.id && t.trackId === r.id) ||
+              (r?.language && r.language !== 'und' && t.language && String(t.language).toLowerCase().split(/[-_]/)[0] === String(r.language).toLowerCase().split(/[-_]/)[0]) ||
+              (r?.name && t.name && String(t.name).toLowerCase() === String(r.name).toLowerCase())
+            ) || resolved.audioTracks[aIdx];
+            if (!tr?.url || seenAud.has(tr.url)) continue;
+            seenAud.add(tr.url);
+            statusEl.textContent = `Downloading extra audio (${r?.name || tr.name})...`;
+            const extraBuf = await YouTubeDownloader.downloadStreamBuffer(tr.url, () => {}, null, fetchOpts);
+            if (extraBuf && extraBuf.byteLength > 0) {
+              audioInputs.push({ buffer: extraBuf, language: r?.language || tr.language || 'und', name: r?.name || tr.name || 'Audio' });
+            }
+          }
+        }
+        statusEl.textContent = "Muxing MKV directly to disk...";
+        const subs = await fetchSubtitleEntries(item, subIndicesParam, 'https://www.youtube.com/', resolved.captions || []);
+        await MKVMuxer.muxToWritable({
+          video: videoBuf,
+          audios: audioInputs,
+          subtitles: subs
+        }, writable, (p) => {
+          const pct = Math.round(80 + p * 19);
+          fillEl.style.width = pct + "%";
+          statusEl.textContent = `Writing MKV to disk (${Math.round(p * 100)}%)...`;
+        });
+      } else {
+        statusEl.textContent = "Muxing standard seekable MP4 directly to disk...";
+        await FMP4ToMP4Converter.convertToWritable(videoBuf, audioBuf, writable, (p) => {
+          const pct = Math.round(80 + p * 19);
+          fillEl.style.width = pct + "%";
+          statusEl.textContent = `Writing MP4 to disk (${Math.round(p * 100)}%)...`;
+        });
+      }
+    }
+
+    fillEl.style.width = "100%";
+    statusEl.textContent = "Finalizing file on disk (flushing & closing)...";
+    await writable.close();
+    statusEl.textContent = "Download Complete! Saved directly to disk.";
+    statusEl.style.color = "#4caf50";
+  } catch (ytErr) {
+    try { await writable.abort(); } catch (_) {}
+    throw ytErr;
+  } finally {
+    await YouTubeDownloader._clearClientHeaders();
+  }
+}

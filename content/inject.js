@@ -14,11 +14,31 @@
   // ─── Universal Manifest Reporter ────────────────────────────────────
   const reportedManifests = new Map(); // url -> boolean (hasContent)
 
+  function isSegmentOrChunkUrl(u) {
+    if (!u || typeof u !== 'string') return false;
+    if (/\.(ts|m4s|m4f|cmfv|cmfa|cmft|m2ts)(\?|#|$)/i.test(u)) return true;
+    if (/\/(?:seg-\d+|segment\d+|chunk-)/i.test(u)) return true;
+    if (/[?&](?:bytestart|byteend|sq)=/i.test(u)) return true;
+    return false;
+  }
+
+  function isManifestPathUrl(u, ext) {
+    if (!u || typeof u !== 'string' || isSegmentOrChunkUrl(u)) return false;
+    return ext === 'm3u8' ? /\.m3u8(\?|#|$)/i.test(u) : /\.mpd(\?|#|$)/i.test(u);
+  }
+
   function reportManifest(url, content, manifestType) {
     if (!url || typeof url !== 'string') return;
     try {
       url = new URL(url, document.baseURI).href;
     } catch (_) {}
+
+    const trimmed = typeof content === 'string' ? content.trim() : '';
+    const hasManifestBody =
+      trimmed.startsWith('#EXTM3U') ||
+      (trimmed.includes('<MPD') && trimmed.includes('</MPD>')) ||
+      (trimmed.startsWith('{') && trimmed.includes('"video"'));
+    if (!hasManifestBody && isSegmentOrChunkUrl(url)) return;
 
     const alreadyHasContent = reportedManifests.get(url);
     if (alreadyHasContent && !content) return;
@@ -38,10 +58,32 @@
     }, '*');
   }
 
-  // ─── Google Video URL Sniffer ─────────────────────────────────────────
+  // ─── Google Video URL & Passive PO Token Sniffer ──────────────────────
   const reportedGoogleVideo = new Set();
+  function extractPoTokenFromVideoPlaybackUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl, location.href);
+      const pot = u.searchParams.get('pot');
+      if (pot && pot.length >= 20 && pot !== window._lastYtPoToken) {
+        window._lastYtPoToken = pot;
+        let docid = u.searchParams.get('docid');
+        if (!docid) {
+          docid = new URLSearchParams(location.search).get('v')
+            || location.pathname.match(/\/(?:shorts|live)\/([a-zA-Z0-9_-]+)/)?.[1]
+            || null;
+        }
+        window.postMessage({
+          type: 'MS_YT_POTOKEN',
+          poToken: pot,
+          videoId: docid || null
+        }, '*');
+      }
+    } catch (_) {}
+  }
+
   function checkGoogleVideoUrl(url) {
     if (!url || typeof url !== 'string' || !url.includes('googlevideo.com/videoplayback')) return;
+    extractPoTokenFromVideoPlaybackUrl(url);
     if (reportedGoogleVideo.has(url)) return;
     reportedGoogleVideo.add(url);
     try {
@@ -58,9 +100,9 @@
         const name = entry.name;
         if (!name || typeof name !== 'string') continue;
         const nameLower = name.toLowerCase();
-        if (nameLower.includes('.m3u8')) {
+        if (isManifestPathUrl(name, 'm3u8')) {
           reportManifest(name, null, 'hls');
-        } else if (nameLower.includes('.mpd')) {
+        } else if (isManifestPathUrl(name, 'mpd')) {
           reportManifest(name, null, 'dash');
         } else if (nameLower.includes('master.json') || (name.includes('vimeocdn.com') && name.includes('master.json'))) {
           reportManifest(name, null, 'hls');
@@ -96,63 +138,293 @@
   } catch (_) {}
 
   // ─── YouTube Detection ──────────────────────────────────────────────
-  function getPlayerResponse(force = false) {
+  const _ytPlayerCache = new Map(); // videoId -> { data, jsUrl, visitorData, poToken, score }
+  const _watchFallbackInflight = new Map(); // videoId -> Promise
+  const _watchFallbackAttempted = new Set(); // videoIds already fetched via watch HTML fallback
+
+  function getActiveYtPageVideoId() {
     try {
-      const moviePlayer = document.getElementById('movie_player');
-      let response = null;
-      if (moviePlayer && typeof moviePlayer.getPlayerResponse === 'function') {
-        response = moviePlayer.getPlayerResponse();
-      }
-      if (!response) {
-        response = window.ytInitialPlayerResponse;
-      }
+      return new URLSearchParams(location.search).get('v')
+        || location.pathname.match(/\/(?:shorts|live)\/([a-zA-Z0-9_-]+)/)?.[1]
+        || null;
+    } catch (_) {
+      return null;
+    }
+  }
 
-      // Skip ad player responses; if movie_player is currently playing an ad, fall back to ytInitialPlayerResponse
-      if (response && (response.adPlacement || response.playerAds || response.adSlots)) {
-        if (window.ytInitialPlayerResponse && !window.ytInitialPlayerResponse.adPlacement && !window.ytInitialPlayerResponse.playerAds) {
-          response = window.ytInitialPlayerResponse;
-        } else {
-          return;
+  function getYtCfgMeta() {
+    let jsUrl = window.ytcfg && typeof window.ytcfg.get === 'function' ? window.ytcfg.get('PLAYER_JS_URL') : null;
+    if (!jsUrl) {
+      const scripts = Array.from(document.querySelectorAll('script'));
+      for (const s of scripts) {
+        const src = s.src || '';
+        if (src.includes('/base.js') || src.includes('/player_ias') || src.includes('/s/player/')) {
+          jsUrl = src;
+          break;
         }
       }
+    }
+    if (jsUrl && jsUrl.startsWith('//')) jsUrl = 'https:' + jsUrl;
+    else if (jsUrl && jsUrl.startsWith('/')) jsUrl = 'https://www.youtube.com' + jsUrl;
 
-      if (response && (response.streamingData || response.videoDetails?.videoId)) {
-        const videoId = response.videoDetails?.videoId;
-        if (!videoId) return;
+    const visitorData = (window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('VISITOR_DATA'))
+      || window.ytcfg?.data_?.VISITOR_DATA
+      || null;
+    const poToken = window._lastYtPoToken
+      || (window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('PO_TOKEN'))
+      || window.ytcfg?.data_?.PO_TOKEN
+      || null;
+    return { jsUrl, visitorData, poToken };
+  }
 
-        if (location.hostname.includes('youtube.com')) {
-          let pageVideoId = null;
-          try {
-            pageVideoId = new URLSearchParams(location.search).get('v')
-              || location.pathname.match(/\/(?:shorts|live)\/([a-zA-Z0-9_-]+)/)?.[1];
-          } catch (_) {}
-          if (pageVideoId && videoId !== pageVideoId) return;
-        }
+  function scorePlayerResponse(r) {
+    if (!r || typeof r !== 'object') return 0;
+    const fmtScore = ((r.streamingData?.adaptiveFormats?.length || 0) * 10) + (r.streamingData?.formats?.length || 0);
+    const hasCaptions = (r.captions?.playerCaptionsTracklistRenderer?.captionTracks?.length || 0) > 0;
+    return fmtScore + (hasCaptions ? 500 : 0);
+  }
 
-        let jsUrl = window.ytcfg && typeof window.ytcfg.get === 'function' ? window.ytcfg.get('PLAYER_JS_URL') : null;
-        if (!jsUrl) {
-          const scripts = Array.from(document.querySelectorAll('script'));
-          for (const s of scripts) {
-            const src = s.src || '';
-            if (src.includes('/base.js') || src.includes('/player_ias') || src.includes('/s/player/')) {
-              jsUrl = src;
-              break;
-            }
+  function extractYtPlayerObjects(parsed) {
+    const found = [];
+    if (!parsed) return found;
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) found.push(...extractYtPlayerObjects(item));
+      return found;
+    }
+    if (typeof parsed === 'object') {
+      if (parsed.playerResponse && typeof parsed.playerResponse === 'object') {
+        found.push(parsed.playerResponse);
+      } else if (parsed.streamingData && parsed.videoDetails?.videoId) {
+        found.push(parsed);
+      }
+    }
+    return found;
+  }
+
+  function handleYouTubeApiText(rawText, harvestedPoToken = null) {
+    if (!rawText || typeof rawText !== 'string') return;
+    const clean = rawText.replace(/^\)\]\}'\s*/, '').trim();
+    if (!clean) return;
+    const objects = [];
+    try {
+      objects.push(...extractYtPlayerObjects(JSON.parse(clean)));
+    } catch (_) {
+      // Streaming get_watch can return newline-delimited or chunked JSON objects
+      for (const line of clean.split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t || (t[0] !== '{' && t[0] !== '[')) continue;
+        try {
+          objects.push(...extractYtPlayerObjects(JSON.parse(t)));
+        } catch (_) {}
+      }
+    }
+    const meta = getYtCfgMeta();
+    const pageVideoId = getActiveYtPageVideoId();
+    for (const data of objects) {
+      const entry = cacheYtPlayerResponse(data, {
+        jsUrl: meta.jsUrl,
+        visitorData: meta.visitorData,
+        poToken: harvestedPoToken || meta.poToken || null,
+      });
+      const vid = data?.videoDetails?.videoId;
+      if (entry && (!pageVideoId || vid === pageVideoId)) {
+        emitYtEntry(entry);
+      }
+    }
+  }
+
+  function emitYtEntry(entry, force = false) {
+    const response = entry?.data;
+    if (!response) return false;
+    const videoId = response.videoDetails?.videoId;
+    if (!videoId) return false;
+    const fmtCount = (response.streamingData?.adaptiveFormats?.length || 0) + (response.streamingData?.formats?.length || 0);
+    const subCount = response.captions?.playerCaptionsTracklistRenderer?.captionTracks?.length || 0;
+    const sigKey = `${videoId}:${fmtCount}:${subCount}`;
+    if (!force && window._lastSentYtVideoId === videoId && window._lastSentYtSig === sigKey) {
+      return Boolean(response.streamingData);
+    }
+    window._lastSentYtVideoId = videoId;
+    window._lastSentYtSig = sigKey;
+    window.postMessage({
+      type: 'MS_YT_RESPONSE',
+      data: response,
+      jsUrl: entry.jsUrl,
+      visitorData: entry.visitorData,
+      poToken: entry.poToken
+    }, '*');
+    return Boolean(response.streamingData);
+  }
+
+  function cacheYtPlayerResponse(response, extra = {}) {
+    try {
+      if (!response || typeof response !== 'object') return null;
+      if (response.adPlacement || response.playerAds || response.adSlots) return null;
+      const vid = response.videoDetails?.videoId;
+      if (!vid || (!response.streamingData && !vid)) return null;
+      const meta = getYtCfgMeta();
+      const score = scorePlayerResponse(response);
+      const hasCaptions = (response.captions?.playerCaptionsTracklistRenderer?.captionTracks?.length || 0) > 0;
+      const hasAdaptive = (response.streamingData?.adaptiveFormats?.length || 0) > 0;
+      const prev = _ytPlayerCache.get(vid);
+      if (prev && prev.score > score) {
+        return prev;
+      }
+      const entry = {
+        data: response,
+        jsUrl: extra.jsUrl || meta.jsUrl,
+        visitorData: extra.visitorData || meta.visitorData,
+        poToken: extra.poToken || meta.poToken,
+        score,
+        hasCaptions,
+        hasAdaptive,
+      };
+      if (_ytPlayerCache.has(vid)) _ytPlayerCache.delete(vid);
+      _ytPlayerCache.set(vid, entry);
+      if (_ytPlayerCache.size > 12) {
+        _ytPlayerCache.delete(_ytPlayerCache.keys().next().value);
+      }
+      return entry;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function extractJsonBlock(text, marker) {
+    let from = 0;
+    while (true) {
+      const idx = text.indexOf(marker, from);
+      if (idx === -1) return null;
+      const after = text.slice(idx + marker.length, idx + marker.length + 12);
+      if (!/^\s*=/.test(after)) { from = idx + marker.length; continue; }
+      const eqIdx = text.indexOf('{', idx);
+      if (eqIdx === -1) return null;
+      let depth = 0;
+      let inStr = false;
+      let esc = false;
+      for (let i = eqIdx; i < text.length; i++) {
+        const ch = text[i];
+        if (esc) { esc = false; continue; }
+        if (ch === '\\' && inStr) { esc = true; continue; }
+        if (ch === '"') { inStr = !inStr; continue; }
+        if (inStr) continue;
+        if (ch === '{') depth++;
+        else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            try { return JSON.parse(text.slice(eqIdx, i + 1)); } catch (_) { break; }
           }
         }
+      }
+      from = idx + marker.length;
+    }
+  }
+
+  async function fetchWatchPlayerResponse(videoId) {
+    if (!videoId || !location.hostname.includes('youtube.com')) return null;
+    const cached = _ytPlayerCache.get(videoId);
+    if (cached && cached.hasAdaptive && cached.hasCaptions) return cached;
+    if (_watchFallbackInflight.has(videoId)) return await _watchFallbackInflight.get(videoId);
+    if (_watchFallbackAttempted.has(videoId)) return cached || null;
+    _watchFallbackAttempted.add(videoId);
+
+    const p = (async () => {
+      try {
+        const resp = await fetch(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`, {
+          credentials: 'same-origin',
+        });
+        if (!resp.ok) return null;
+        const html = await resp.text();
+        const playerResp = extractJsonBlock(html, 'ytInitialPlayerResponse');
+        if (!playerResp || playerResp.videoDetails?.videoId !== videoId) return null;
+
+        let jsUrl = html.match(/"PLAYER_JS_URL"\s*:\s*"([^"]+)"/)?.[1]
+          || html.match(/"jsUrl"\s*:\s*"([^"]+)"/)?.[1]
+          || null;
         if (jsUrl && jsUrl.startsWith('//')) jsUrl = 'https:' + jsUrl;
         else if (jsUrl && jsUrl.startsWith('/')) jsUrl = 'https://www.youtube.com' + jsUrl;
+        const visitorData = html.match(/"VISITOR_DATA"\s*:\s*"([^"]+)"/)?.[1] || null;
 
-        const visitorData = (window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('VISITOR_DATA'))
-          || window.ytcfg?.data_?.VISITOR_DATA
-          || null;
-
-        if (!force && videoId && window._lastSentYtVideoId === videoId) return;
-        window._lastSentYtVideoId = videoId;
-
-        window.postMessage({ type: 'MS_YT_RESPONSE', data: response, jsUrl, visitorData }, '*');
+        const entry = cacheYtPlayerResponse(playerResp, { jsUrl, visitorData });
+        if (entry && getActiveYtPageVideoId() === videoId) {
+          emitYtEntry(entry, true);
+        }
+        return entry;
+      } catch (_) {
+        return null;
+      } finally {
+        _watchFallbackInflight.delete(videoId);
       }
+    })();
+
+    _watchFallbackInflight.set(videoId, p);
+    return await p;
+  }
+
+  function ensureWatchFallbackIfIncomplete(videoId) {
+    if (!videoId || _watchFallbackAttempted.has(videoId)) return;
+    const cached = _ytPlayerCache.get(videoId);
+    if (!cached || !cached.hasAdaptive || !cached.hasCaptions || window._lastSentYtVideoId !== videoId) {
+      fetchWatchPlayerResponse(videoId);
+    }
+  }
+
+  function getPlayerResponse(force = false) {
+    try {
+      const pageVideoId = location.hostname.includes('youtube.com') ? getActiveYtPageVideoId() : null;
+      const rawCandidates = [];
+
+      if (pageVideoId && _ytPlayerCache.has(pageVideoId)) {
+        rawCandidates.push(_ytPlayerCache.get(pageVideoId));
+      }
+      const moviePlayer = document.getElementById('movie_player');
+      if (moviePlayer && typeof moviePlayer.getPlayerResponse === 'function') {
+        const mpResp = moviePlayer.getPlayerResponse();
+        if (mpResp) rawCandidates.push({ data: mpResp });
+      }
+      const flexy = document.querySelector('ytd-watch-flexy');
+      if (flexy?.playerData?.playerResponse) {
+        rawCandidates.push({ data: flexy.playerData.playerResponse });
+      }
+      if (flexy?.__data?.playerData?.playerResponse) {
+        rawCandidates.push({ data: flexy.__data.playerData.playerResponse });
+      }
+      const ytdApp = document.querySelector('ytd-app');
+      if (ytdApp?.data?.playerResponse) {
+        rawCandidates.push({ data: ytdApp.data.playerResponse });
+      }
+      if (window.ytInitialPlayerResponse) {
+        rawCandidates.push({ data: window.ytInitialPlayerResponse });
+      }
+
+      // Pick the richest matching candidate (adaptiveFormats + captions preferred)
+      let best = null;
+      const meta = getYtCfgMeta();
+      for (const c of rawCandidates) {
+        const r = c?.data;
+        if (!r || r.adPlacement || r.playerAds || r.adSlots) continue;
+        const vid = r.videoDetails?.videoId;
+        if (!vid || (!r.streamingData && !vid)) continue;
+        if (pageVideoId && vid !== pageVideoId) continue;
+        const s = scorePlayerResponse(r);
+        if (!best || s > best.score) {
+          best = {
+            data: r,
+            jsUrl: c.jsUrl || meta.jsUrl,
+            visitorData: c.visitorData || meta.visitorData,
+            poToken: c.poToken || meta.poToken,
+            score: s
+          };
+        }
+      }
+      if (!best) return false;
+
+      if (best.score > 0 && best.data?.videoDetails?.videoId) {
+        cacheYtPlayerResponse(best.data, best);
+      }
+      return emitYtEntry(best, force);
     } catch (e) { /* ignore */ }
+    return false;
   }
 
   // ─── Vimeo Detection ────────────────────────────────────────────────
@@ -526,6 +798,54 @@
     } catch (_) {}
   }
 
+  function extractPoTokenFromGenerateItText(text) {
+    if (!text || typeof text !== 'string') return null;
+    try {
+      const cleaned = text.replace(/^\)\]\}'\s*/, '').trim();
+      if (!cleaned.startsWith('[')) return null;
+      const arr = JSON.parse(cleaned);
+      if (Array.isArray(arr)) {
+        // Waa/GenerateIT jspb array: [integrityToken, ttlSec, refreshThreshold, websafeFallbackToken]
+        if (typeof arr[3] === 'string' && arr[3].length >= 24) return arr[3];
+        if (typeof arr[0] === 'string' && arr[0].length >= 24 && !arr[2]) {
+          return arr[0].replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function extractPoTokenFromSabrBody(body) {
+    if (!body) return null;
+    try {
+      let bytes = null;
+      if (body instanceof Uint8Array) bytes = body;
+      else if (body instanceof ArrayBuffer) bytes = new Uint8Array(body);
+      else if (ArrayBuffer.isView(body)) bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+      if (!bytes || bytes.length < 32 || bytes.length > 262144) return null;
+      // Search printable ASCII slice for websafe BotGuard token (M[a-zA-Z0-9_-]{35,})
+      let ascii = '';
+      for (let i = 0; i < Math.min(bytes.length, 4096); i++) {
+        const b = bytes[i];
+        ascii += (b >= 33 && b <= 126) ? String.fromCharCode(b) : ' ';
+      }
+      const m = ascii.match(/\b(M[A-Za-z0-9_-]{35,})\b/);
+      return m ? m[1] : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function publishYtPoToken(pt, videoId = null) {
+    if (!pt || typeof pt !== 'string' || pt.length < 24 || pt === window._lastYtPoToken) return;
+    window._lastYtPoToken = pt;
+    window.postMessage({
+      type: 'MS_YT_POTOKEN',
+      poToken: pt,
+      videoId: videoId || null
+    }, '*');
+  }
+
   // ─── Hook window.fetch ──────────────────────────────────────────────
   try {
     const originalFetch = window.fetch;
@@ -534,14 +854,16 @@
       if (url && typeof url === 'string') {
         const urlLower = url.toLowerCase();
         // Immediately report HLS/DASH requests without waiting for network completion
-        if (urlLower.includes('.m3u8')) {
+        if (isManifestPathUrl(url, 'm3u8')) {
           reportManifest(url, null, 'hls');
-        } else if (urlLower.includes('.mpd')) {
+        } else if (isManifestPathUrl(url, 'mpd')) {
           reportManifest(url, null, 'dash');
         } else if (urlLower.includes('master.json') || (url.includes('vimeocdn.com') && url.includes('master.json'))) {
           reportManifest(url, null, 'hls');
         } else if (url.includes('googlevideo.com/videoplayback')) {
           checkGoogleVideoUrl(url);
+          const sabrPt = extractPoTokenFromSabrBody(args[1]?.body);
+          if (sabrPt) publishYtPoToken(sabrPt);
         }
       }
 
@@ -551,32 +873,61 @@
 
         const urlLower = url.toLowerCase();
 
-        // 1. YouTube player data
-        if (url.includes('/youtubei/v1/player')) {
+        // 0. Passive Waa/GenerateIT PO Token interception
+        if (url.includes('Waa/GenerateIT')) {
           result.then(response => {
             if (response.ok) {
-              response.clone().json().then(data => {
-                if (data && data.streamingData) {
-                  if (data.adPlacement || data.playerAds || data.adSlots) return;
+              response.clone().text().then(txt => {
+                const pt = extractPoTokenFromGenerateItText(txt);
+                if (pt) publishYtPoToken(pt);
+              }).catch(() => {});
+            }
+          }).catch(() => {});
+          return result;
+        }
 
-                  let pageVideoId = null;
-                  try {
-                    pageVideoId = new URLSearchParams(location.search).get('v')
-                      || location.pathname.match(/\/(?:shorts|live)\/([a-zA-Z0-9_-]+)/)?.[1];
-                  } catch (_) {}
-
-                  if (pageVideoId && data.videoDetails?.videoId && data.videoDetails.videoId !== pageVideoId) {
-                    return;
+        // 1. YouTube player data + passive PO token harvesting (player & get_watch)
+        if (url.includes('/youtubei/v1/player') || url.includes('/youtubei/v1/get_watch')) {
+          let reqPoTokenPromise = Promise.resolve(null);
+          try {
+            const rawBody = args[1]?.body;
+            if (typeof rawBody === 'string' && rawBody.includes('poToken')) {
+              const parsedReq = JSON.parse(rawBody);
+              const pt = parsedReq?.serviceIntegrityDimensions?.poToken || null;
+              if (pt) {
+                window._lastYtPoToken = pt;
+                window.postMessage({
+                  type: 'MS_YT_POTOKEN',
+                  poToken: pt,
+                  videoId: parsedReq?.videoId || null
+                }, '*');
+                reqPoTokenPromise = Promise.resolve(pt);
+              }
+            } else if (typeof Request !== 'undefined' && args[0] instanceof Request) {
+              reqPoTokenPromise = args[0].clone().text().then(txt => {
+                if (txt && txt.includes('poToken')) {
+                  const parsedReq = JSON.parse(txt);
+                  const pt = parsedReq?.serviceIntegrityDimensions?.poToken || null;
+                  if (pt) {
+                    window._lastYtPoToken = pt;
+                    window.postMessage({
+                      type: 'MS_YT_POTOKEN',
+                      poToken: pt,
+                      videoId: parsedReq?.videoId || null
+                    }, '*');
                   }
-
-                  let jsUrl = window.ytcfg && typeof window.ytcfg.get === 'function' ? window.ytcfg.get('PLAYER_JS_URL') : null;
-                  if (jsUrl && jsUrl.startsWith('//')) jsUrl = 'https:' + jsUrl;
-                  else if (jsUrl && jsUrl.startsWith('/')) jsUrl = 'https://www.youtube.com' + jsUrl;
-                  const visitorData = (window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('VISITOR_DATA'))
-                    || window.ytcfg?.data_?.VISITOR_DATA
-                    || null;
-                  window.postMessage({ type: 'MS_YT_RESPONSE', data, jsUrl, visitorData }, '*');
+                  return pt;
                 }
+                return null;
+              }).catch(() => null);
+            }
+          } catch (_) {}
+
+          result.then(async response => {
+            if (response.ok) {
+              const harvestedPoToken = await reqPoTokenPromise;
+              response.clone().text().then(txt => {
+                handleYouTubeApiText(txt, harvestedPoToken);
               }).catch(() => {});
             }
           }).catch(() => {});
@@ -616,17 +967,17 @@
         }
 
         // 3. Inspect response text for HLS / DASH manifests
-        if (!/\.(ts|m4s|m4f|m4v|m4a|cmfv|cmfa|js|css|png|jpg|jpeg|gif|webp|woff|woff2|svg|ico)(\?|#|$)/i.test(url)) {
+        if (!isSegmentOrChunkUrl(url) && !/\.(m4v|m4a|js|css|png|jpg|jpeg|gif|webp|woff|woff2|svg|ico)(\?|#|$)/i.test(url)) {
           result.then(response => {
             if (!response.ok) return;
             const ct = (response.headers.get('content-type') || '').toLowerCase();
             const cl = parseInt(response.headers.get('content-length') || '0');
             if (cl > 0 && cl > 2 * 1024 * 1024) { /* skip, too large */ }
-            else if (ct.includes('mpegurl') || ct.includes('x-mpegurl') || urlLower.includes('.m3u8') || urlLower.includes('master.json')) {
+            else if (ct.includes('mpegurl') || ct.includes('x-mpegurl') || isManifestPathUrl(url, 'm3u8') || urlLower.includes('master.json')) {
               response.clone().text().then(content => {
                 reportManifest(url, content, 'hls');
               }).catch(() => {});
-            } else if (ct.includes('dash+xml') || urlLower.includes('.mpd')) {
+            } else if (ct.includes('dash+xml') || isManifestPathUrl(url, 'mpd')) {
               response.clone().text().then(content => {
                 reportManifest(url, content.includes('<MPD') ? content : content, 'dash');
               }).catch(() => {});
@@ -655,9 +1006,9 @@
       this._msUrl = typeof url === 'string' ? url : String(url);
       if (this._msUrl) {
         const uLower = this._msUrl.toLowerCase();
-        if (uLower.includes('.m3u8')) {
+        if (isManifestPathUrl(this._msUrl, 'm3u8')) {
           reportManifest(this._msUrl, null, 'hls');
-        } else if (uLower.includes('.mpd')) {
+        } else if (isManifestPathUrl(this._msUrl, 'mpd')) {
           reportManifest(this._msUrl, null, 'dash');
         } else if (uLower.includes('master.json') || (this._msUrl.includes('vimeocdn.com') && this._msUrl.includes('master.json'))) {
           reportManifest(this._msUrl, null, 'hls');
@@ -669,6 +1020,18 @@
     };
 
     XMLHttpRequest.prototype.send = function (...args) {
+      try {
+        const reqUrl = this._msUrl || '';
+        const bodyArg = args[0];
+        if (reqUrl.includes('/youtubei/v1/player') && typeof bodyArg === 'string' && bodyArg.includes('poToken')) {
+          const parsedBody = JSON.parse(bodyArg);
+          const pt = parsedBody?.serviceIntegrityDimensions?.poToken || null;
+          if (pt) publishYtPoToken(pt, parsedBody?.videoId || null);
+        } else if (reqUrl.includes('googlevideo.com/videoplayback') && bodyArg) {
+          const sabrPt = extractPoTokenFromSabrBody(bodyArg);
+          if (sabrPt) publishYtPoToken(sabrPt);
+        }
+      } catch (_) {}
       this.addEventListener('load', () => {
         try {
           const url = this._msUrl;
@@ -682,11 +1045,20 @@
               responseText = this.responseText;
             } else if (this.responseType === 'arraybuffer' && this.response) {
               const urlLower = this._msUrl?.toLowerCase() || '';
-              if (urlLower.includes('.m3u8') || urlLower.includes('.mpd') || urlLower.includes('master.json') || urlLower.includes('player.vimeo.com') || urlLower.includes('/manifest')) {
+              if (!isSegmentOrChunkUrl(this._msUrl) && (isManifestPathUrl(this._msUrl, 'm3u8') || isManifestPathUrl(this._msUrl, 'mpd') || urlLower.includes('master.json') || urlLower.includes('player.vimeo.com') || urlLower.includes('/manifest') || url.includes('Waa/GenerateIT'))) {
                 responseText = new TextDecoder('utf-8').decode(new Uint8Array(this.response, 0, Math.min(this.response.byteLength, 65536)));
               }
             }
           } catch (_) {}
+
+          if (url.includes('Waa/GenerateIT') && responseText) {
+            const pt = extractPoTokenFromGenerateItText(responseText);
+            if (pt) publishYtPoToken(pt);
+          }
+
+          if ((url.includes('/youtubei/v1/player') || url.includes('/youtubei/v1/get_watch')) && responseText) {
+            handleYouTubeApiText(responseText);
+          }
 
           // Vimeo config
           if ((url.includes('player.vimeo.com/video/') || url.includes('/config')) && !url.includes('.js') && responseText) {
@@ -717,11 +1089,13 @@
           }
 
           // HLS .m3u8
-          if (urlLower.includes('.m3u8') || (responseText && responseText.startsWith('#EXTM3U'))) {
-            const content = (responseText && responseText.startsWith('#EXTM3U')) ? responseText : null;
-            reportManifest(url, content, 'hls');
-          } else if (urlLower.includes('.mpd') || (responseText && responseText.includes('<MPD'))) {
-            reportManifest(url, responseText, 'dash');
+          if (!isSegmentOrChunkUrl(url)) {
+            if (isManifestPathUrl(url, 'm3u8') || (responseText && responseText.startsWith('#EXTM3U'))) {
+              const content = (responseText && responseText.startsWith('#EXTM3U')) ? responseText : null;
+              reportManifest(url, content, 'hls');
+            } else if (isManifestPathUrl(url, 'mpd') || (responseText && responseText.includes('<MPD'))) {
+              reportManifest(url, responseText, 'dash');
+            }
           }
         } catch (_) {}
       });
@@ -797,10 +1171,9 @@
       const origSet = desc.set;
       const hookedSet = function (val) {
         if (val && typeof val === 'string') {
-          const vLower = val.toLowerCase();
-          if (vLower.includes('.m3u8')) {
+          if (isManifestPathUrl(val, 'm3u8')) {
             reportManifest(val, null, 'hls');
-          } else if (vLower.includes('.mpd')) {
+          } else if (isManifestPathUrl(val, 'mpd')) {
             reportManifest(val, null, 'dash');
           }
         }
@@ -845,14 +1218,22 @@
   window.addEventListener('message', (event) => {
     if (event && event.data) {
       if (event.data.type === 'MS_REQUEST_YT_DATA') {
-        getPlayerResponse(true);
+        const ok = getPlayerResponse(true);
+        const vid = getActiveYtPageVideoId();
+        const cached = vid ? _ytPlayerCache.get(vid) : null;
+        if (vid && (!ok || !cached?.hasAdaptive || !cached?.hasCaptions)) {
+          ensureWatchFallbackIfIncomplete(vid);
+        }
       }
       if (event.data.type === 'MS_REQUEST_VIMEO_DATA') {
         getVimeoConfig();
       }
       if (event.data.type === 'MS_TRIGGER_INJECT_SCAN') {
         window._lastSentYtVideoId = null;
+        window._lastSentYtSig = null;
         runScrapers(event.data.shortcode, true);
+        const vid = getActiveYtPageVideoId();
+        if (vid) ensureWatchFallbackIfIncomplete(vid);
       }
     }
   });
@@ -865,11 +1246,15 @@
         if (!text || text.length > 500000) continue;
         const m3u8Matches = text.matchAll(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/gi);
         for (const m of m3u8Matches) {
-          reportManifest(m[0], null, 'hls');
+          if (isManifestPathUrl(m[0], 'm3u8')) {
+            reportManifest(m[0], null, 'hls');
+          }
         }
         const mpdMatches = text.matchAll(/https?:\/\/[^\s"'<>]+\.mpd[^\s"'<>]*/gi);
         for (const m of mpdMatches) {
-          reportManifest(m[0], null, 'dash');
+          if (isManifestPathUrl(m[0], 'mpd')) {
+            reportManifest(m[0], null, 'dash');
+          }
         }
       }
     } catch (_) {}
@@ -883,7 +1268,13 @@
       forceYt = true;
     }
     if (location.hostname.includes('youtube.com')) {
-      getPlayerResponse(forceYt);
+      scanPerformanceEntries();
+      const ok = getPlayerResponse(forceYt);
+      const vid = getActiveYtPageVideoId();
+      const cached = vid ? _ytPlayerCache.get(vid) : null;
+      if (vid && (!ok || !cached?.hasAdaptive || !cached?.hasCaptions)) {
+        ensureWatchFallbackIfIncomplete(vid);
+      }
     }
     getVimeoConfig();
     if (location.hostname.includes('instagram.com')) {
@@ -900,11 +1291,46 @@
   setInterval(runScrapers, 5000);
 
   // Instant YouTube SPA navigation update
+  let _spaTimers = [];
+  function scheduleYtSpaScan() {
+    for (const id of _spaTimers) clearTimeout(id);
+    _spaTimers = [];
+    window._lastSentYtVideoId = null;
+    window._lastSentYtSig = null;
+    getPlayerResponse(true);
+    for (const delay of [150, 450, 1000, 2200]) {
+      _spaTimers.push(setTimeout(() => { getPlayerResponse(false); }, delay));
+    }
+    _spaTimers.push(setTimeout(() => {
+      const vid = getActiveYtPageVideoId();
+      if (vid) ensureWatchFallbackIfIncomplete(vid);
+    }, 550));
+  }
+
   for (const ytEvt of ['yt-navigate-start', 'yt-page-data-updated', 'yt-navigate-finish']) {
-    document.addEventListener(ytEvt, () => {
-      window._lastSentYtVideoId = null;
-      setTimeout(() => getPlayerResponse(true), 150);
-      setTimeout(() => getPlayerResponse(false), 800);
+    document.addEventListener(ytEvt, (ev) => {
+      if (ev?.detail?.pageData?.playerResponse) {
+        cacheYtPlayerResponse(ev.detail.pageData.playerResponse);
+      }
+      scheduleYtSpaScan();
     });
   }
+
+  try {
+    const origPushState = history.pushState;
+    history.pushState = function (...args) {
+      const ret = origPushState.apply(this, args);
+      if (location.hostname.includes('youtube.com')) scheduleYtSpaScan();
+      return ret;
+    };
+    const origReplaceState = history.replaceState;
+    history.replaceState = function (...args) {
+      const ret = origReplaceState.apply(this, args);
+      if (location.hostname.includes('youtube.com')) scheduleYtSpaScan();
+      return ret;
+    };
+    window.addEventListener('popstate', () => {
+      if (location.hostname.includes('youtube.com')) scheduleYtSpaScan();
+    });
+  } catch (_) {}
 })();

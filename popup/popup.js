@@ -333,7 +333,8 @@ function renderMediaList() {
     if (card) {
       const prevParsed = card.dataset.parsed;
       const prevVariants = card.dataset.variants;
-      if (prevParsed !== String(item.parsed) || prevVariants !== String(item.variants?.length || 0)) {
+      const nextMetaSig = `${item.audioRenditions?.length || 0}:${item.subtitles?.length || 0}:${item.availableQualities?.length || 0}`;
+      if (prevParsed !== String(item.parsed) || prevVariants !== String(item.variants?.length || 0) || card.dataset.metaSig !== nextMetaSig) {
         const newCard = createMediaCard(item);
         card.replaceWith(newCard);
         card = newCard;
@@ -429,6 +430,7 @@ function createMediaCard(item) {
   card.id = `card-${item.id}`;
   card.dataset.parsed = String(item.parsed);
   card.dataset.variants = String(item.variants?.length || 0);
+  card.dataset.metaSig = `${item.audioRenditions?.length || 0}:${item.subtitles?.length || 0}:${item.availableQualities?.length || 0}`;
 
   const smartName = getSmartName(item);
   const iconClass = item.type === 'audio' ? 'audio' : item.type === 'subtitle' ? 'subtitle' : '';
@@ -495,14 +497,32 @@ function createMediaCard(item) {
     </div>`;
   }
 
-  // Audio rendition selector
+  // Audio rendition selector (compact side-by-side multi-select chips)
   if (item.audioRenditions && item.audioRenditions.length > 0) {
+    const defaultAudioIdx = Math.max(0, item.audioRenditions.findIndex(a => a.isDefault));
     html += `
     <div class="audio-section quality-section">
-      <div class="quality-label">Audio Track</div>
-      <select class="quality-select" id="audio-${item.id}">
-        ${item.audioRenditions.map((a, i) => `<option value="${i}">${a.name || a.language || 'Track ' + (i + 1)}${a.label ? ' (' + a.label + ')' : ''}</option>`).join('')}
-      </select>
+      <div class="section-header-row">
+        <div class="quality-label">Audio Tracks (${item.audioRenditions.length})</div>
+        ${item.audioRenditions.length > 1 ? `
+          <div class="bulk-toggle-group">
+            <button type="button" class="btn-mini-toggle" id="audioAll-${item.id}" title="Select all audio tracks">All</button>
+            <button type="button" class="btn-mini-toggle" id="audioNone-${item.id}" title="Uncheck all audio tracks">None</button>
+          </div>
+        ` : ''}
+      </div>
+      <div class="chip-grid" id="audioGrid-${item.id}">
+        ${item.audioRenditions.map((a, i) => {
+          const shortName = a.name || a.language || `Track ${i + 1}`;
+          const fullTitle = `${shortName}${a.label ? ' (' + a.label + ')' : ''}${a.isDefault ? ' [Default]' : ''}`;
+          return `
+            <label class="chip-option" title="${escAttr(fullTitle)}">
+              <input type="checkbox" class="audio-check-${item.id}" id="audio-${item.id}-${i}" value="${i}" ${i === defaultAudioIdx ? 'checked' : ''}>
+              <span class="chip-option-text">${escHtml(shortName)}</span>
+            </label>
+          `;
+        }).join('')}
+      </div>
     </div>`;
   } else if (item.source === 'youtube' && ((item.directAudioUrls && Object.keys(item.directAudioUrls).length > 0) || item.audioUrl)) {
     const audioOpts = [];
@@ -523,29 +543,46 @@ function createMediaCard(item) {
     }
   }
 
-  // Subtitle download options — auto-download subs alongside video
+  // Subtitle download options — compact side-by-side grid + bulk check/uncheck
   if (item.subtitles && item.subtitles.length > 0) {
     html += `
     <div class="subtitle-section">
-      <div class="quality-label">Subtitles</div>
-      ${item.subtitles.map((sub, i) => `
-        <label class="subtitle-checkbox-label">
-          <input type="checkbox" id="sub-${item.id}-${i}" checked>
-          📄 ${sub.language || sub.filename || 'Subtitle'} (.${sub.format || 'vtt'})
-        </label>
-      `).join('')}
+      <div class="section-header-row">
+        <div class="quality-label">Captions (${item.subtitles.length})</div>
+        <div class="bulk-toggle-group">
+          <button type="button" class="btn-mini-toggle" id="subAll-${item.id}" title="Check all captions">All</button>
+          <button type="button" class="btn-mini-toggle" id="subNone-${item.id}" title="Uncheck all captions">None</button>
+        </div>
+      </div>
+      <div class="chip-grid" id="subGrid-${item.id}">
+        ${item.subtitles.map((sub, i) => {
+          const label = sub.language || sub.filename || `Sub ${i + 1}`;
+          const fullSubTitle = `${sub.filename || label} (${sub.language || 'und'} · .${sub.format || 'vtt'})`;
+          return `
+            <label class="chip-option" title="${escAttr(fullSubTitle)}">
+              <input type="checkbox" class="sub-check-${item.id}" id="sub-${item.id}-${i}">
+              <span class="chip-option-text">${escHtml(label)}</span>
+            </label>
+          `;
+        }).join('')}
+      </div>
+      <label class="subtitle-checkbox-label" style="margin-top:5px;font-weight:600;color:var(--accent);">
+        <input type="checkbox" id="embedMkv-${item.id}">
+        Embed checked captions into single .mkv
+      </label>
     </div>`;
   }
 
   // Mux section — shown when both video variants and audio renditions exist
   if (item.variants && item.variants.length > 0 && item.audioRenditions && item.audioRenditions.length > 0) {
+    const defRend = item.audioRenditions.find(a => a.isDefault) || item.audioRenditions[0];
     html += `
     <div class="mux-section">
       <div class="mux-title">${ICONS.mux} Multiplexer</div>
-      <div class="mux-description">Combine video + audio tracks into a single file using in-browser WASM muxing.</div>
+      <div class="mux-description">Combine video + audio tracks into a single file in-browser.</div>
       <div class="mux-tracks">
-        <div class="mux-track"><div class="mux-track-dot video"></div>Video: <strong>${item.variants[0].label}</strong></div>
-        <div class="mux-track"><div class="mux-track-dot audio"></div>Audio: <strong>${item.audioRenditions[0].name || 'Default'}</strong></div>
+        <div class="mux-track"><div class="mux-track-dot video"></div>Video: <strong>${escHtml(item.variants[0].label)}</strong></div>
+        <div class="mux-track"><div class="mux-track-dot audio"></div>Audio: <strong id="mux-audio-label-${item.id}">${escHtml(defRend?.name || defRend?.language || 'Default')}</strong></div>
       </div>
     </div>`;
   }
@@ -657,6 +694,54 @@ function createMediaCard(item) {
     });
   }
 
+  // Compact bulk toggles & live audio selection summary
+  const updateAudioSummary = () => {
+    const lbl = card.querySelector(`#mux-audio-label-${item.id}`);
+    if (!lbl || !item.audioRenditions?.length) return;
+    const checked = Array.from(card.querySelectorAll(`.audio-check-${item.id}:checked`))
+      .map(el => item.audioRenditions[parseInt(el.value, 10)])
+      .filter(Boolean);
+    if (checked.length === 0) {
+      const def = item.audioRenditions.find(a => a.isDefault) || item.audioRenditions[0];
+      lbl.textContent = `${def?.name || def?.language || 'Default'} (default fallback)`;
+    } else if (checked.length === 1) {
+      lbl.textContent = checked[0].name || checked[0].language || 'Audio 1';
+    } else if (checked.length <= 3) {
+      lbl.textContent = `${checked.map(c => c.name || c.language).join(' + ')} (.mkv)`;
+    } else {
+      lbl.textContent = `${checked.length} audio tracks (.mkv)`;
+    }
+  };
+  card.querySelectorAll(`.audio-check-${item.id}`).forEach(cb => {
+    cb.addEventListener('change', updateAudioSummary);
+  });
+  const audioAllBtn = card.querySelector(`#audioAll-${item.id}`);
+  const audioNoneBtn = card.querySelector(`#audioNone-${item.id}`);
+  if (audioAllBtn) {
+    audioAllBtn.addEventListener('click', () => {
+      card.querySelectorAll(`.audio-check-${item.id}`).forEach(cb => { cb.checked = true; });
+      updateAudioSummary();
+    });
+  }
+  if (audioNoneBtn) {
+    audioNoneBtn.addEventListener('click', () => {
+      card.querySelectorAll(`.audio-check-${item.id}`).forEach(cb => { cb.checked = false; });
+      updateAudioSummary();
+    });
+  }
+  const subAllBtn = card.querySelector(`#subAll-${item.id}`);
+  const subNoneBtn = card.querySelector(`#subNone-${item.id}`);
+  if (subAllBtn) {
+    subAllBtn.addEventListener('click', () => {
+      card.querySelectorAll(`.sub-check-${item.id}`).forEach(cb => { cb.checked = true; });
+    });
+  }
+  if (subNoneBtn) {
+    subNoneBtn.addEventListener('click', () => {
+      card.querySelectorAll(`.sub-check-${item.id}`).forEach(cb => { cb.checked = false; });
+    });
+  }
+
   // Mux button
   const muxBtn = card.querySelector(`#mux-${item.id}`);
   if (muxBtn) {
@@ -685,10 +770,26 @@ function createMediaCard(item) {
       if (eligibility.showWarning) {
         showToast(`⚠️ ${eligibility.warning}`);
       }
-      const filename = getSmartName(item);
-      const qualityIdx = document.getElementById(`quality-${item.id}`)?.value || '0';
-      const audioIdx = document.getElementById(`audio-${item.id}`)?.value || '0';
-      const url = chrome.runtime.getURL(`downloader.html?itemId=${item.id}&tabId=${currentTabId}&filename=${encodeURIComponent(filename)}&qualityIndex=${qualityIdx}&audioIndex=${audioIdx}`);
+      const { ytQuality, qualityIndex } = getSelectedQualityOptions(item);
+      const { embedMkv, subIndices, audioIndices, audioIndex } = getMkvMuxOptions(item);
+      const isYt = item.source === 'youtube' || (item.url && (item.url.includes('youtube.com') || item.url.includes('googlevideo.com')));
+      let filename = getSmartName(item);
+      if (embedMkv || audioIndices.length > 1) {
+        filename = filename.replace(/\.[^.]+$/, '') + '.mkv';
+      }
+      const params = new URLSearchParams({
+        itemId: item.id,
+        tabId: String(currentTabId || ''),
+        filename,
+        qualityIndex: String(qualityIndex),
+        audioIndex: String(audioIndex),
+        ytQuality: ytQuality || '1080',
+        isYouTube: isYt ? '1' : '0',
+        embedMkv: embedMkv ? '1' : '0',
+        subIndices: subIndices.join(','),
+        audioIndices: audioIndices.join(',')
+      });
+      const url = chrome.runtime.getURL(`downloader.html?${params.toString()}`);
       chrome.tabs.create({ url });
     });
   }
@@ -702,8 +803,12 @@ function createMediaCard(item) {
 
   // Native yt-dlp download
   card.querySelector(`#ytdlp-${item.id}`).addEventListener('click', () => {
-    const filename = getSmartName(item);
     const { ytQuality, qualityIndex } = getSelectedQualityOptions(item);
+    const { embedMkv, subIndices, subLangs, audioIndices, audioLangs, audioTrackId, allAudio, wantsEmbedSubs } = getMkvMuxOptions(item);
+    let filename = getSmartName(item);
+    if (embedMkv || audioIndices.length > 1 || subIndices.length > 0) {
+      filename = filename.replace(/\.[^.]+$/, '') + '.mkv';
+    }
     setCardDownloadStarting(item.id, `Connecting to yt-dlp${ytQuality ? ` (${ytQuality}p)` : ''}...`);
     chrome.runtime.sendMessage({
       type: 'START_DOWNLOAD',
@@ -714,7 +819,14 @@ function createMediaCard(item) {
         filename,
         ytQuality: ytQuality || undefined,
         quality: ytQuality || undefined,
-        qualityIndex
+        qualityIndex,
+        embedMkv: wantsEmbedSubs,
+        subIndices,
+        subLangs,
+        audioIndices,
+        audioLangs,
+        audioTrackId,
+        allAudio
       }
     });
   });
@@ -775,6 +887,9 @@ function getSmartName(item) {
       s === 'live video stream' || s === 'hls video' || s === 'hls stream' ||
       s === 'dash video' || s === 'dash stream' || s === 'media' ||
       s === 'download' || s === 'video' || s === 'audio' || s === 'untitled' ||
+      s === 'instagram' || s === 'instagram reel' || s === 'youtube' ||
+      s === 'vimeo' || s === 'facebook' || s === 'tiktok' || s === 'watch' ||
+      /^\(\d+\)\s*(?:instagram|youtube|facebook|x|twitter)$/i.test(s) ||
       s === 'create next app' || s === 'next.js app' || s === 'react app' ||
       s === 'vite app' || s === 'vite + react' || s === 'vue app' || s === 'document' ||
       /^(?:master|index|playlist|chunklist|manifest|stream|prog|output|file|clip|segment|seg|video|audio|media|v?\d+p|\d+k|\d+x\d+)$/i.test(s)
@@ -806,7 +921,9 @@ function getSmartName(item) {
   };
 
   const cleanPageTitle = cleanTitleString(item.metaTitle || pageTitle);
-  const semanticTitle = cleanTitleString(item.title);
+  const platformTitle = (item.source === 'instagram' || item.source === 'youtube' || item.source === 'vimeo')
+    ? cleanTitleString(item.title || item.filename)
+    : cleanTitleString(item.title);
   const dispFilename = cleanTitleString(item.contentDispositionFilename);
 
   // VDH Mn() priority:
@@ -816,8 +933,8 @@ function getSmartName(item) {
   // 4. Meaningful non-hash sniffed filename
   if (item.customFilename && item.customFilename.trim()) {
     name = item.customFilename.trim();
-  } else if (semanticTitle && !isGeneric(semanticTitle)) {
-    name = semanticTitle;
+  } else if (platformTitle && !isGeneric(platformTitle)) {
+    name = platformTitle;
   } else if (dispFilename && !isGeneric(dispFilename)) {
     name = dispFilename;
   } else if (cleanPageTitle && !isGeneric(cleanPageTitle)) {
@@ -871,7 +988,7 @@ function getSmartName(item) {
       const webmFmt = item.rawAdaptiveFormats.find(f => f.height === ytQuality && f.mimeType?.includes('video/webm'));
       const mp4Fmt = item.rawAdaptiveFormats.find(f => f.height === ytQuality && f.mimeType?.includes('video/mp4'));
       if (webmFmt && !mp4Fmt) {
-        ext = '.webm';
+        ext = '.mkv';
       }
     }
   }
@@ -1047,9 +1164,14 @@ async function handleDownload(item) {
   // Streaming download — delegate to background
   const qualitySelect = document.getElementById(`quality-${item.id}`);
   const qualityIndex = qualitySelect ? parseInt(qualitySelect.value) : 0;
-  const filename = getSmartName(item);
+  const { embedMkv, subIndices, audioIndices } = getMkvMuxOptions(item);
+  let filename = getSmartName(item);
 
-  downloadSubtitles(item, filename);
+  if (!embedMkv) {
+    downloadSubtitles(item, filename);
+  } else {
+    filename = filename.replace(/\.[^.]+$/, '') + '.mkv';
+  }
 
   setCardDownloadStarting(item.id, 'Starting stream download...');
 
@@ -1058,8 +1180,61 @@ async function handleDownload(item) {
     itemId: item.id,
     item,
     downloadType: 'stream',
-    options: { filename, qualityIndex }
+    options: { filename, qualityIndex, embedMkv, subIndices, audioIndices }
   });
+}
+
+function getMkvMuxOptions(item) {
+  const subIndices = [];
+  const subLangs = [];
+  if (Array.isArray(item.subtitles)) {
+    for (let i = 0; i < item.subtitles.length; i++) {
+      const cb = document.getElementById(`sub-${item.id}-${i}`);
+      if (cb?.checked) {
+        subIndices.push(i);
+        const l = item.subtitles[i]?.language;
+        if (l && l !== 'und' && !subLangs.includes(l)) subLangs.push(l);
+      }
+    }
+  }
+  const embedCheckbox = document.getElementById(`embedMkv-${item.id}`);
+  const audioIndices = [];
+  if (Array.isArray(item.audioRenditions) && item.audioRenditions.length > 0) {
+    for (let i = 0; i < item.audioRenditions.length; i++) {
+      const acb = document.getElementById(`audio-${item.id}-${i}`);
+      if (acb?.checked) audioIndices.push(i);
+    }
+    if (audioIndices.length === 0) {
+      const defIdx = Math.max(0, item.audioRenditions.findIndex(a => a.isDefault));
+      audioIndices.push(defIdx);
+    }
+  } else {
+    const audioSelect = document.getElementById(`audio-${item.id}`);
+    const singleAudioIdx = audioSelect ? parseInt(audioSelect.value, 10) : 0;
+    audioIndices.push(!isNaN(singleAudioIdx) ? singleAudioIdx : 0);
+  }
+
+  const allAudio = Boolean(item.audioRenditions?.length > 1 && audioIndices.length === item.audioRenditions.length);
+  const wantsMultiAudio = Boolean(audioIndices.length > 1);
+  const audioIndex = audioIndices[0] || 0;
+
+  const audioLangs = [];
+  let audioTrackId = null;
+  if (Array.isArray(item.audioRenditions) && item.audioRenditions.length > 0) {
+    for (const aIdx of audioIndices) {
+      const r = item.audioRenditions[aIdx];
+      if (r?.language && r.language !== 'und' && !audioLangs.includes(r.language)) {
+        audioLangs.push(r.language);
+      }
+    }
+    if (audioIndices.length === 1) {
+      audioTrackId = item.audioRenditions[audioIndex]?.id || null;
+    }
+  }
+
+  const wantsEmbedSubs = Boolean(embedCheckbox?.checked && subIndices.length > 0);
+  const embedMkv = Boolean(wantsEmbedSubs || wantsMultiAudio);
+  return { embedMkv, wantsEmbedSubs, subIndices, subLangs, audioIndices, audioIndex, audioLangs, audioTrackId, allAudio };
 }
 
 function getSelectedQualityOptions(item) {
@@ -1087,8 +1262,14 @@ function getSelectedQualityOptions(item) {
 
 async function handleYouTubeDownload(item) {
   const ytQuality = getSelectedQualityOptions(item).ytQuality || '1080';
-  const filename = getSmartName(item);
-  downloadSubtitles(item, filename);
+  const { embedMkv, subIndices, subLangs, audioIndices, audioLangs, audioTrackId } = getMkvMuxOptions(item);
+  const audioIndex = audioIndices[0] || 0;
+  let filename = getSmartName(item);
+  if (embedMkv) {
+    filename = filename.replace(/\.[^.]+$/, '') + '.mkv';
+  } else {
+    downloadSubtitles(item, filename);
+  }
   setCardDownloadStarting(item.id, 'Starting YouTube download...');
 
   chrome.runtime.sendMessage({
@@ -1096,13 +1277,18 @@ async function handleYouTubeDownload(item) {
     itemId: item.id,
     item,
     downloadType: 'youtube',
-    options: { filename, ytQuality }
+    options: { filename, ytQuality, embedMkv, subIndices, subLangs, audioIndices, audioIndex, audioLangs, audioTrackId }
   });
 }
 
 async function handleYouTubeMux(item) {
   const ytQuality = getSelectedQualityOptions(item).ytQuality || '1080';
-  const filename = getSmartName(item);
+  const { embedMkv, subIndices, subLangs, audioIndices, audioLangs, audioTrackId } = getMkvMuxOptions(item);
+  const audioIndex = audioIndices[0] || 0;
+  let filename = getSmartName(item);
+  if (embedMkv) {
+    filename = filename.replace(/\.[^.]+$/, '') + '.mkv';
+  }
 
   setCardDownloadStarting(item.id, 'Starting YouTube mux...');
 
@@ -1114,7 +1300,14 @@ async function handleYouTubeMux(item) {
     options: {
       filename,
       ytQuality,
-      forceMux: true
+      forceMux: true,
+      embedMkv,
+      subIndices,
+      subLangs,
+      audioIndices,
+      audioIndex,
+      audioLangs,
+      audioTrackId
     }
   });
 }
@@ -1131,13 +1324,15 @@ async function handleMuxDownload(item) {
   }
 
   const qualitySelect = document.getElementById(`quality-${item.id}`);
-  const audioSelect = document.getElementById(`audio-${item.id}`);
-
   const qualityIndex = qualitySelect ? parseInt(qualitySelect.value) : 0;
-  const audioIndex = audioSelect ? parseInt(audioSelect.value) : 0;
-  const filename = getSmartName(item);
+  const { embedMkv, subIndices, audioIndices, audioIndex } = getMkvMuxOptions(item);
+  let filename = getSmartName(item);
 
-  downloadSubtitles(item, filename);
+  if (!embedMkv) {
+    downloadSubtitles(item, filename);
+  } else {
+    filename = filename.replace(/\.[^.]+$/, '') + '.mkv';
+  }
 
   setCardDownloadStarting(item.id, 'Starting mux download...');
 
@@ -1146,7 +1341,7 @@ async function handleMuxDownload(item) {
     itemId: item.id,
     item,
     downloadType: 'mux',
-    options: { filename, qualityIndex, audioIndex }
+    options: { filename, qualityIndex, audioIndex, embedMkv, subIndices, audioIndices }
   });
 }
 
@@ -1157,9 +1352,8 @@ async function handleAudioOnlyDownload(item) {
   }
 
   const qualitySelect = document.getElementById(`quality-${item.id}`);
-  const audioSelect = document.getElementById(`audio-${item.id}`);
   const qualityIndex = qualitySelect ? parseInt(qualitySelect.value, 10) : 0;
-  const audioIndex = audioSelect ? parseInt(audioSelect.value, 10) : 0;
+  const { audioIndex, audioLangs, audioTrackId } = getMkvMuxOptions(item);
 
   // Strip video resolution tags like "(976p)" from audio-only filename
   const rawName = getSmartName(item)
@@ -1178,7 +1372,9 @@ async function handleAudioOnlyDownload(item) {
       filename,
       audioOnly: true,
       qualityIndex: isNaN(qualityIndex) ? 0 : qualityIndex,
-      audioIndex: isNaN(audioIndex) ? 0 : audioIndex
+      audioIndex,
+      audioLangs,
+      audioTrackId
     }
   });
 }
@@ -1294,8 +1490,16 @@ function formatDuration(seconds) {
 
 function escHtml(s) {
   const d = document.createElement('div');
-  d.textContent = s;
+  d.textContent = s == null ? '' : String(s);
   return d.innerHTML;
+}
+
+function escAttr(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 let toastTimer;
