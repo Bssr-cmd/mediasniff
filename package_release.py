@@ -3,6 +3,7 @@
 MediaSniff Release Packager
 Packages the companion app (Windows and macOS/Linux) and extension into clean zip archives.
 """
+import argparse
 import os
 import time
 import zipfile
@@ -31,7 +32,7 @@ def _write_zip_entry(zf, src_path, arcname, unix_mode=None, force_lf=False):
         zf.write(src_path, arcname)
 
 
-def package_companion_windows():
+def package_companion_windows(bundle_binaries=False):
     zip_name = "mediasniff-companion-windows-x64.zip"
     zip_path = os.path.join(DIST_DIR, zip_name)
 
@@ -40,20 +41,19 @@ def package_companion_windows():
     include_files = [
         "coapp.py",
         "platform_bins.py",
-        "coapp.bat",
         "install.bat",
         "install_coapp.ps1",
         "install_coapp.py",
         "uninstall.bat",
         "uninstall_coapp.ps1",
-        "net.mediasniff.coapp.json",
         "download_ffmpeg.py",
     ]
 
-    for bin_file in ["yt-dlp.exe", "ffmpeg.exe"]:
-        bin_path = os.path.join(COAPP_DIR, bin_file)
-        if os.path.exists(bin_path):
-            include_files.append(bin_file)
+    if bundle_binaries:
+        for bin_file in ["yt-dlp.exe", "ffmpeg.exe"]:
+            bin_path = os.path.join(COAPP_DIR, bin_file)
+            if os.path.exists(bin_path):
+                include_files.append(bin_file)
 
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for fname in include_files:
@@ -65,16 +65,17 @@ def package_companion_windows():
             else:
                 print(f"  - Missing: {fname}")
 
-        py_dir = os.path.join(COAPP_DIR, "python")
-        if os.path.exists(py_dir):
-            print("  + Packaging portable Python runtime...")
-            for root, _, files in os.walk(py_dir):
-                for file in files:
-                    fpath = os.path.join(root, file)
-                    rel_to_coapp = os.path.relpath(fpath, COAPP_DIR)
-                    arcname = os.path.join("mediasniff-companion", rel_to_coapp).replace("\\", "/")
-                    zf.write(fpath, arcname)
-            print("  + Portable Python packaged successfully.")
+        if bundle_binaries:
+            py_dir = os.path.join(COAPP_DIR, "python")
+            if os.path.exists(py_dir):
+                print("  + Packaging portable Python runtime...")
+                for root, _, files in os.walk(py_dir):
+                    for file in files:
+                        fpath = os.path.join(root, file)
+                        rel_to_coapp = os.path.relpath(fpath, COAPP_DIR)
+                        arcname = os.path.join("mediasniff-companion", rel_to_coapp).replace("\\", "/")
+                        zf.write(fpath, arcname)
+                print("  + Portable Python packaged successfully.")
 
     print(f"Package created: {zip_path} ({os.path.getsize(zip_path):,} bytes)")
     return zip_path
@@ -93,7 +94,6 @@ def package_companion_unix():
         ("install.sh", 0o100755, True),
         ("uninstall.sh", 0o100755, True),
         ("download_ffmpeg.py", 0o100755, True),
-        ("net.mediasniff.coapp.json", 0o100644, True),
     ]
 
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -162,10 +162,18 @@ def package_extension():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Package MediaSniff release archives.")
+    parser.add_argument(
+        "--bundle-binaries",
+        action="store_true",
+        help="Include local yt-dlp.exe, ffmpeg.exe, and portable Python in the Windows companion zip.",
+    )
+    args = parser.parse_args()
+
     print("=" * 60)
     print("MediaSniff Release Packaging")
     print("=" * 60)
-    win_zip = package_companion_windows()
+    win_zip = package_companion_windows(bundle_binaries=args.bundle_binaries)
     unix_zip = package_companion_unix()
     ext_zip = package_extension()
     print("\nRelease packages successfully built in /dist:")
