@@ -1,4 +1,4 @@
-name: Build & Publish Android APK
+name: Build & Publish MediaSniff Releases
 
 on:
   workflow_dispatch:
@@ -13,6 +13,7 @@ permissions:
 
 jobs:
   build:
+    name: Build Android APK
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -89,9 +90,9 @@ jobs:
       - name: Prepare Release Filename
         working-directory: .
         run: |
-          TAG_NAME="${GITHUB_REF_NAME:-v1.0.3}"
+          TAG_NAME="${GITHUB_REF_NAME:-v1.0.4}"
           if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
-            TAG_NAME="v1.0.3"
+            TAG_NAME="v1.0.4"
           fi
           mkdir -p release-out
           cp android/app/build/outputs/apk/release/app-arm64-v8a-release.apk "release-out/MediaSniff-${TAG_NAME}-arm64-v8a.apk"
@@ -102,11 +103,45 @@ jobs:
           name: mediasniff-android-arm64-apk
           path: release-out/*.apk
 
+  package_extension:
+    name: Package Extension & Companion
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build extension and companion release archives
+        run: python3 -B package_release.py
+
+      - name: Upload extension and companion artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mediasniff-extension-and-companion
+          path: dist/*.zip
+
+  release:
+    name: Publish GitHub Release
+    needs: [build, package_extension]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-out
+          merge-multiple: true
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.0.3' }}
-          name: "MediaSniff Android ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.0.3' }}"
-          files: release-out/*.apk
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.0.4' }}
+          name: "MediaSniff ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.0.4' }}"
+          files: release-out/*
           generate_release_notes: true

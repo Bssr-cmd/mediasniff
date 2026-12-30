@@ -116,15 +116,38 @@ def package_extension():
 
     print(f"\nBuilding {zip_name}...")
 
-    ignore_dirs = {".git", ".agents", "scratch", "dist", "__pycache__", "coapp", "yt-dlp-repo", "tests"}
-    ignore_files = {"test.html", "test.js", "test_fetch.html", "test_hls.mp4", ".gitignore", ".gitattributes"}
+    ignore_dirs = {
+        ".git",
+        ".github",
+        ".agents",
+        "android",
+        "scratch",
+        "dist",
+        "__pycache__",
+        "coapp",
+        "yt-dlp-repo",
+        "tests",
+    }
+    ignore_files = {
+        "test.html",
+        "test.js",
+        "test_fetch.html",
+        "test_hls.mp4",
+        ".gitignore",
+        ".gitattributes",
+        ".DS_Store",
+        "package_release.py",
+        "ORIGINAL_REQUEST.md",
+        "README.md",
+        "ROUTING.md",
+    }
     ignore_exts = {".pyc", ".log", ".zip", ".exe"}
 
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for root, dirs, files in os.walk(REPO_ROOT):
-            dirs[:] = [d for d in dirs if d not in ignore_dirs]
+            dirs[:] = [d for d in dirs if d not in ignore_dirs and not d.startswith(".")]
             for file in files:
-                if file in ignore_files:
+                if file in ignore_files or file.startswith("."):
                     continue
                 ext = os.path.splitext(file)[1].lower()
                 if ext in ignore_exts:

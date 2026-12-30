@@ -70,15 +70,14 @@ See [android/README.md](android/README.md) for full Android architecture, detail
 
 ### Step 1: Download & Install the Browser Extension (Required on All Systems)
 
-1. **Get MediaSniff:**
-   * **Using Git (recommended):**
+1. **Get the Extension (without downloading the Android source):**
+   * **Download Extension ZIP (recommended):** Open **[Latest GitHub Release](https://github.com/Bssr-cmd/mediasniff/releases/latest)** and download **`mediasniff-chrome-extension.zip`** under **Assets**, then extract it to a folder of your choice.
+     * *Ubuntu Snap Chromium users:* Extract into a non-hidden folder inside your home directory (such as `~/mediasniff` or `~/Downloads/mediasniff`). Snap confinement blocks Chrome from loading unpacked extensions inside dotfiles or outside `$HOME`.
+   * **Or clone with Git (for developers / `coapp` setup):**
      ```bash
      git clone https://github.com/Bssr-cmd/mediasniff.git
      cd mediasniff
      ```
-   * **Or download ZIP from GitHub:** Click **Code → Download ZIP** and extract it.
-     * *Ubuntu Snap Chromium users:* Extract into a non-hidden folder inside your home directory (such as `~/mediasniff` or `~/Downloads/mediasniff`). Snap confinement blocks Chrome from loading unpacked extensions inside dotfiles or outside `$HOME`.
-   * **Or use pre-built release archives in `dist/`:** Extract `dist/mediasniff-chrome-extension.zip` to a folder of your choice.
 2. **Open your Chromium extensions page:**
    * Chrome / Chromium: `chrome://extensions/`
    * Microsoft Edge: `edge://extensions/`
