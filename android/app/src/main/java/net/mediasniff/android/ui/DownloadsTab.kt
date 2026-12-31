@@ -3,6 +3,7 @@ package net.mediasniff.android.ui
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.compose.animation.core.animateFloatAsState
@@ -513,7 +514,7 @@ private fun DownloadCard(
             ) {
                 val context = LocalContext.current
                 val mediaMeta by produceState<Pair<Bitmap?, Long>>(initialValue = null to task.durationSec, task.outputUri, task.thumbnailUrl, task.durationSec, task.status) {
-                    val needThumb = task.thumbnailUrl.isNullOrBlank() && !task.isAudioOnly
+                    val needThumb = task.thumbnailUrl.isNullOrBlank()
                     val needDur = task.durationSec <= 0L
                     if ((needThumb || needDur) && task.status == DownloadStatus.COMPLETED && !task.outputUri.isNullOrBlank()) {
                         value = withContext(Dispatchers.IO) {
@@ -521,8 +522,12 @@ private fun DownloadCard(
                                 val mmr = MediaMetadataRetriever()
                                 mmr.setDataSource(context, Uri.parse(task.outputUri))
                                 val bmp = if (needThumb) {
-                                    mmr.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                                        ?: mmr.frameAtTime
+                                    if (task.isAudioOnly) {
+                                        mmr.embeddedPicture?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                                    } else {
+                                        mmr.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                            ?: mmr.frameAtTime
+                                    }
                                 } else null
                                 val dur = if (needDur) {
                                     (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) / 1000L
@@ -600,6 +605,7 @@ private fun DownloadCard(
                             val size = if (task.fileSizeBytes > 0) " • ${formatFileSize(task.fileSizeBytes)}" else ""
                             val ext = task.filename.substringAfterLast('.', "").uppercase()
                             val extSuffix = if (ext.isNotBlank()) " • $ext" else ""
+                            val folderSuffix = task.folderName?.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -611,7 +617,7 @@ private fun DownloadCard(
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Text(
-                                    text = "Completed$size$extSuffix",
+                                    text = "Completed$size$extSuffix$folderSuffix",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = sniffColors.onSuccessContainer,
                                     maxLines = 1,

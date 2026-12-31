@@ -2,6 +2,12 @@
 
 All notable changes to **MediaSniff** across releases are documented here.
 
+## [v1.0.7] - 2026-12-31
+### Added & Fixed
+- **Audio Cover Art / Thumbnail Embedding**: Audio downloads (`.m4a`, `.mp3`) now automatically embed the song's thumbnail image directly into the audio file metadata (`attached_pic` / ID3v2 APIC cover art) via FFmpeg and display embedded cover art in Downloads.
+- **Playlist Subfolders in Downloads**: Batch playlist downloads save directly into `Downloads/MediaSniff/<Playlist Name>/` (preserving each track's clean title inside its playlist folder) instead of scattering individual files into the root folder.
+- **YouTube Music Background Title Sync**: Fixed background player metadata on YouTube Music showing the playlist name while the artwork updated; now resolves the active track directly from `movie_player.getVideoData()`, scoped player-bar elements, and staggered metadata re-checks on song changes.
+
 ## [v1.0.6] - 2026-12-31
 ### Added
 - **Full On-Device Muxing & Extension-Parity Engine**: Pure-Kotlin MP4/MKV muxer with 2K/4K VP9+Opus MKV embedding, direct audio track download & track selector, V8 JS signature solver (`YtJsSandbox`), BotGuard WebPO, SABR/UMP streaming (`YtSabrDownloader`), and Invidious/Cobalt fallbacks.

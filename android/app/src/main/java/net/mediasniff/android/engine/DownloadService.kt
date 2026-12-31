@@ -32,8 +32,12 @@ import net.mediasniff.android.core.DownloadTask
 import net.mediasniff.android.core.ErrorType
 import net.mediasniff.android.core.Protocol
 import net.mediasniff.android.core.StreamType
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -215,15 +219,38 @@ class DownloadService : Service() {
                 }
                 validateOutputMediaFile(downloadedFile, task.isAudioOnly)
 
+                val finalMediaFile = if (task.isAudioOnly && !task.thumbnailUrl.isNullOrBlank()) {
+                    app.registry.updateTask(task.id, progress = 98f, statusLine = "Embedding song thumbnail...")
+                    val coverFile = downloadArtworkTemp(task.thumbnailUrl, task.headers, workDir)
+                    if (coverFile != null) {
+                        app.onDeviceMuxer.embedAudioArtwork(
+                            audioFile = downloadedFile,
+                            artworkFile = coverFile,
+                            workDir = workDir,
+                            title = task.title,
+                            cancelFlag = cancelFlag
+                        )
+                    } else {
+                        downloadedFile
+                    }
+                } else {
+                    downloadedFile
+                }
+
                 app.registry.updateTask(task.id, progress = 100f, statusLine = "Saving to Downloads...")
-                val finalName = if (downloadedFile.extension.isNotBlank() &&
-                    !task.filename.endsWith(".${downloadedFile.extension}", ignoreCase = true)
+                val finalName = if (finalMediaFile.extension.isNotBlank() &&
+                    !task.filename.endsWith(".${finalMediaFile.extension}", ignoreCase = true)
                 ) {
-                    task.filename.substringBeforeLast('.') + ".${downloadedFile.extension}"
+                    task.filename.substringBeforeLast('.') + ".${finalMediaFile.extension}"
                 } else {
                     task.filename
                 }
-                val saved = MediaStoreSaver.saveToDownloads(applicationContext, downloadedFile, finalName)
+                val saved = MediaStoreSaver.saveToDownloads(
+                    context = applicationContext,
+                    sourceFile = finalMediaFile,
+                    desiredFilename = finalName,
+                    subfolder = task.folderName
+                )
 
                 app.registry.updateTask(
                     jobId = task.id,
@@ -449,6 +476,29 @@ class DownloadService : Service() {
                 app.downloadEngine.executeDownload(task, File(workDir, "ytdlp"), onProgress)
             }
         }
+    }
+
+    private fun downloadArtworkTemp(url: String, headers: Map<String, String>, workDir: File): File? {
+        return runCatching {
+            val artClient = OkHttpClient.Builder()
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder().url(url).apply {
+                headers["User-Agent"]?.let { header("User-Agent", it) }
+                headers["Referer"]?.let { header("Referer", it) }
+            }.build()
+            artClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val bytes = resp.body?.bytes() ?: return@use null
+                if (bytes.size < 512) return@use null
+                File(workDir, "cover_raw.img").apply {
+                    FileOutputStream(this).use { it.write(bytes) }
+                }
+            }
+        }.getOrNull()
     }
 
     /**

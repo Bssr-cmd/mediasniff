@@ -26,7 +26,12 @@ data class SavedFileResult(
 object MediaStoreSaver {
     private const val SUBFOLDER = "MediaSniff"
 
-    fun saveToDownloads(context: Context, sourceFile: File, desiredFilename: String): SavedFileResult {
+    fun saveToDownloads(
+        context: Context,
+        sourceFile: File,
+        desiredFilename: String,
+        subfolder: String? = null
+    ): SavedFileResult {
         val ext = desiredFilename.substringAfterLast('.', sourceFile.extension.ifBlank { "mp4" })
             .lowercase(Locale.US)
         val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
@@ -40,10 +45,15 @@ object MediaStoreSaver {
                 else -> "application/octet-stream"
             }
 
+        val cleanSub = subfolder?.trim()?.takeIf { it.isNotBlank() }?.let {
+            net.mediasniff.android.core.SmartName.sanitizeFolderName(it)
+        }
+        val relSubfolder = if (cleanSub != null) "$SUBFOLDER/$cleanSub" else SUBFOLDER
+
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            saveViaMediaStore(context, sourceFile, desiredFilename, mimeType)
+            saveViaMediaStore(context, sourceFile, desiredFilename, mimeType, relSubfolder)
         } else {
-            saveLegacy(context, sourceFile, desiredFilename, mimeType)
+            saveLegacy(context, sourceFile, desiredFilename, mimeType, relSubfolder)
         }
     }
 
@@ -51,13 +61,14 @@ object MediaStoreSaver {
         context: Context,
         sourceFile: File,
         filename: String,
-        mimeType: String
+        mimeType: String,
+        relSubfolder: String
     ): SavedFileResult {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, filename)
             put(MediaStore.Downloads.MIME_TYPE, mimeType)
-            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$SUBFOLDER")
+            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$relSubfolder")
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
 
@@ -78,7 +89,7 @@ object MediaStoreSaver {
 
             return SavedFileResult(
                 uriString = uri.toString(),
-                displayPath = "Downloads/$SUBFOLDER/$filename",
+                displayPath = "Downloads/$relSubfolder/$filename",
                 sizeBytes = sourceFile.length()
             )
         } catch (e: Exception) {
@@ -92,11 +103,12 @@ object MediaStoreSaver {
         context: Context,
         sourceFile: File,
         filename: String,
-        mimeType: String
+        mimeType: String,
+        relSubfolder: String
     ): SavedFileResult {
         val downloadsDir = File(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-            SUBFOLDER
+            relSubfolder
         ).apply { mkdirs() }
 
         var target = File(downloadsDir, filename)
@@ -115,7 +127,7 @@ object MediaStoreSaver {
         MediaScannerConnection.scanFile(context, arrayOf(target.absolutePath), arrayOf(mimeType), null)
         return SavedFileResult(
             uriString = Uri.fromFile(target).toString(),
-            displayPath = "Downloads/$SUBFOLDER/${target.name}",
+            displayPath = "Downloads/$relSubfolder/${target.name}",
             sizeBytes = target.length()
         )
     }

@@ -303,6 +303,8 @@ class DownloadEngine(
                             addOption("-x")
                             val audioExt = task.filename.substringAfterLast('.', "m4a").lowercase(Locale.US)
                             addOption("--audio-format", if (audioExt in setOf("mp3", "m4a", "opus", "flac")) audioExt else "m4a")
+                            addOption("--add-metadata")
+                            addOption("--embed-thumbnail")
                         } else {
                             val wantsMkv = task.embedMkv || task.selectedAudios.size > 1 || task.selectedSubtitles.isNotEmpty() || task.filename.endsWith(".mkv", ignoreCase = true)
                             val fallbackSel = "bestvideo[height<=${task.targetHeight}]+bestaudio/best[height<=${task.targetHeight}]/best"

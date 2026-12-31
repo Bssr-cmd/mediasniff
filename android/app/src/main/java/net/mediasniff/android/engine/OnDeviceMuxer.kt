@@ -398,6 +398,94 @@ class OnDeviceMuxer(private val context: Context) {
         return outputFile
     }
 
+    /**
+     * Embeds album cover artwork (converted to JPEG if WebP/PNG) into M4A/MP4/MP3/AAC audio files.
+     * Falls back cleanly to the original audio file if container artwork attachment is unsupported.
+     */
+    fun embedAudioArtwork(
+        audioFile: File,
+        artworkFile: File,
+        workDir: File,
+        title: String? = null,
+        cancelFlag: AtomicBoolean? = null
+    ): File {
+        if (!audioFile.exists() || !artworkFile.exists() || artworkFile.length() < 512L) {
+            return audioFile
+        }
+        val ext = audioFile.extension.lowercase(java.util.Locale.US)
+        if (ext !in setOf("mp3", "m4a", "mp4", "aac")) {
+            return audioFile
+        }
+
+        // Convert cover image cleanly to baseline JPEG so Android players & MP4/ID3 muxers accept WebP/PNG thumbs
+        val jpegCover = File(workDir, "cover_norm.jpg")
+        runCatching { jpegCover.delete() }
+        val imgSource = if (runFfmpeg(
+                listOf("-y", "-i", artworkFile.absolutePath, "-vf", "scale='min(720,iw)':-2", "-frames:v", "1", "-q:v", "3", jpegCover.absolutePath),
+                cancelFlag
+            ) && jpegCover.exists() && jpegCover.length() > 512L
+        ) {
+            jpegCover
+        } else {
+            artworkFile
+        }
+
+        val outExt = if (ext == "aac") "m4a" else ext
+        val outFile = File(workDir, "art_embedded.$outExt")
+        val cleanTitle = title?.trim()?.takeIf { it.isNotBlank() }
+
+        val attempts: List<List<String>> = when (outExt) {
+            "mp3" -> listOf(
+                buildList {
+                    addAll(listOf("-y", "-i", audioFile.absolutePath, "-i", imgSource.absolutePath))
+                    addAll(listOf("-map", "0:a:0", "-map", "1:v:0", "-c:a", "copy", "-c:v", "copy"))
+                    addAll(listOf("-id3v2_version", "3", "-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)"))
+                    if (cleanTitle != null) addAll(listOf("-metadata", "title=$cleanTitle"))
+                    add(outFile.absolutePath)
+                },
+                buildList {
+                    addAll(listOf("-y", "-i", audioFile.absolutePath, "-i", imgSource.absolutePath))
+                    addAll(listOf("-map", "0:a:0", "-map", "1:v:0", "-c:a", "copy", "-c:v", "mjpeg"))
+                    addAll(listOf("-id3v2_version", "3", outFile.absolutePath))
+                }
+            )
+            else -> listOf(
+                buildList {
+                    addAll(listOf("-y", "-i", audioFile.absolutePath, "-i", imgSource.absolutePath))
+                    addAll(listOf("-map", "0:a:0", "-map", "1:v:0", "-c:a", "copy", "-c:v", "copy", "-disposition:v:0", "attached_pic"))
+                    if (cleanTitle != null) addAll(listOf("-metadata", "title=$cleanTitle"))
+                    addAll(listOf("-f", "ipod", outFile.absolutePath))
+                },
+                buildList {
+                    addAll(listOf("-y", "-i", audioFile.absolutePath, "-i", imgSource.absolutePath))
+                    addAll(listOf("-map", "0:a:0", "-map", "1:v:0", "-c:a", "copy", "-c:v", "mjpeg", "-disposition:v:0", "attached_pic"))
+                    if (cleanTitle != null) addAll(listOf("-metadata", "title=$cleanTitle"))
+                    addAll(listOf("-f", "mp4", outFile.absolutePath))
+                },
+                buildList {
+                    addAll(listOf("-y", "-i", audioFile.absolutePath, "-i", imgSource.absolutePath))
+                    addAll(listOf("-map", "0:a:0", "-map", "1:v:0", "-c:a", "aac", "-b:a", "192k", "-c:v", "mjpeg", "-disposition:v:0", "attached_pic"))
+                    if (cleanTitle != null) addAll(listOf("-metadata", "title=$cleanTitle"))
+                    addAll(listOf("-f", "mp4", outFile.absolutePath))
+                }
+            )
+        }
+
+        for (args in attempts) {
+            runCatching { outFile.delete() }
+            if (runFfmpeg(args, cancelFlag) && outFile.exists() && outFile.length() > 1024L) {
+                runCatching { jpegCover.delete() }
+                if (audioFile.absolutePath != outFile.absolutePath) {
+                    runCatching { audioFile.delete() }
+                }
+                return outFile
+            }
+        }
+        runCatching { jpegCover.delete() }
+        runCatching { outFile.delete() }
+        return audioFile
+    }
+
     private fun runFfmpeg(args: List<String>, cancelFlag: AtomicBoolean? = null): Boolean {
         val nativeLibDir = context.applicationInfo.nativeLibraryDir
         val ffmpegBin = File(nativeLibDir, "libffmpeg.so")

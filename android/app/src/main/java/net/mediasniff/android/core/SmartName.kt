@@ -219,6 +219,23 @@ object SmartName {
         return stem + normalizedExt
     }
 
+    fun sanitizeFolderName(rawName: String, maxLength: Int = 80): String {
+        val cleaned = stripUnsafeUnicode(rawName)
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .replace("/", " ")
+            .replace("\\", " ")
+            .replace(INVALID_CHARS, "")
+            .replace(Regex("""\.{2,}"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .replace(Regex("""^[.\s]+|[.\s]+$"""), "")
+            .trim()
+        val limited = takeByCodePoints(cleaned.ifBlank { "Playlist" }, maxLength)
+            .replace(Regex("""^[.\s]+|[.\s]+$"""), "")
+            .ifBlank { "Playlist" }
+        return if (RESERVED_NAMES.matches(limited)) "${limited}_dir" else limited
+    }
+
     fun hostname(url: String?): String {
         if (url.isNullOrBlank()) return ""
         return try {

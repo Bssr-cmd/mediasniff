@@ -468,6 +468,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val mode = if (useYtDlp) DownloadActionMode.YTDLP else if (isAudioOnly) DownloadActionMode.AUDIO else DownloadActionMode.SMART
         val engine = if (useYtDlp) DownloadEngineMode.YTDLP else DownloadEngineMode.ON_DEVICE_YOUTUBE
 
+        val playlistFolder = SmartName.sanitizeFolderName(playlist.title)
+
         selectedVideos.forEach { video ->
             val rawName = if (video.channel != null && !video.title.startsWith(video.channel, ignoreCase = true)) {
                 "${video.channel} - ${video.title}"
@@ -491,6 +493,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 useCookies = currentSettings.useWebViewCookies,
                 cookieDomainUrl = playlist.url,
                 thumbnailUrl = video.thumbnailUrl,
+                folderName = playlistFolder,
                 durationSec = video.durationSec
             )
             DownloadService.enqueue(app, task)

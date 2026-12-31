@@ -592,6 +592,9 @@
     } catch (_) {}
   };
 
+  let _msLastMetaVid = '';
+  let _msLastMetaForPrevVid = '';
+
   function _msExtractMediaMeta(target) {
     let title = '';
     let artist = '';
@@ -601,36 +604,66 @@
       const msMeta = (typeof navigator !== 'undefined' && navigator.mediaSession) ? navigator.mediaSession.metadata : null;
       const currentVid = location.href.match(/(?:[?&]v=|\/shorts\/|\/live\/)([a-zA-Z0-9_-]{11})/)?.[1] || '';
       const rawVd = window.ytInitialPlayerResponse?.videoDetails;
-      const ytVd = (!isMusic && rawVd && (!currentVid || rawVd.videoId === currentVid)) ? rawVd : null;
+      const moviePlayer = document.getElementById('movie_player');
+      const playerVd = (moviePlayer && typeof moviePlayer.getVideoData === 'function')
+        ? (() => { try { return moviePlayer.getVideoData(); } catch (_) { return null; } })()
+        : null;
+      const ytVd = (playerVd && playerVd.title && (!currentVid || !playerVd.video_id || playerVd.video_id === currentVid))
+        ? playerVd
+        : ((rawVd && (!currentVid || rawVd.videoId === currentVid)) ? rawVd : null);
 
-      if (isMusic && msMeta) {
-        if (msMeta.title) title = String(msMeta.title).trim();
-        if (msMeta.artist) artist = String(msMeta.artist).trim();
-        if (Array.isArray(msMeta.artwork) && msMeta.artwork.length > 0) {
+      const msTitleRaw = msMeta && msMeta.title ? String(msMeta.title).trim() : '';
+      if (currentVid && _msLastMetaVid && _msLastMetaVid !== currentVid && msTitleRaw) {
+        // Track changed; remember previous MediaSession title briefly so a stale value doesn't win over player data
+        if (!_msLastMetaForPrevVid) _msLastMetaForPrevVid = _msLastSentMetaKey.split('|')[0] || '';
+      }
+      if (currentVid) _msLastMetaVid = currentVid;
+      const msLooksStale = Boolean(_msLastMetaForPrevVid && msTitleRaw && msTitleRaw === _msLastMetaForPrevVid && ytVd?.title && ytVd.title !== msTitleRaw);
+
+      if (isMusic) {
+        // Prefer fresh player-bar / movie_player video data over stale playlist headers or lagging MediaSession
+        const ytmTitleEl = document.querySelector(
+          'ytmusic-player-bar .middle-controls .title, ytmusic-player-bar yt-formatted-string.title, ytmusic-player-page .song-title, #movie_player .ytp-title-link'
+        );
+        const ytmDomTitle = (ytmTitleEl?.textContent || '').trim();
+        const headerTitle = (document.querySelector('ytmusic-detail-header-renderer h2, ytmusic-responsive-header-renderer h1.title')?.textContent || '').trim();
+
+        if (ytVd?.title) {
+          title = String(ytVd.title).trim();
+        } else if (ytmDomTitle && ytmDomTitle !== headerTitle) {
+          title = ytmDomTitle;
+        } else if (msTitleRaw && !msLooksStale && msTitleRaw !== headerTitle) {
+          title = msTitleRaw;
+        } else if (ytmDomTitle) {
+          title = ytmDomTitle;
+        } else if (msTitleRaw) {
+          title = msTitleRaw;
+        }
+
+        if (ytVd?.author) {
+          artist = String(ytVd.author).trim();
+        } else {
+          const ytmArtist = document.querySelector('ytmusic-player-bar .middle-controls .byline a, ytmusic-player-bar .byline a, ytmusic-player-bar .byline')?.textContent;
+          if (ytmArtist && ytmArtist.trim()) artist = ytmArtist.trim().split('•')[0].trim();
+          if (!artist && msMeta?.artist) artist = String(msMeta.artist).trim();
+        }
+
+        if (msMeta && Array.isArray(msMeta.artwork) && msMeta.artwork.length > 0 && !msLooksStale) {
           const sortedArt = msMeta.artwork.slice().filter((a) => a && a.src && String(a.src).startsWith('http'));
           if (sortedArt.length > 0) artworkUrl = String(sortedArt[sortedArt.length - 1].src);
         }
-      }
-
-      if (!title && isMusic) {
-        const ytmTitle = document.querySelector('ytmusic-player-bar .title, .content-info-wrapper .title, ytmusic-player-page .song-title')?.textContent;
-        if (ytmTitle && ytmTitle.trim()) title = ytmTitle.trim();
-      }
-      if (!artist && isMusic) {
-        const ytmArtist = document.querySelector('ytmusic-player-bar .byline a, ytmusic-player-bar .byline, .content-info-wrapper .byline')?.textContent;
-        if (ytmArtist && ytmArtist.trim()) artist = ytmArtist.trim().split('•')[0].trim();
-      }
-      if (!artworkUrl && isMusic) {
-        const ytmImg = document.querySelector('ytmusic-player-bar img.image, .thumbnail-image-wrapper img')?.src;
-        if (ytmImg && ytmImg.startsWith('http') && !ytmImg.startsWith('data:')) artworkUrl = ytmImg;
+        if (!artworkUrl) {
+          const ytmImg = document.querySelector('ytmusic-player-bar img.image, ytmusic-player-bar .thumbnail-image-wrapper img')?.src;
+          if (ytmImg && ytmImg.startsWith('http') && !ytmImg.startsWith('data:')) artworkUrl = ytmImg;
+        }
       }
 
       if (!title && ytVd?.title) title = String(ytVd.title);
       if (!artist && ytVd?.author) artist = String(ytVd.author);
       if (!artworkUrl && currentVid) {
         artworkUrl = 'https://i.ytimg.com/vi/' + currentVid + '/hqdefault.jpg';
-      } else if (!artworkUrl && ytVd?.videoId) {
-        artworkUrl = 'https://i.ytimg.com/vi/' + ytVd.videoId + '/hqdefault.jpg';
+      } else if (!artworkUrl && (ytVd?.videoId || ytVd?.video_id)) {
+        artworkUrl = 'https://i.ytimg.com/vi/' + (ytVd.videoId || ytVd.video_id) + '/hqdefault.jpg';
       }
       if (!title) {
         const domTitle = document.querySelector('h2.slim-video-information-title, ytm-slim-video-information-renderer h2, ytd-watch-metadata h1, #movie_player .ytp-title-link')?.textContent;
@@ -1031,6 +1064,7 @@
         _msEnforceUnmuted(ev.target);
       }
       setTimeout(() => _msReportPlayState(false, true), 120);
+      setTimeout(() => _msReportPlayState(false, true), 550);
     }, true);
     document.addEventListener('playing', (ev) => {
       if (ev && ev.target && (ev.target.tagName === 'VIDEO' || ev.target.tagName === 'AUDIO')) {
@@ -1041,8 +1075,12 @@
         _msSuppressPauseReportUntil = 0;
       }
       setTimeout(() => _msReportPlayState(false, true), 80);
+      setTimeout(() => _msReportPlayState(false, true), 950);
     }, true);
-    document.addEventListener('loadedmetadata', (ev) => _msAutoPlayNextIfPending(ev?.target), true);
+    document.addEventListener('loadedmetadata', (ev) => {
+      _msAutoPlayNextIfPending(ev?.target);
+      setTimeout(() => _msReportPlayState(false, true), 160);
+    }, true);
     document.addEventListener('loadeddata', (ev) => {
       _msEnforceUnmuted(ev?.target);
       _msAutoPlayNextIfPending(ev?.target);
