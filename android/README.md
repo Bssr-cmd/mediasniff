@@ -23,7 +23,7 @@
 ## 📱 Download & Install (APK)
 
 1. Open **[Latest GitHub Releases](https://github.com/Bssr-cmd/mediasniff/releases/latest)** on your Android phone (Android 10 / API 29+, `arm64-v8a`).
-2. Under **Assets**, download **`MediaSniff-v*-arm64-v8a.apk`** (for example, `MediaSniff-v1.0.8-arm64-v8a.apk` — ~56 MB with R8 shrinking enabled).
+2. Under **Assets**, download **`MediaSniff-v*-arm64-v8a.apk`** (for example, `MediaSniff-v1.0.9-arm64-v8a.apk` — ~56 MB with R8 shrinking enabled).
 3. Open the `.apk` file, allow **"Install unknown apps"** once if prompted, and tap **Install**.
 4. Saved files go cleanly into **`Downloads/MediaSniff/`** (and **`Downloads/MediaSniff/<Playlist Name>/`** for playlists) via Android `MediaStore`.
 

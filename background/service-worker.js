@@ -4256,7 +4256,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const directMp4Urls = {};
         for (let idx = 0; idx < variants.length; idx++) {
           const v = variants[idx];
-          if (v.url) {
+          // Only genuine combined progressive MP4s belong in directMp4Urls;
+          // DASH video-only tracks must go through muxing so audio is included.
+          if (v.url && v.isDirect && !v.isDash) {
             directMp4Urls[String(idx)] = v.url;
             if (v.height) {
               directMp4Urls[String(v.height)] = v.url;
@@ -5590,7 +5592,7 @@ async function fetchManifest(url, referer = null, capturedHeaders = null) {
 // ─── Declarative Net Request Header Rules (Session-Scoped) ──────────
 let dnrTaskCounter = 0;
 
-function buildDnrModifyHeaders(referer, capturedHeaders) {
+function buildDnrModifyHeaders(referer, capturedHeaders, allowAuth = true) {
   const map = new Map();
   // Referer and Origin are the core headers needed by CDN segment endpoints;
   // do NOT inject Cookie or arbitrary cross-domain X-* headers onto third-party CDN hosts,
@@ -5607,7 +5609,7 @@ function buildDnrModifyHeaders(referer, capturedHeaders) {
     for (const h of capturedHeaders) {
       const lower = (h.name || '').toLowerCase();
       if (!h.value) continue;
-      if (lower === 'referer' || lower === 'origin' || lower === 'authorization') {
+      if (lower === 'referer' || lower === 'origin' || (allowAuth && lower === 'authorization')) {
         map.set(lower, { header: h.name, operation: 'set', value: String(h.value) });
       }
     }
@@ -5617,38 +5619,73 @@ function buildDnrModifyHeaders(referer, capturedHeaders) {
 
 async function setDownloadHeadersRule(url, referer, extraUrls = [], capturedHeaders = null) {
   if (!chrome.declarativeNetRequest) return;
-  const reqHeaders = buildDnrModifyHeaders(referer, capturedHeaders || getCapturedRequestHeaders(url));
-  if (reqHeaders.length === 0) return;
+  const primaryCaptured = capturedHeaders || getCapturedRequestHeaders(url);
+  const baseHeaders = buildDnrModifyHeaders(referer, primaryCaptured, false);
 
   try {
     dnrTaskCounter++;
     const ruleBase = 1000 + (dnrTaskCounter % 100) * 20;
     const ruleIds = Array.from({ length: 20 }, (_, i) => ruleBase + i);
 
-    const domains = new Set();
-    const addDomain = (u) => {
+    const domainUrls = new Map(); // hostname -> string[] URLs seen for that host
+    const addUrl = (u) => {
       try {
-        if (u) domains.add(new URL(u).hostname);
+        if (!u) return;
+        const host = new URL(u).hostname;
+        if (!host) return;
+        if (!domainUrls.has(host)) domainUrls.set(host, []);
+        domainUrls.get(host).push(u);
       } catch (_) {}
     };
-    addDomain(url);
+    addUrl(url);
     if (Array.isArray(extraUrls)) {
-      extraUrls.forEach(addDomain);
+      extraUrls.forEach(addUrl);
     }
 
-    const allDomainsStr = Array.from(domains).join(' ') + ' ' + (referer || '');
+    const primaryHost = (() => {
+      try { return url ? new URL(url).hostname : null; } catch (_) { return null; }
+    })();
+
+    const allDomainsStr = Array.from(domainUrls.keys()).join(' ') + ' ' + (referer || '');
     if (allDomainsStr.includes('vimeo')) {
-      domains.add('vimeocdn.com');
-      domains.add('akamaized.net');
-      domains.add('vimeo.com');
+      for (const h of ['vimeocdn.com', 'akamaized.net', 'vimeo.com']) {
+        if (!domainUrls.has(h)) domainUrls.set(h, []);
+      }
     }
 
     const rules = [];
     let ruleId = ruleBase;
-    for (const domain of domains) {
+    for (const [domain, urlsForDomain] of domainUrls.entries()) {
       if (ruleId >= ruleBase + 20) break;
-      // Match all extension/fetch requests for this CDN domain without tabIds:-1 restriction,
-      // restoring pre-regression Hotstar/Akamai CDN compatibility.
+
+      // Only send Authorization to hosts that explicitly supplied/captured Authorization;
+      // never forward Authorization cross-origin onto unrelated CDN/extra domains.
+      let hostCaptured = null;
+      if (domain === primaryHost && primaryCaptured?.some(h => (h.name || '').toLowerCase() === 'authorization')) {
+        hostCaptured = primaryCaptured;
+      } else {
+        for (const du of urlsForDomain) {
+          const cap = getCapturedRequestHeaders(du);
+          if (cap && cap.some(h => (h.name || '').toLowerCase() === 'authorization')) {
+            hostCaptured = cap;
+            break;
+          }
+        }
+      }
+      const reqHeaders = hostCaptured
+        ? buildDnrModifyHeaders(referer, hostCaptured, true)
+        : baseHeaders;
+      if (reqHeaders.length === 0) continue;
+
+      const condition = {
+        urlFilter: `||${domain}^`,
+        resourceTypes: ['xmlhttprequest', 'media', 'other']
+      };
+      // Scope strictly to extension contexts (covers offscreen, service worker, and Stream-to-Disk tabs)
+      if (chrome.runtime?.id) {
+        condition.initiatorDomains = [chrome.runtime.id];
+      }
+
       rules.push({
         id: ruleId++,
         priority: 1,
@@ -5656,12 +5693,10 @@ async function setDownloadHeadersRule(url, referer, extraUrls = [], capturedHead
           type: 'modifyHeaders',
           requestHeaders: reqHeaders
         },
-        condition: {
-          urlFilter: `||${domain}^`,
-          resourceTypes: ['xmlhttprequest', 'media', 'other']
-        }
+        condition
       });
     }
+    if (rules.length === 0) return;
 
     if (chrome.declarativeNetRequest.updateSessionRules) {
       await chrome.declarativeNetRequest.updateSessionRules({

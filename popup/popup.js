@@ -1546,15 +1546,24 @@ async function handleDownload(item) {
     return;
   }
 
-  // If HLS/DASH stream has separate audio renditions, we MUST mux it to get audio!
-  if (item.audioRenditions && item.audioRenditions.length > 0 && item.audioRenditions.some(a => a.url || a.uri)) {
+  const hasAudioRenditions = Array.isArray(item.audioRenditions) && item.audioRenditions.some(a =>
+    a && (a.url || a.uri || a.initUrl || (Array.isArray(a.segments) && a.segments.length > 0))
+  );
+
+  // If HLS/DASH/Instagram stream has separate audio renditions, behave like Mux unless a genuine combined progressive MP4 was chosen
+  if (hasAudioRenditions) {
     const qualitySelect = document.getElementById(`quality-${item.id}`);
-    const qualityIndex = qualitySelect ? parseInt(qualitySelect.value) : 0;
-    const variant = item.variants?.[qualityIndex];
+    const qualityIndex = qualitySelect ? parseInt(qualitySelect.value, 10) : 0;
+    const variant = item.variants?.[qualityIndex] || item.variants?.[0];
     const height = variant?.height;
-    if (item.directMp4Urls && height && item.directMp4Urls[height]) {
+    const { embedMkv, subIndices, audioIndices } = getMkvMuxOptions(item);
+    const wantsCustomMux = Boolean(embedMkv || subIndices.length > 0 || audioIndices.length > 1);
+    const isProgressiveDirect = Boolean(variant?.isDirect && !variant?.isDash && variant?.url);
+    const directProgressiveUrl = !variant?.isDash && item.directMp4Urls && height ? item.directMp4Urls[height] : null;
+
+    if (!wantsCustomMux && (isProgressiveDirect || (item.source !== 'instagram' && directProgressiveUrl))) {
       const filename = getSmartName(item);
-      chrome.runtime.sendMessage({ type: 'DOWNLOAD_DIRECT', url: item.directMp4Urls[height], filename });
+      chrome.runtime.sendMessage({ type: 'DOWNLOAD_DIRECT', url: isProgressiveDirect ? variant.url : directProgressiveUrl, filename });
       showToast('Downloading direct MP4...');
       return;
     }
@@ -1562,23 +1571,15 @@ async function handleDownload(item) {
     return;
   }
 
-  // Instagram reels & videos — download highest quality (mux DASH if DASH is max resolution, or direct progressive)
+  // Instagram reels & videos without separate audio renditions — progressive direct or DASH mux fallback
   if (item.source === 'instagram') {
     const qualitySelect = document.getElementById(`quality-${item.id}`);
-    const qualityIndex = qualitySelect ? parseInt(qualitySelect.value) : 0;
+    const qualityIndex = qualitySelect ? parseInt(qualitySelect.value, 10) : 0;
     const selectedVariant = item.variants?.[qualityIndex] || item.variants?.[0];
     const filename = getSmartName(item);
 
-    if (selectedVariant && selectedVariant.isDash && item.audioRenditions && item.audioRenditions.length > 0) {
-      showToast('Downloading & muxing 1080p Instagram Reel...');
-      setCardDownloadStarting(item.id, 'Muxing 1080p Reel...');
-      chrome.runtime.sendMessage({
-        type: 'START_DOWNLOAD',
-        itemId: item.id,
-        item,
-        downloadType: 'mux',
-        options: { filename, qualityIndex, audioIndex: 0 }
-      });
+    if (selectedVariant && selectedVariant.isDash) {
+      await handleMuxDownload(item);
       return;
     }
 

@@ -52,7 +52,7 @@
 | :--- | :--- | :--- |
 | **Form Factor** | Chrome / Edge / Brave / Vivaldi Extension (Popup & native **Side Panel**) | Standalone Sniffer Browser (Kotlin + Jetpack Compose + Chromium WebView) |
 | **In-App YouTube Engine** | Innertube, V8 Sandbox cipher/PO solver, SABR/UMP, Invidious/Piped/Cobalt | `YouTubeInnertubeEngine`, `YtJsSandbox`, `YtSabrDownloader`, Invidious/Cobalt |
-| **Container Muxing** | Pure-JS **4K `.mkv`** (`MKVMuxer`) & **1080p `.mp4`** (`WASMMuxer`), multi-audio, `.vtt`/`.srt` | On-device **4K `.mkv`** & `.mp4` (`OnDeviceMuxer` + bundled FFmpeg), multi-audio, `.vtt` |
+| **Container Muxing** | Pure-JS **4K `.mkv`** (`MKVMuxer`) & **1080p `.mp4`** (`WASMMuxer`), multi-audio, `.vtt`/`.srt` | On-device **4K `.mkv`** & **1080p `.mp4`** (`OnDeviceMuxer` + bundled FFmpeg), multi-audio, `.vtt` |
 | **Large Streams & Playlists** | Dynamic **Playlist** tab (`1×–4×` parallel), **Stream to Disk** (`> 2 GB` via File System Access), `Downloads/<Playlist>/` | **Playlist Batch Queue** (`PlaylistBatchSheet`), `1–4` parallel, **Wi-Fi Only** toggle, `Downloads/MediaSniff/<Playlist>/` |
 | **Audio Tagging** | Cover art + tags in `.m4a`, `.mp3` (`ID3v2.3`), `.ogg`/`.opus`, `.webm` | Cover art + metadata embedded into `.m4a`, `.mp3`, `.opus` via bundled FFmpeg |
 | **Optional `yt-dlp`** | Local Native Messaging companion (`coapp`) when selected | Embedded `youtubedl-android` + `FFmpeg` (with in-app `yt-dlp` updater) |
@@ -131,28 +131,29 @@ MediaSniff runs locally on your device with transparent network behavior:
 * **No MediaSniff-Owned Cloud Backend:** Media sniffing, manifest parsing, standard AES-128 HLS decryption, cipher solving, and muxing run locally in your browser/app (or optional local `coapp`).
 * **Zero First-Party Analytics or Telemetry:** No analytics SDK, tracking pixel, crash reporter, or ad network exists anywhere in the repo.
 * **Third-Party Fallback Disclosure:** Only if all direct YouTube resolution paths fail, fallback resolution queries public `Invidious`, `Piped`, or `Cobalt` instances, which receive your IP and requested YouTube video ID or URL.
-* **Header Sanitization & Zero Cookie Persistence:**
-  * `webRequest.onSendHeaders` only caches `Referer`, `Origin`, and `Authorization` inside a bounded (500-entry, 10-minute TTL) in-memory map (`requestHeadersCache`) for CDN rules.
-  * `Cookie` headers are explicitly excluded by `storeRequestHeaders()` and `buildDnrModifyHeaders()`, and `stripSensitiveMediaFields()` strips captured `requestHeaders` before writing to `chrome.storage` or sending items to popup/sidepanel UI scripts.
-  * Delegated cookies for optional `coapp` / Android `yt-dlp` downloads are written to `0600` temp files and deleted immediately after completion, with sensitive values redacted in `coapp.log`.
+* **Android Update Checks:** The Android app checks `github.com/Bssr-cmd/mediasniff/releases/latest` (periodically via `AppUpdateManager`, plus manual **Update `yt-dlp`**) solely to fetch release updates—no telemetry or user data is sent.
+* **Header Sanitization & Scoped Cookie Handling:**
+  * In the browser extension, `webRequest.onSendHeaders` only caches `Referer`, `Origin`, and `Authorization` inside a bounded (500-entry, 10-minute TTL) in-memory map (`requestHeadersCache`) for extension-initiated (`initiatorDomains`) CDN rules; `Authorization` is only sent to the exact origin that supplied it and is never forwarded cross-origin to third-party CDN hosts.
+  * `Cookie` headers are excluded by `storeRequestHeaders()` and `buildDnrModifyHeaders()`, and `stripSensitiveMediaFields()` strips captured `requestHeaders` before writing to `chrome.storage` or sending items to popup/sidepanel UI scripts.
+  * Delegated cookies for optional `coapp` / Android `yt-dlp` downloads are written to OS-restricted temporary files (`0600` on POSIX, user/app-private temp on Windows and Android) and deleted immediately on completion; Android's WebView maintains ordinary browser session cookies inside its app sandbox (with cloud backup disabled via `allowBackup="false"`).
 * **DRM Policy:** DRM-encrypted streams (`Widevine`, `PlayReady`, `FairPlay`, `SAMPLE-AES`) are detected (`MediaEligibilityDetector`) and refused rather than circumvented.
 
 See [ROUTING.md](ROUTING.md) for the complete routing matrix, error codes, and header isolation rules.
 
 <details>
-<summary><strong>Extension Permissions Explained (<code>manifest.json</code> v1.0.8)</strong></summary>
+<summary><strong>Extension Permissions Explained (<code>manifest.json</code> v1.0.9)</strong></summary>
 
 | Permission | Scope | Why MediaSniff Needs It |
 | :--- | :--- | :--- |
 | `webRequest` + `<all_urls>` | Required | Detects video/audio streams and `.m3u8`/`.mpd` manifests in network traffic and reads non-cookie `Referer`/`Origin`/`Authorization` headers needed by CDNs. |
-| `declarativeNetRequest` | Required | Temporarily applies `Referer`, `Origin`, and `User-Agent` header rules to extension background fetches (`tabIds: [-1]`) so CDN segment requests succeed. |
+| `declarativeNetRequest` | Required | Temporarily applies `Referer`, `Origin`, and same-origin `Authorization` / `User-Agent` rules scoped strictly to extension-initiated fetches (`initiatorDomains` / `tabIds: [-1]`) so CDN requests succeed. |
 | `cookies` | Required | Computes YouTube `SAPISIDHASH` auth headers in-browser and passes ephemeral session cookies on demand when running authenticated native `yt-dlp` jobs. |
 | `offscreen` | Required | Keeps MV3 downloads, segment fetching, and JS/WASM muxing alive after closing the popup. |
 | `downloads` | Required | Saves finished streams into `Downloads/<Playlist>/`, reveals files in Explorer/Finder, and reconciles queue state via `chrome.downloads.onChanged`. |
 | `storage` | Required | Saves preferences, temporary Stream-to-Disk batch config, and local queue/history state. |
 | `scripting` + `activeTab` | Required | Injects page media listeners on demand when rescanning open tabs. |
 | `sidePanel` | Required | Powers the Chrome Side Panel toggle and responsive sidebar view. |
-| `nativeMessaging` | Required | Communicates with the optional local `coapp` host only when selected by the user. |
+| `nativeMessaging` | Required | Declared upfront so optional local `coapp` detection works without a runtime prompt when the user chooses native `yt-dlp` mode. |
 | `tabs` | **Optional** (`optional_permissions`) | Optional extra tab inspection controlled by the Preferences toggle. |
 
 </details>

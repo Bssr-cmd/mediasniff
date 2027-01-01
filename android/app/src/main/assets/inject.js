@@ -383,6 +383,27 @@
         }
       } catch (_) {}
     }, true);
+
+    // Block YouTube desktop right-click menu (Loop/Copy URL/Stats) & HTML5 drag ghost frame on long-press
+    const _msBlockYtPlayerPopupOrDrag = (ev) => {
+      try {
+        if (!location.hostname.includes('youtube.com')) return;
+        const t = ev.target;
+        if (!t || !t.closest) return;
+        if (t.closest('#movie_player, .html5-video-player, ytm-player, video, .html5-video-container, .ytp-iv-video-content, .ytp-contextmenu')) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          ev.stopImmediatePropagation();
+          if (ev.type === 'contextmenu') {
+            document.querySelectorAll('.ytp-contextmenu').forEach((el) => {
+              try { el.remove(); } catch (_) {}
+            });
+          }
+        }
+      } catch (_) {}
+    };
+    document.addEventListener('contextmenu', _msBlockYtPlayerPopupOrDrag, true);
+    document.addEventListener('dragstart', _msBlockYtPlayerPopupOrDrag, true);
   } catch (_) {}
 
   // Ensure YouTube/HTML5 video renders full frame without cropping (NEVER set max-height:100% because .html5-video-container has 0 height!)
@@ -394,6 +415,17 @@
         st.textContent = [
           'video, .html5-main-video, #movie_player video, .html5-video-player video {',
           '  object-fit: contain !important;',
+          '}',
+          '.ytp-contextmenu {',
+          '  display: none !important;',
+          '  pointer-events: none !important;',
+          '}',
+          '#movie_player, #movie_player *, .html5-video-container, .ytp-iv-video-content {',
+          '  -webkit-user-drag: none !important;',
+          '  user-drag: none !important;',
+          '  -webkit-touch-callout: none !important;',
+          '  -webkit-user-select: none !important;',
+          '  user-select: none !important;',
           '}',
           '#movie_player.ms-show-controls .ytp-chrome-bottom,',
           '#movie_player.ms-show-controls .ytp-chrome-top,',
@@ -1472,9 +1504,16 @@
 
   function _msStartViewportLockObserver() {
     try {
-      const target = document.head || document.documentElement;
-      if (!target || target._msVpObserved) return;
-      target._msVpObserved = true;
+      const head = document.head;
+      if (!head) {
+        if (!window._msVpHeadWait && document.documentElement) {
+          window._msVpHeadWait = true;
+          document.addEventListener('DOMContentLoaded', () => _msStartViewportLockObserver(), { once: true });
+        }
+        return;
+      }
+      if (head._msVpObserved) return;
+      head._msVpObserved = true;
       const obs = new MutationObserver(() => {
         if (!window.__msDesktopMode) return;
         const meta = document.querySelector('meta[name="viewport"]');
@@ -1483,7 +1522,7 @@
           _msWriteDesktopViewportOnce();
         }
       });
-      obs.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['content', 'name'] });
+      obs.observe(head, { childList: true, subtree: true, attributes: true, attributeFilter: ['content', 'name'] });
     } catch (_) {}
   }
 

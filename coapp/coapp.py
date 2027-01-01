@@ -34,10 +34,8 @@ if sys.platform == "win32":
 # Windows flag to suppress console window flashing for child processes
 CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
-# Ensure SSL doesn't block downloads due to self-signed certs or enterprise MITM proxies
+# Use standard OS TLS certificate and hostname verification for all companion HTTP downloads
 ctx = ssl.create_default_context()
-ctx.check_hostname = False
-ctx.verify_mode = ssl.CERT_NONE
 
 # Logging helper since we cannot use print() (it would corrupt stdio messaging)
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "coapp.log")

@@ -2,6 +2,17 @@
 
 All notable changes to **MediaSniff** across releases are documented here.
 
+## [v1.0.9] - 2027-01-01
+### Security & Privacy
+- **Native Companion TLS Verification**: Restored full SSL certificate and hostname verification (`ssl.create_default_context()`) in `coapp.py` and `platform_bins.py` when downloading companion tools and media.
+- **Same-Origin Authorization Scoping**: Restricted extension `Authorization` header forwarding in DNR rules strictly to the exact source origin so credentials are never leaked cross-origin to third-party CDNs.
+- **Android Backup Hardening**: Set `android:allowBackup="false"` and excluded root, database, and shared preference domains in `backup_rules.xml`.
+
+### Fixed & Improved
+- **Instagram & Split-Audio Mux Routing**: Clicking the primary `Download` button on Instagram and split-audio streams now automatically routes through the muxing pipeline instead of saving video-only output.
+- **Android YouTube Desktop Touch Fix**: Blocked YouTube desktop's long-press context menu (`.ytp-contextmenu`) and HTML5 drag ghost frame (`dragstart` / `-webkit-user-drag: none`) that froze touch controls, while keeping clean Play/Pause synchronization.
+- **Documentation & Social Preview**: Reorganized Desktop and Android READMEs with demo GIFs, screenshots, standardized 4K MKV / 1080p MP4 capabilities, and complete privacy/permissions disclosures.
+
 ## [v1.0.8] - 2027-01-01
 ### Fixed & Improved (Android)
 - **Fresh Install Startup Crash Fix**: Preserved Apache Commons Compress classes under R8 shrinking so embedded Python and FFmpeg extraction succeeds reliably on fresh installs.
