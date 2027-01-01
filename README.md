@@ -26,11 +26,9 @@
   </p>
 </div>
 
-<!-- MAIN DEMO PLACEHOLDER: Put your extension demo GIF in assets/extension/demo.gif (or paste a GitHub drag-and-drop video/GIF) and uncomment:
 <p align="center">
   <img src="assets/extension/demo.gif" alt="MediaSniff Browser Extension Demo" width="760">
 </p>
--->
 
 ---
 
@@ -82,13 +80,9 @@ Both platforms share the same core philosophy: **resolve and mux media directly 
 * **Multi-Audio, Subtitles & Audio Cover Art:** Choose dubbed audio tracks, download **Audio Only** with cover art + metadata across `.m4a`, `.mp3`, `.ogg`/`.opus`, and `.webm`, or mux multi-audio + captions into `.mkv`.
 * **Light & Dark Mode:** Follows system theme or toggles manually (`System` / `Light` / `Dark`).
 
-<!-- EXTENSION SCREENSHOTS PLACEHOLDER: Put images inside assets/extension/ and uncomment:
-<p align="center">
-  <img src="assets/extension/popup.png" alt="Extension Popup" width="260" />
-  <img src="assets/extension/sidebar.png" alt="Side Panel" width="260" />
-  <img src="assets/extension/playlist.png" alt="Playlist Queue" width="260" />
-</p>
--->
+| Tracks, Multi-Audio & Captions | Downloads Queue & History | Preferences & Parallelism |
+| :---: | :---: | :---: |
+| <img src="assets/extension/tracks-advanced.png" alt="Tracks, Multi-Audio and Captions" width="260" /> | <img src="assets/extension/downloads-history.png" alt="Downloads Queue and History" width="260" /> | <img src="assets/extension/preferences.png" alt="Preferences and Parallel Downloads" width="260" /> |
 
 ### Install the Extension
 
@@ -124,14 +118,9 @@ MediaSniff for Android is a complete, standalone mobile sniffer browser and down
 
 👉 **[Read the full Android guide & build documentation → `android/README.md`](android/README.md)**
 
-<!-- ANDROID SHOWCASE PLACEHOLDER: Place Android screenshots or demo video/GIF inside assets/android/ and uncomment:
-<p align="center">
-  <img src="assets/android/home-browser.png" alt="Android Browser" width="210" />
-  <img src="assets/android/stream-sheet.png" alt="Stream Quality Sheet" width="210" />
-  <img src="assets/android/playlist-batch.png" alt="Android Playlist Queue" width="210" />
-  <img src="assets/android/downloads.png" alt="Android Downloads & Player" width="210" />
-</p>
--->
+| Live Demo (`1×`) | Sniffer Browser | Downloads & Formats | Quality & Engine Settings |
+| :---: | :---: | :---: | :---: |
+| <img src="assets/android/demo.gif" alt="MediaSniff Android Live Demo" width="195" /> | <img src="assets/android/home-browser.jpg" alt="Android Sniffer Start Page" width="195" /> | <img src="assets/android/downloads.jpg" alt="Android Downloads Tab" width="195" /> | <img src="assets/android/settings.jpg" alt="Android Settings" width="195" /> |
 
 ---
 

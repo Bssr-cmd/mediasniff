@@ -14,13 +14,9 @@
   </p>
 </div>
 
-<!-- ANDROID SHOWCASE PLACEHOLDER: Place Android screenshots or demo GIF inside assets/android/ (or paste an uploaded GitHub MP4 video link) and uncomment below:
-<div align="center">
-  <img src="../assets/android/browser-sniffer.png" alt="Android Sniffer Browser" width="240" />
-  <img src="../assets/android/playlist-queue.png" alt="Playlist Batch Queue" width="240" />
-  <img src="../assets/android/downloads-player.png" alt="Downloads & Background Player" width="240" />
-</div>
--->
+| Live Demo (`1×`) | Sniffer Browser | Downloads & Formats | Quality & Engine Settings |
+| :---: | :---: | :---: | :---: |
+| <img src="../assets/android/demo.gif" alt="MediaSniff Android Demo" width="195" /> | <img src="../assets/android/home-browser.jpg" alt="Sniffer Start Page" width="195" /> | <img src="../assets/android/downloads.jpg" alt="Downloads Tab" width="195" /> | <img src="../assets/android/settings.jpg" alt="Settings" width="195" /> |
 
 ---
 
