@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.os.Build
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -60,8 +61,11 @@ class MediaSniffApp : Application() {
                 FFmpeg.getInstance().init(this@MediaSniffApp)
                 registry.markEngineReady(true)
                 preferences.setYtDlpVersion(downloadEngine.currentVersion())
-            } catch (e: Exception) {
-                registry.markEngineReady(false, e.message ?: "Failed to initialize yt-dlp/ffmpeg")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val detail = t.cause?.message ?: t.message ?: "Failed to initialize yt-dlp/ffmpeg"
+                registry.markEngineReady(false, detail)
             }
         }
     }

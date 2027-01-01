@@ -121,6 +121,7 @@ def package_extension():
         ".github",
         ".agents",
         "android",
+        "assets",
         "scratch",
         "dist",
         "__pycache__",

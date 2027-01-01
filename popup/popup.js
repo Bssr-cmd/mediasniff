@@ -8,6 +8,8 @@ console.log('[MediaSniff Popup] Build:', MEDIA_SNIFF_BUILD);
 
 // ─── State ──────────────────────────────────────────────────────────
 let currentTabId = null;
+let currentWindowId = null;
+let isSidePanelContext = false;
 let mediaItems = [];
 let activeDownloads = new Map();
 let pageTitle = '';
@@ -16,16 +18,77 @@ let pageThumbnail = null;
 
 let currentMinSize = 0;
 let currentQualityPref = 'highest';
+let currentParallelPref = 2;
+let detectedPlaylistId = null;
+let detectedPlaylistUrl = null;
+let loadedPlaylist = null;
+let playlistSelectedIds = new Set();
+let playlistBatchState = {
+  mode: 'video', // 'video' | 'audio'
+  height: 1080,
+  audioExt: 'm4a',
+  embedMkv: false,
+  useYtDlp: false
+};
 
 // ─── DOM References ─────────────────────────────────────────────────
 const mediaListEl = document.getElementById('mediaList');
 const emptyStateEl = document.getElementById('emptyState');
 const headerSubtitle = document.getElementById('headerSubtitle');
 const settingsBtn = document.getElementById('settingsBtn');
+const closeSettingsBtn = document.getElementById('closeSettingsBtn');
 const settingsPanel = document.getElementById('settingsPanel');
+const companionStatusPill = document.getElementById('companionStatusPill');
 const clearBtn = document.getElementById('clearBtn');
-const scanBtn = document.getElementById('scanBtn'); // new
+const sidePanelBtn = document.getElementById('sidePanelBtn');
+const scanBtn = document.getElementById('scanBtn');
+const tabMediaBtn = document.getElementById('tabMediaBtn');
+const tabPlaylistBtn = document.getElementById('tabPlaylistBtn');
+const tabDownloadsBtn = document.getElementById('tabDownloadsBtn');
+const playlistDot = document.getElementById('playlistDot');
+const downloadsBadge = document.getElementById('downloadsBadge');
+const mainMediaView = document.getElementById('mainMediaView');
+const emptyTitle = document.getElementById('emptyTitle');
+const emptyDesc = document.getElementById('emptyDesc');
+const emptyPlaylistBtn = document.getElementById('emptyPlaylistBtn');
+const playlistView = document.getElementById('playlistView');
+const playlistMetaBar = document.getElementById('playlistMetaBar');
+const playlistViewTitle = document.getElementById('playlistViewTitle');
+const playlistViewSub = document.getElementById('playlistViewSub');
+const playlistUrlInput = document.getElementById('playlistUrlInput');
+const loadPlaylistBtn = document.getElementById('loadPlaylistBtn');
+const playlistLoading = document.getElementById('playlistLoading');
+const playlistError = document.getElementById('playlistError');
+const playlistLoadedBody = document.getElementById('playlistLoadedBody');
+const playlistFilterInput = document.getElementById('playlistFilterInput');
+const playlistSelectAllBtn = document.getElementById('playlistSelectAllBtn');
+const playlistSelectNoneBtn = document.getElementById('playlistSelectNoneBtn');
+const playlistVideoList = document.getElementById('playlistVideoList');
+const playlistSelCount = document.getElementById('playlistSelCount');
+const playlistFormatPills = document.getElementById('playlistFormatPills');
+const playlistMkvWrap = document.getElementById('playlistMkvWrap');
+const playlistMkvCheck = document.getElementById('playlistMkvCheck');
+const playlistEngineBtn = document.getElementById('playlistEngineBtn');
+const queuePlaylistBtn = document.getElementById('queuePlaylistBtn');
+const streamPlaylistBtn = document.getElementById('streamPlaylistBtn');
+const downloadsView = document.getElementById('downloadsView');
+const downloadsEmpty = document.getElementById('downloadsEmpty');
+const dlPlaylistSection = document.getElementById('dlPlaylistSection');
+const dlHistorySection = document.getElementById('dlHistorySection');
+const clearHistoryBtn = document.getElementById('clearHistoryBtn');
+const downloadHistoryList = document.getElementById('downloadHistoryList');
+const queuePlaylistTitle = document.getElementById('queuePlaylistTitle');
+const queueFolderTag = document.getElementById('queueFolderTag');
+const queuePercentTag = document.getElementById('queuePercentTag');
+const queueOverallFill = document.getElementById('queueOverallFill');
+const queueCountsText = document.getElementById('queueCountsText');
+const retryFailedBatchBtn = document.getElementById('retryFailedBatchBtn');
+const cancelBatchBtn = document.getElementById('cancelBatchBtn');
+const playlistQueueList = document.getElementById('playlistQueueList');
 const toastEl = document.getElementById('toast');
+let currentPopupView = 'media'; // 'media' | 'playlist' | 'downloads'
+let latestBatchSnapshot = null;
+let latestHistoryList = [];
 
 // ─── Icons ──────────────────────────────────────────────────────────
 const ICONS = {
@@ -36,11 +99,65 @@ const ICONS = {
   download: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7,10 12,15 17,10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`,
   copy: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>`,
   mux: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 01-2 2H3m18 0h-3a2 2 0 01-2-2V3m0 18v-3a2 2 0 012-2h3M3 16h3a2 2 0 012 2v3"/></svg>`,
+  playlist: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/><path d="m16 12 5 3-5 3v-6Z"/></svg>`,
   rename: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`
 };
 
+// ─── Side Panel Context & Active Tab Sync ────────────────────────────
+async function detectIsSidePanelContext() {
+  try {
+    if (typeof location !== 'undefined' && new URLSearchParams(location.search).get('view') === 'sidepanel') {
+      return true;
+    }
+  } catch (_) {}
+  try {
+    if (typeof window !== 'undefined' && typeof chrome !== 'undefined' && typeof chrome.extension?.getViews === 'function') {
+      const popupViews = chrome.extension.getViews({ type: 'popup' });
+      if (Array.isArray(popupViews)) {
+        return !popupViews.includes(window);
+      }
+    }
+  } catch (_) {}
+  try {
+    if (typeof window !== 'undefined' && Number(window.innerHeight) > 605) {
+      return true;
+    }
+  } catch (_) {}
+  try {
+    if (chrome.runtime?.getContexts) {
+      const [sidePanels, popups] = await Promise.all([
+        chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'] }),
+        chrome.runtime.getContexts({ contextTypes: ['POPUP'] })
+      ]);
+      if ((sidePanels?.length || 0) > 0 && (popups?.length || 0) === 0) {
+        return true;
+      }
+    }
+  } catch (_) {}
+  return false;
+}
+
 // ─── Init ───────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', async () => {
+  isSidePanelContext = await detectIsSidePanelContext();
+  if (isSidePanelContext) {
+    document.documentElement?.classList?.add('is-sidepanel');
+    document.body?.classList?.add('is-sidepanel');
+    if (sidePanelBtn) {
+      sidePanelBtn.classList.add('active');
+      sidePanelBtn.title = 'Switch back to Popup (turn off Sidebar mode)';
+      sidePanelBtn.setAttribute('aria-label', 'Switch back to Popup');
+    }
+  } else {
+    document.documentElement?.classList?.remove('is-sidepanel');
+    document.body?.classList?.remove('is-sidepanel');
+    if (sidePanelBtn) {
+      sidePanelBtn.classList.remove('active');
+      sidePanelBtn.title = 'Switch to Sidebar mode';
+      sidePanelBtn.setAttribute('aria-label', 'Switch to Sidebar mode');
+    }
+  }
+
   let [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab) {
     const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
@@ -48,19 +165,39 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
   if (tab) {
     currentTabId = tab.id;
+    currentWindowId = tab.windowId ?? null;
     pageTitle = tab.title || '';
     pageUrl = tab.url || '';
+    detectedPlaylistId = extractPlaylistIdFromUrl(pageUrl);
+    detectedPlaylistUrl = detectedPlaylistId ? pageUrl : null;
+    updatePlaylistBannerState();
   }
 
+function applyThemePref(pref = 'system') {
+  const root = document.documentElement;
+  if (!root) return;
+  if (pref === 'dark' || pref === 'light') {
+    root.setAttribute('data-theme', pref);
+  } else {
+    root.removeAttribute('data-theme');
+  }
+}
+
   // Load settings
-  const settings = await chrome.storage.local.get({ minSizeFilter: '0', qualityPref: 'highest' });
+  const settings = await chrome.storage.local.get({ minSizeFilter: '0', qualityPref: 'highest', themePref: 'system', parallelPref: '2' });
   currentMinSize = parseInt(settings.minSizeFilter, 10);
   currentQualityPref = settings.qualityPref;
+  currentParallelPref = Math.max(1, Math.min(4, parseInt(settings.parallelPref, 10) || 2));
+  applyThemePref(settings.themePref);
   
   const minSizeSelect = document.getElementById('minSizeFilter');
   const qualitySelect = document.getElementById('qualityPref');
+  const themeSelect = document.getElementById('themePref');
+  const parallelSelect = document.getElementById('parallelPref');
   if (minSizeSelect) minSizeSelect.value = settings.minSizeFilter;
   if (qualitySelect) qualitySelect.value = settings.qualityPref;
+  if (themeSelect) themeSelect.value = settings.themePref || 'system';
+  if (parallelSelect) parallelSelect.value = String(currentParallelPref);
 
   minSizeSelect?.addEventListener('change', (e) => {
     currentMinSize = parseInt(e.target.value, 10);
@@ -72,6 +209,17 @@ document.addEventListener('DOMContentLoaded', async () => {
     chrome.storage.local.set({ qualityPref: e.target.value });
     renderMediaList();
   });
+  parallelSelect?.addEventListener('change', (e) => {
+    currentParallelPref = Math.max(1, Math.min(4, parseInt(e.target.value, 10) || 2));
+    chrome.storage.local.set({ parallelPref: String(currentParallelPref) });
+    chrome.runtime.sendMessage({ type: 'SET_PLAYLIST_CONCURRENCY', concurrency: currentParallelPref }).catch(() => {});
+    updatePlaylistFormatUI();
+  });
+  themeSelect?.addEventListener('change', (e) => {
+    const pref = e.target.value || 'system';
+    applyThemePref(pref);
+    chrome.storage.local.set({ themePref: pref });
+  });
 
   // Listen for real-time updates from background immediately with debounce
   let mediaUpdateTimer = null;
@@ -81,6 +229,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       mediaUpdateTimer = setTimeout(() => {
         loadMedia();
       }, 300);
+    }
+
+    if (msg.type === 'PLAYLIST_BATCH_PROGRESS' && msg.batch) {
+      renderBatchState(msg.batch);
+      updateDownloadsBadge();
+    }
+
+    if (msg.type === 'DOWNLOAD_STATE_UPDATED' && msg.state) {
+      if (msg.state.batch) renderBatchState(msg.state.batch);
+      if (Array.isArray(msg.state.history)) renderDownloadHistory(msg.state.history);
+      updateDownloadsBadge();
     }
 
     if (msg.type === 'BACKGROUND_DOWNLOAD_PROGRESS') {
@@ -94,6 +253,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         activeDownloads.set(itemId, entry);
         activeDownloads.set(String(itemId), entry);
       }
+
+      updateSingleDownloadRowInPlace(itemId, status, percent, statusLabel, speedLabel);
+      updateDownloadsBadge();
 
       const progressEl = document.getElementById(`progress-${itemId}`);
       const fillEl = document.getElementById(`progressFill-${itemId}`);
@@ -115,6 +277,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         } else if (status === 'failed') {
           showToast(statusLabel || 'Download failed');
           if (msg.errorType === 'STREAM_TOO_LARGE') {
+            const moreBody = document.getElementById(`more-body-${itemId}`);
+            const moreBtn = document.getElementById(`more-btn-${itemId}`);
+            if (moreBody) moreBody.classList.remove('hidden');
+            if (moreBtn) moreBtn.setAttribute('aria-expanded', 'true');
             const s2dBtn = document.getElementById(`streamToDisk-${itemId}`);
             if (s2dBtn) {
               s2dBtn.style.background = 'var(--accent)';
@@ -173,35 +339,27 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   settingsBtn.addEventListener('click', () => {
-    settingsPanel.classList.toggle('open');
+    const isOpen = settingsPanel.classList.toggle('open');
+    settingsBtn.classList.toggle('active', isOpen);
   });
 
-  // Advanced features toggle handling
+  closeSettingsBtn?.addEventListener('click', () => {
+    settingsPanel.classList.remove('open');
+    settingsBtn.classList.remove('active');
+  });
+
+  // Companion & optional tabs permission toggle handling
   const advancedToggle = document.getElementById('advancedToggle');
 
-  // Initialize toggle state based on stored preference and permissions
-  chrome.storage.local.get({ advancedEnabled: false }, async (data) => {
-    const hasPerm = await chrome.permissions.contains({ permissions: ['nativeMessaging', 'tabs'] });
-    if (hasPerm) {
-      if (!data.advancedEnabled) {
-        chrome.storage.local.set({ advancedEnabled: true });
-      }
-      advancedToggle.checked = true;
-    } else {
-      if (data.advancedEnabled) {
-        chrome.storage.local.set({ advancedEnabled: false });
-      }
-      advancedToggle.checked = false;
-    }
+  chrome.storage.local.get({ advancedEnabled: true }, async (data) => {
+    const hasTabsPerm = await chrome.permissions.contains({ permissions: ['tabs'] }).catch(() => false);
+    advancedToggle.checked = Boolean(data.advancedEnabled || hasTabsPerm);
     updateAdvancedUIState();
   });
 
-  // Handle toggle changes
   advancedToggle.addEventListener('change', async () => {
     if (advancedToggle.checked) {
-      const granted = await chrome.permissions.request({
-        permissions: ['nativeMessaging', 'tabs']
-      });
+      const granted = await chrome.permissions.request({ permissions: ['tabs'] }).catch(() => false);
       if (granted) {
         chrome.storage.local.set({ advancedEnabled: true });
       } else {
@@ -209,29 +367,45 @@ document.addEventListener('DOMContentLoaded', async () => {
         chrome.storage.local.set({ advancedEnabled: false });
       }
     } else {
-      await chrome.permissions.remove({ permissions: ['nativeMessaging', 'tabs'] });
+      await chrome.permissions.remove({ permissions: ['tabs'] }).catch(() => {});
       chrome.storage.local.set({ advancedEnabled: false });
     }
     updateAdvancedUIState();
   });
 
-  // Update UI based on permissions and native host availability
   async function updateAdvancedUIState() {
-    const permGranted = await chrome.permissions.contains({ permissions: ['nativeMessaging', 'tabs'] });
+    const permGranted = await chrome.permissions.contains({ permissions: ['tabs'] }).catch(() => false);
     let nativeHostAvailable = false;
-    if (permGranted) {
-      try {
-        // Query native app status through the service worker (the sole native messaging owner)
-        const resp = await chrome.runtime.sendMessage({ type: 'NATIVE_PING' });
-        nativeHostAvailable = resp?.available === true;
-      } catch (e) {
-        nativeHostAvailable = false;
+    try {
+      const resp = await chrome.runtime.sendMessage({ type: 'NATIVE_PING' });
+      nativeHostAvailable = resp?.available === true;
+    } catch (e) {
+      nativeHostAvailable = false;
+    }
+
+    if (companionStatusPill) {
+      companionStatusPill.classList.remove('connected', 'offline', 'disabled');
+      if (nativeHostAvailable) {
+        companionStatusPill.textContent = 'Connected';
+        companionStatusPill.classList.add('connected');
+      } else if (!permGranted && !advancedToggle.checked) {
+        companionStatusPill.textContent = 'Disabled';
+        companionStatusPill.classList.add('disabled');
+      } else {
+        companionStatusPill.textContent = 'Offline';
+        companionStatusPill.classList.add('offline');
       }
     }
-    console.log('Advanced features:', { permGranted, nativeHostAvailable });
   }
 
   clearBtn?.addEventListener('click', async () => {
+    if (currentPopupView === 'downloads') {
+      const resp = await chrome.runtime.sendMessage({ type: 'CLEAR_DOWNLOAD_HISTORY' }).catch(() => null);
+      if (resp?.state?.history) renderDownloadHistory(resp.state.history);
+      updateDownloadsBadge();
+      showToast('Cleared finished download history');
+      return;
+    }
     if (currentTabId) {
       await chrome.runtime.sendMessage({ type: 'CLEAR_MEDIA', tabId: currentTabId });
       mediaItems = [];
@@ -242,11 +416,214 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   scanBtn?.addEventListener('click', () => {
     if (currentTabId) {
+      scanBtn.classList.add('spinning');
+      setTimeout(() => scanBtn.classList.remove('spinning'), 800);
       chrome.tabs.sendMessage(currentTabId, { type: 'SCAN_MEDIA_NOW' }).catch(() => {});
-      showToast('Scanning for media...');
+      showToast('Scanning page for media...');
       setTimeout(loadMedia, 500);
     }
   });
+
+  if (sidePanelBtn && !sidePanelBtn.dataset.wired) {
+    sidePanelBtn.dataset.wired = '1';
+    sidePanelBtn.addEventListener('click', async () => {
+      if (isSidePanelContext) {
+        try {
+          await chrome.storage?.local?.set?.({ uiDisplayMode: 'popup' });
+          await chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: false });
+          await chrome.action?.setPopup?.({ popup: 'popup/popup.html' });
+          await chrome.runtime.sendMessage({ type: 'SET_UI_DISPLAY_MODE', mode: 'popup' }).catch(() => null);
+        } catch (_) {}
+        window.close();
+        return;
+      }
+      if (!chrome.sidePanel?.open) {
+        showToast('Side Panel is not supported in this browser version');
+        return;
+      }
+      try {
+        const openTarget = currentWindowId != null
+          ? { windowId: currentWindowId }
+          : (currentTabId != null ? { tabId: currentTabId } : null);
+        if (!openTarget) {
+          showToast('No active browser window found for Side Panel');
+          return;
+        }
+        // Open sidePanel synchronously inside user gesture, then make toolbar icon exclusive to sidebar
+        const openPromise = chrome.sidePanel.open(openTarget);
+        const modePromise = Promise.all([
+          chrome.storage?.local?.set?.({ uiDisplayMode: 'sidepanel' }),
+          chrome.action?.setPopup?.({ popup: '' }),
+          chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }),
+          chrome.runtime.sendMessage({ type: 'SET_UI_DISPLAY_MODE', mode: 'sidepanel' }).catch(() => null)
+        ]).catch(() => {});
+        await openPromise;
+        await modePromise;
+        window.close();
+      } catch (err) {
+        showToast(err?.message || 'Unable to open Side Panel');
+      }
+    });
+  }
+
+  // Keep Side Panel synced automatically as the user switches tabs or navigates
+  if (isSidePanelContext && !window.__msSidePanelTabsWired) {
+    window.__msSidePanelTabsWired = true;
+    const switchActiveTabContext = (nextTab) => {
+      if (!nextTab?.id) return;
+      currentTabId = nextTab.id;
+      currentWindowId = nextTab.windowId ?? currentWindowId;
+      pageTitle = nextTab.title || '';
+      pageUrl = nextTab.url || '';
+      pageThumbnail = null;
+      detectedPlaylistId = extractPlaylistIdFromUrl(pageUrl);
+      detectedPlaylistUrl = detectedPlaylistId ? pageUrl : null;
+      updatePlaylistBannerState();
+      loadMedia();
+      chrome.runtime.sendMessage({ type: 'GET_THUMBNAIL', tabId: currentTabId }, (resp) => {
+        if (resp?.thumbnail) pageThumbnail = resp.thumbnail;
+      });
+    };
+
+    chrome.tabs?.onActivated?.addListener(async (activeInfo) => {
+      if (currentWindowId != null && activeInfo.windowId !== currentWindowId) return;
+      try {
+        const nextTab = await chrome.tabs.get(activeInfo.tabId);
+        if (nextTab) switchActiveTabContext(nextTab);
+      } catch (_) {}
+    });
+
+    chrome.tabs?.onUpdated?.addListener((tabId, changeInfo, updatedTab) => {
+      if (tabId !== currentTabId) return;
+      if (changeInfo.url || changeInfo.title || changeInfo.status === 'complete') {
+        if (updatedTab?.url) pageUrl = updatedTab.url;
+        if (updatedTab?.title) pageTitle = updatedTab.title;
+        detectedPlaylistId = extractPlaylistIdFromUrl(pageUrl);
+        detectedPlaylistUrl = detectedPlaylistId ? pageUrl : null;
+        updatePlaylistBannerState();
+        if (changeInfo.url || changeInfo.status === 'complete') {
+          loadMedia();
+        }
+      }
+    });
+  }
+
+  // Playlist & 3-Tab Navigation wiring
+  const syncPlaylistFormatDefaults = () => {
+    const prefHeight = parseInt(currentQualityPref, 10);
+    if (!isNaN(prefHeight) && [2160, 1080, 720, 480, 360].includes(prefHeight)) {
+      playlistBatchState.height = prefHeight;
+    } else if (currentQualityPref === 'lowest') {
+      playlistBatchState.height = 360;
+    } else {
+      playlistBatchState.height = 1080;
+    }
+    playlistBatchState.embedMkv = playlistBatchState.height >= 1440;
+    updatePlaylistFormatUI();
+  };
+
+  tabMediaBtn?.addEventListener('click', () => setActivePopupView('media'));
+  tabPlaylistBtn?.addEventListener('click', () => {
+    syncPlaylistFormatDefaults();
+    openPlaylistView(detectedPlaylistUrl || pageUrl);
+  });
+  tabDownloadsBtn?.addEventListener('click', async () => {
+    setActivePopupView('downloads');
+    const dlState = await chrome.runtime.sendMessage({ type: 'GET_DOWNLOAD_STATE' }).catch(() => null);
+    if (dlState) applyFullDownloadState(dlState);
+  });
+
+  emptyPlaylistBtn?.addEventListener('click', () => {
+    syncPlaylistFormatDefaults();
+    openPlaylistView(detectedPlaylistUrl || pageUrl);
+  });
+
+  loadPlaylistBtn?.addEventListener('click', () => {
+    const targetUrl = playlistUrlInput?.value.trim();
+    if (targetUrl) loadPlaylistFromUrl(targetUrl);
+  });
+  playlistUrlInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const targetUrl = playlistUrlInput.value.trim();
+      if (targetUrl) loadPlaylistFromUrl(targetUrl);
+    }
+  });
+  playlistFilterInput?.addEventListener('input', () => renderPlaylistVideos());
+  playlistSelectAllBtn?.addEventListener('click', () => {
+    for (const v of getFilteredPlaylistVideos()) playlistSelectedIds.add(v.videoId);
+    renderPlaylistVideos();
+  });
+  playlistSelectNoneBtn?.addEventListener('click', () => {
+    for (const v of getFilteredPlaylistVideos()) playlistSelectedIds.delete(v.videoId);
+    renderPlaylistVideos();
+  });
+
+  playlistFormatPills?.addEventListener('click', (e) => {
+    const pill = e.target.closest('.pl-pill');
+    if (!pill) return;
+    if (pill.dataset.mode === 'audio') {
+      playlistBatchState.mode = 'audio';
+      playlistBatchState.audioExt = pill.dataset.ext || 'm4a';
+      if (playlistBatchState.audioExt === 'mp3') {
+        playlistBatchState.useYtDlp = true;
+      }
+    } else {
+      playlistBatchState.mode = 'video';
+      playlistBatchState.height = parseInt(pill.dataset.height, 10) || 1080;
+      if (playlistBatchState.height >= 1440) {
+        playlistBatchState.embedMkv = true;
+      }
+    }
+    updatePlaylistFormatUI();
+  });
+
+  playlistMkvCheck?.addEventListener('change', () => {
+    playlistBatchState.embedMkv = Boolean(playlistMkvCheck.checked);
+    updatePlaylistFormatUI();
+  });
+
+  playlistEngineBtn?.addEventListener('click', () => {
+    playlistBatchState.useYtDlp = !playlistBatchState.useYtDlp;
+    updatePlaylistFormatUI();
+  });
+
+  queuePlaylistBtn?.addEventListener('click', handleQueuePlaylistBatch);
+  streamPlaylistBtn?.addEventListener('click', handleStreamPlaylistToDisk);
+
+  clearHistoryBtn?.addEventListener('click', async () => {
+    const resp = await chrome.runtime.sendMessage({ type: 'CLEAR_DOWNLOAD_HISTORY' }).catch(() => null);
+    if (resp?.state) applyFullDownloadState(resp.state);
+    showToast('Cleared finished download history');
+  });
+
+  retryFailedBatchBtn?.addEventListener('click', async () => {
+    const resp = await chrome.runtime.sendMessage({ type: 'RETRY_FAILED_PLAYLIST_ITEMS' }).catch(() => null);
+    if (resp?.batch) {
+      renderBatchState(resp.batch);
+      updateDownloadsBadge();
+    }
+    showToast(resp?.retried ? `Retrying ${resp.retried} item${resp.retried === 1 ? '' : 's'}...` : 'No failed items to retry');
+  });
+
+  cancelBatchBtn?.addEventListener('click', async () => {
+    const resp = await chrome.runtime.sendMessage({ type: 'CANCEL_PLAYLIST_BATCH' }).catch(() => null);
+    if (resp?.batch) {
+      renderBatchState(resp.batch);
+      updateDownloadsBadge();
+    }
+    showToast(latestBatchSnapshot?.active ? 'Playlist batch cancelled' : 'Cleared playlist queue');
+  });
+
+  // Restore full persisted download queue & history on popup open
+  const dlState = await chrome.runtime.sendMessage({ type: 'GET_DOWNLOAD_STATE' }).catch(() => null);
+  if (dlState) {
+    applyFullDownloadState(dlState);
+    const hasActiveWork = Boolean(dlState.batch?.active || (dlState.active && dlState.active.length > 0));
+    if (hasActiveWork) {
+      setActivePopupView('downloads');
+    }
+  }
 });
 
 // ─── Load Media from Background ─────────────────────────────────────
@@ -264,6 +641,9 @@ async function loadMedia() {
       }
     }
     mediaItems = mediaResp?.media || [];
+    detectedPlaylistId = mediaResp?.playlistId || extractPlaylistIdFromUrl(pageUrl);
+    detectedPlaylistUrl = mediaResp?.playlistUrl || (detectedPlaylistId ? pageUrl : null);
+    updatePlaylistBannerState();
     renderMediaList();
   } catch (e) {
     console.warn('[MediaSniff] Failed to load media from background:', e);
@@ -309,6 +689,15 @@ function renderMediaList() {
   if (count === 0 && activeDownloads.size === 0) {
     mediaListEl.innerHTML = '';
     emptyStateEl.classList.add('visible');
+    if (detectedPlaylistId && emptyTitle && emptyDesc && emptyPlaylistBtn) {
+      emptyTitle.textContent = 'YouTube Playlist Ready';
+      emptyDesc.innerHTML = 'Select and batch download videos or audio tracks<br>from this playlist directly.';
+      emptyPlaylistBtn.classList.remove('hidden');
+    } else if (emptyTitle && emptyDesc && emptyPlaylistBtn) {
+      emptyTitle.textContent = 'No media detected';
+      emptyDesc.innerHTML = 'Browse a page with video or audio content.<br>MediaSniff will automatically detect it.';
+      emptyPlaylistBtn.classList.add('hidden');
+    }
     return;
   }
 
@@ -497,10 +886,15 @@ function createMediaCard(item) {
     </div>`;
   }
 
-  // Audio rendition selector (compact side-by-side multi-select chips)
+  // Secondary sections collected into collapsible "Tracks & Advanced" drawer
+  let advancedHtml = '';
+  const moreSummaryParts = [];
+
+  // Audio rendition selector (compact side-by-side multi-select chips -> drawer when multi or advanced)
   if (item.audioRenditions && item.audioRenditions.length > 0) {
+    moreSummaryParts.push(`${item.audioRenditions.length} audio`);
     const defaultAudioIdx = Math.max(0, item.audioRenditions.findIndex(a => a.isDefault));
-    html += `
+    advancedHtml += `
     <div class="audio-section quality-section">
       <div class="section-header-row">
         <div class="quality-label">Audio Tracks (${item.audioRenditions.length})</div>
@@ -543,9 +937,10 @@ function createMediaCard(item) {
     }
   }
 
-  // Subtitle download options — compact side-by-side grid + bulk check/uncheck
+  // Subtitle download options — placed inside collapsible drawer
   if (item.subtitles && item.subtitles.length > 0) {
-    html += `
+    moreSummaryParts.push(`${item.subtitles.length} subs`);
+    advancedHtml += `
     <div class="subtitle-section">
       <div class="section-header-row">
         <div class="quality-label">Captions (${item.subtitles.length})</div>
@@ -573,10 +968,10 @@ function createMediaCard(item) {
     </div>`;
   }
 
-  // Mux section — shown when both video variants and audio renditions exist
+  // Mux section — shown inside drawer when both video variants and audio renditions exist
   if (item.variants && item.variants.length > 0 && item.audioRenditions && item.audioRenditions.length > 0) {
     const defRend = item.audioRenditions.find(a => a.isDefault) || item.audioRenditions[0];
-    html += `
+    advancedHtml += `
     <div class="mux-section">
       <div class="mux-title">${ICONS.mux} Multiplexer</div>
       <div class="mux-description">Combine video + audio tracks into a single file in-browser.</div>
@@ -587,20 +982,15 @@ function createMediaCard(item) {
     </div>`;
   }
 
-  // Action buttons
-  html += `
-    <div class="card-actions">
-      <button class="btn btn-download" id="dl-${item.id}" title="Download">
-        ${ICONS.download} Download
-      </button>
-      ${(item.variants?.length > 0 && item.audioRenditions?.length > 0) || (item.source === 'youtube') ? `
+  const hasMuxBtn = Boolean((item.variants?.length > 0 && item.audioRenditions?.length > 0) || item.source === 'youtube');
+  if (hasMuxBtn) moreSummaryParts.push('Mux');
+  moreSummaryParts.push('Stream', 'yt-dlp');
+
+  advancedHtml += `
+    <div class="card-secondary-actions">
+      ${hasMuxBtn ? `
         <button class="btn btn-mux" id="mux-${item.id}" title="Download & combine video+audio">
           ${ICONS.mux} Mux
-        </button>
-      ` : ''}
-      ${item.type !== 'subtitle' && item.type !== 'audio' ? `
-        <button class="btn btn-secondary" id="audioBtn-${item.id}" title="Download audio only (.m4a)">
-          ${ICONS.audioSmall} Audio
         </button>
       ` : ''}
       <button class="btn btn-secondary" id="streamToDisk-${item.id}" title="Stream to disk using File System API (Saves Memory)">
@@ -610,8 +1000,35 @@ function createMediaCard(item) {
         <span style="font-family:var(--font-mono);font-size:10px;font-weight:600;">yt-dlp</span>
       </button>
       <button class="btn btn-secondary" id="copy-${item.id}" title="Copy URL">
-        ${ICONS.copy}
+        ${ICONS.copy} Copy URL
       </button>
+    </div>`;
+
+  // Primary Action buttons + Progressive Disclosure Drawer
+  html += `
+    <div class="card-actions">
+      <button class="btn btn-download" id="dl-${item.id}" title="Download">
+        ${ICONS.download} Download
+      </button>
+      ${item.type !== 'subtitle' && item.type !== 'audio' ? `
+        <button class="btn btn-secondary" id="audioBtn-${item.id}" title="Download audio only">
+          ${ICONS.audioSmall} Audio
+        </button>
+      ` : ''}
+      ${(item.source === 'youtube' && extractPlaylistIdFromUrl(item.pageUrl || pageUrl)) ? `
+        <button class="btn btn-secondary" id="cardPlaylist-${item.id}" title="Batch download videos from this YouTube playlist">
+          ${ICONS.playlist} Playlist
+        </button>
+      ` : ''}
+    </div>
+    <div class="card-more-wrap">
+      <button type="button" class="card-more-toggle" id="more-btn-${item.id}" aria-expanded="false">
+        <span>Tracks &amp; Advanced ▾</span>
+        <span class="card-more-meta">${escHtml(moreSummaryParts.join(' · '))}</span>
+      </button>
+      <div class="card-more-body hidden" id="more-body-${item.id}">
+        ${advancedHtml}
+      </div>
     </div>
     <div class="progress-container" id="progress-${item.id}">
       <div class="progress-bar-track"><div class="progress-bar-fill" id="progressFill-${item.id}"></div></div>
@@ -625,6 +1042,16 @@ function createMediaCard(item) {
     </div>`;
 
   card.innerHTML = html;
+
+  const moreBtn = card.querySelector(`#more-btn-${item.id}`);
+  const moreBody = card.querySelector(`#more-body-${item.id}`);
+  if (moreBtn && moreBody) {
+    moreBtn.addEventListener('click', () => {
+      const opening = moreBody.classList.contains('hidden');
+      moreBody.classList.toggle('hidden', !opening);
+      moreBtn.setAttribute('aria-expanded', opening ? 'true' : 'false');
+    });
+  }
 
   // Apply qualityPref
   const qualitySelect = card.querySelector(`#quality-${item.id}`) || card.querySelector(`#ytquality-${item.id}`);
@@ -800,6 +1227,14 @@ function createMediaCard(item) {
     navigator.clipboard.writeText(url);
     showToast('URL copied to clipboard');
   });
+
+  // Card Playlist button (when watching a video inside a playlist)
+  const cardPlaylistBtn = card.querySelector(`#cardPlaylist-${item.id}`);
+  if (cardPlaylistBtn) {
+    cardPlaylistBtn.addEventListener('click', () => {
+      openPlaylistView(item.pageUrl || detectedPlaylistUrl || pageUrl);
+    });
+  }
 
   // Native yt-dlp download
   card.querySelector(`#ytdlp-${item.id}`).addEventListener('click', () => {
@@ -1374,7 +1809,8 @@ async function handleAudioOnlyDownload(item) {
       qualityIndex: isNaN(qualityIndex) ? 0 : qualityIndex,
       audioIndex,
       audioLangs,
-      audioTrackId
+      audioTrackId,
+      thumbnailUrl: item.thumbnail || (item.source === 'youtube' && item.youtubeId ? `https://i.ytimg.com/vi/${item.youtubeId}/hqdefault.jpg` : pageThumbnail) || null
     }
   });
 }
@@ -1580,4 +2016,602 @@ function sanitizeFilename(rawName, fallbackExt = '.mp4') {
   }
 
   return `${cleanStem}${ext}`;
+}
+
+// ─── YouTube Playlist Batch Downloader ──────────────────────────────
+function extractPlaylistIdFromUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    if (!host.includes('youtube.com') && !host.includes('youtu.be') && !host.includes('youtube-nocookie.com')) {
+      return null;
+    }
+    const listId = u.searchParams.get('list');
+    if (listId && /^[a-zA-Z0-9_-]{4,}$/.test(listId)) return listId;
+  } catch (_) {}
+  const m = String(rawUrl).match(/[?&]list=([a-zA-Z0-9_-]{4,})/);
+  return m ? m[1] : null;
+}
+
+function updatePlaylistBannerState() {
+  const hasDetected = Boolean(detectedPlaylistId);
+  const showPlaylistTab = Boolean(hasDetected || loadedPlaylist?.videos?.length || currentPopupView === 'playlist');
+  if (tabPlaylistBtn) tabPlaylistBtn.classList.toggle('hidden', !showPlaylistTab);
+  if (playlistDot) playlistDot.classList.toggle('hidden', !hasDetected);
+  if (!showPlaylistTab && currentPopupView === 'playlist') {
+    setActivePopupView('media');
+  }
+}
+
+function setActivePopupView(view) {
+  currentPopupView = view;
+  if (settingsPanel) settingsPanel.classList.remove('open');
+  if (settingsBtn) settingsBtn.classList.remove('active');
+
+  if (tabMediaBtn) tabMediaBtn.classList.toggle('active', view === 'media');
+  if (tabPlaylistBtn) tabPlaylistBtn.classList.toggle('active', view === 'playlist');
+  if (tabDownloadsBtn) tabDownloadsBtn.classList.toggle('active', view === 'downloads');
+
+  if (mainMediaView) mainMediaView.classList.toggle('hidden', view !== 'media');
+  if (playlistView) playlistView.classList.toggle('hidden', view !== 'playlist');
+  if (downloadsView) downloadsView.classList.toggle('hidden', view !== 'downloads');
+}
+
+function openPlaylistView(initialUrl = '') {
+  setActivePopupView('playlist');
+
+  const candidateUrl = extractPlaylistIdFromUrl(initialUrl)
+    ? initialUrl
+    : (detectedPlaylistUrl || '');
+  if (playlistUrlInput && candidateUrl) {
+    playlistUrlInput.value = candidateUrl;
+  }
+
+  const targetListId = extractPlaylistIdFromUrl(candidateUrl);
+  if (targetListId && loadedPlaylist?.playlistId === targetListId && loadedPlaylist.videos?.length > 0) {
+    renderPlaylistLoadedState();
+    return;
+  }
+  if (targetListId) {
+    loadPlaylistFromUrl(candidateUrl);
+  } else {
+    if (playlistMetaBar) playlistMetaBar.classList.add('hidden');
+    if (playlistLoadedBody) playlistLoadedBody.classList.add('hidden');
+    if (playlistError) playlistError.classList.add('hidden');
+  }
+}
+
+function closePlaylistView() {
+  setActivePopupView('media');
+}
+
+async function loadPlaylistFromUrl(url) {
+  if (!extractPlaylistIdFromUrl(url)) {
+    if (playlistError) {
+      playlistError.textContent = 'Enter a valid YouTube playlist URL containing ?list=...';
+      playlistError.classList.remove('hidden');
+    }
+    return;
+  }
+
+  if (playlistError) playlistError.classList.add('hidden');
+  if (playlistLoadedBody) playlistLoadedBody.classList.add('hidden');
+  if (playlistLoading) playlistLoading.classList.remove('hidden');
+  if (loadPlaylistBtn) loadPlaylistBtn.disabled = true;
+
+  try {
+    const resp = await chrome.runtime.sendMessage({
+      type: 'FETCH_PLAYLIST',
+      playlistUrl: url,
+      tabId: currentTabId
+    });
+    if (!resp?.ok || !resp.playlist?.videos?.length) {
+      throw new Error(resp?.error || 'Could not load playlist videos.');
+    }
+    loadedPlaylist = resp.playlist;
+    playlistSelectedIds = new Set(loadedPlaylist.videos.map(v => v.videoId));
+    if (playlistFilterInput) playlistFilterInput.value = '';
+    renderPlaylistLoadedState();
+  } catch (err) {
+    if (playlistError) {
+      playlistError.textContent = err?.message || 'Failed to load playlist.';
+      playlistError.classList.remove('hidden');
+    }
+  } finally {
+    if (playlistLoading) playlistLoading.classList.add('hidden');
+    if (loadPlaylistBtn) loadPlaylistBtn.disabled = false;
+  }
+}
+
+function getFilteredPlaylistVideos() {
+  if (!loadedPlaylist?.videos) return [];
+  const q = (playlistFilterInput?.value || '').trim().toLowerCase();
+  if (!q) return loadedPlaylist.videos;
+  return loadedPlaylist.videos.filter(v =>
+    (v.title && v.title.toLowerCase().includes(q)) ||
+    (v.channel && v.channel.toLowerCase().includes(q))
+  );
+}
+
+function renderPlaylistLoadedState() {
+  if (!loadedPlaylist) return;
+  if (playlistMetaBar) playlistMetaBar.classList.remove('hidden');
+  if (playlistViewTitle) playlistViewTitle.textContent = loadedPlaylist.title || 'YouTube Playlist';
+  renderPlaylistVideos();
+  updatePlaylistFormatUI();
+  if (playlistLoadedBody) playlistLoadedBody.classList.remove('hidden');
+}
+
+function renderPlaylistVideos() {
+  if (!loadedPlaylist || !playlistVideoList) return;
+  const filtered = getFilteredPlaylistVideos();
+  const totalCount = loadedPlaylist.videos.length;
+  const selCount = loadedPlaylist.videos.filter(v => playlistSelectedIds.has(v.videoId)).length;
+
+  if (playlistViewSub) {
+    const authorPrefix = loadedPlaylist.author ? `${loadedPlaylist.author} · ` : '';
+    playlistViewSub.textContent = `${authorPrefix}${selCount} of ${totalCount} selected`;
+  }
+  if (playlistSelCount) {
+    playlistSelCount.textContent = `${selCount} of ${totalCount} selected`;
+  }
+
+  playlistVideoList.innerHTML = '';
+  if (filtered.length === 0) {
+    const emptyDiv = document.createElement('div');
+    emptyDiv.style.cssText = 'padding: 18px; text-align: center; font-size: 11.5px; color: var(--text-muted);';
+    emptyDiv.textContent = 'No matching videos in this playlist.';
+    playlistVideoList.appendChild(emptyDiv);
+  } else {
+    for (const item of filtered) {
+      const row = document.createElement('label');
+      row.className = 'pl-video-row';
+      const checked = playlistSelectedIds.has(item.videoId);
+      const durText = item.durationSec > 0 ? formatDuration(item.durationSec) : '';
+      row.innerHTML = `
+        <input type="checkbox" ${checked ? 'checked' : ''} data-vid="${escAttr(item.videoId)}">
+        <div class="pl-thumb-box">
+          <img src="${escAttr(item.thumbnailUrl || '')}" alt="" loading="lazy">
+          ${durText ? `<span class="pl-dur-tag">${escHtml(durText)}</span>` : ''}
+        </div>
+        <div class="pl-video-meta">
+          <div class="pl-video-title" title="${escAttr(item.title)}">${item.index}. ${escHtml(item.title)}</div>
+          ${item.channel ? `<div class="pl-video-chan">${escHtml(item.channel)}</div>` : ''}
+        </div>
+      `;
+      const cb = row.querySelector('input[type="checkbox"]');
+      cb.addEventListener('change', () => {
+        if (cb.checked) playlistSelectedIds.add(item.videoId);
+        else playlistSelectedIds.delete(item.videoId);
+        const newSel = loadedPlaylist.videos.filter(v => playlistSelectedIds.has(v.videoId)).length;
+        if (playlistSelCount) playlistSelCount.textContent = `${newSel} of ${totalCount} selected`;
+        if (playlistViewSub) {
+          const authorPrefix = loadedPlaylist.author ? `${loadedPlaylist.author} · ` : '';
+          playlistViewSub.textContent = `${authorPrefix}${newSel} of ${totalCount} selected`;
+        }
+        updatePlaylistFormatUI();
+      });
+      playlistVideoList.appendChild(row);
+    }
+  }
+  updatePlaylistFormatUI();
+}
+
+function updatePlaylistFormatUI() {
+  if (playlistFormatPills) {
+    for (const btn of playlistFormatPills.querySelectorAll('.pl-pill')) {
+      const isAudio = btn.dataset.mode === 'audio';
+      const active = isAudio
+        ? (playlistBatchState.mode === 'audio' && btn.dataset.ext === playlistBatchState.audioExt)
+        : (playlistBatchState.mode === 'video' && parseInt(btn.dataset.height, 10) === playlistBatchState.height);
+      btn.classList.toggle('active', active);
+    }
+  }
+  if (playlistMkvWrap) {
+    playlistMkvWrap.classList.toggle('hidden', playlistBatchState.mode === 'audio');
+  }
+  if (playlistMkvCheck) {
+    playlistMkvCheck.checked = Boolean(playlistBatchState.embedMkv);
+  }
+  if (playlistEngineBtn) {
+    playlistEngineBtn.classList.toggle('active', playlistBatchState.useYtDlp);
+    playlistEngineBtn.textContent = playlistBatchState.useYtDlp
+      ? 'Engine: yt-dlp (coapp)'
+      : 'Engine: In-Browser';
+  }
+  if (queuePlaylistBtn) {
+    const selCount = loadedPlaylist?.videos
+      ? loadedPlaylist.videos.filter(v => playlistSelectedIds.has(v.videoId)).length
+      : 0;
+    queuePlaylistBtn.disabled = selCount === 0;
+    if (streamPlaylistBtn) streamPlaylistBtn.disabled = selCount === 0;
+    if (playlistBatchState.mode === 'audio') {
+      queuePlaylistBtn.textContent = `Download ${selCount} (${playlistBatchState.audioExt.toUpperCase()})`;
+    } else {
+      const mkvSuffix = (playlistBatchState.embedMkv || playlistBatchState.height >= 1440) ? ' MKV' : '';
+      queuePlaylistBtn.textContent = `Download ${selCount} (${playlistBatchState.height}p${mkvSuffix})`;
+    }
+  }
+}
+
+async function handleStreamPlaylistToDisk() {
+  if (!loadedPlaylist?.videos?.length) return;
+  const selectedVideos = loadedPlaylist.videos.filter(v => playlistSelectedIds.has(v.videoId));
+  if (selectedVideos.length === 0) {
+    showToast('Select at least one video');
+    return;
+  }
+
+  const batchKey = `pl_s2d_${Date.now()}`;
+  await chrome.storage.local.set({
+    [batchKey]: {
+      playlist: {
+        playlistId: loadedPlaylist.playlistId,
+        url: loadedPlaylist.url,
+        title: loadedPlaylist.title,
+        author: loadedPlaylist.author
+      },
+      selectedVideos,
+      options: {
+        qualityHeight: playlistBatchState.height,
+        isAudioOnly: playlistBatchState.mode === 'audio',
+        audioExt: playlistBatchState.audioExt === 'mp3' ? 'm4a' : playlistBatchState.audioExt,
+        embedMkv: playlistBatchState.embedMkv,
+        concurrency: currentParallelPref
+      }
+    }
+  });
+  const url = chrome.runtime.getURL(`downloader.html?mode=playlist&batchKey=${encodeURIComponent(batchKey)}`);
+  chrome.tabs.create({ url });
+}
+
+async function handleQueuePlaylistBatch() {
+  if (!loadedPlaylist?.videos?.length) return;
+  const selectedVideos = loadedPlaylist.videos.filter(v => playlistSelectedIds.has(v.videoId));
+  if (selectedVideos.length === 0) {
+    showToast('Select at least one video');
+    return;
+  }
+
+  if (playlistBatchState.useYtDlp) {
+    const pingResp = await chrome.runtime.sendMessage({ type: 'NATIVE_PING' }).catch(() => null);
+    if (!pingResp?.available) {
+      showToast('coapp is not connected — switch Engine to In-Browser or install coapp');
+      return;
+    }
+  }
+
+  const resp = await chrome.runtime.sendMessage({
+    type: 'START_PLAYLIST_BATCH',
+    playlist: {
+      playlistId: loadedPlaylist.playlistId,
+      url: loadedPlaylist.url,
+      title: loadedPlaylist.title,
+      author: loadedPlaylist.author
+    },
+    selectedVideos,
+    options: {
+      qualityHeight: playlistBatchState.height,
+      isAudioOnly: playlistBatchState.mode === 'audio',
+      audioExt: playlistBatchState.audioExt,
+      embedMkv: playlistBatchState.embedMkv,
+      useYtDlp: playlistBatchState.useYtDlp,
+      concurrency: currentParallelPref
+    }
+  }).catch(() => null);
+
+  if (resp?.ok) {
+    if (resp.batch) renderBatchState(resp.batch);
+    updateDownloadsBadge();
+    setActivePopupView('downloads');
+    showToast(`Queued ${selectedVideos.length} item${selectedVideos.length === 1 ? '' : 's'} (${currentParallelPref}× parallel)`);
+  } else {
+    showToast(resp?.error || 'Failed to queue playlist batch');
+  }
+}
+
+function applyFullDownloadState(dlState) {
+  if (!dlState) return;
+  if (dlState.batch) renderBatchState(dlState.batch);
+  if (Array.isArray(dlState.history)) renderDownloadHistory(dlState.history);
+  updateDownloadsBadge();
+}
+
+function updateDownloadsBadge() {
+  const batchActive = latestBatchSnapshot?.active ? (latestBatchSnapshot.activeCount || 0) + (latestBatchSnapshot.remaining ? 0 : 0) : 0;
+  const activeBatchCount = latestBatchSnapshot?.active
+    ? Math.max(1, latestBatchSnapshot.activeCount || 0)
+    : 0;
+  const activeHistoryCount = latestHistoryList.filter(h => h.status === 'downloading').length;
+  const activeTotal = activeBatchCount + activeHistoryCount;
+  const totalKnown = (latestBatchSnapshot?.total || 0) + latestHistoryList.length;
+
+  if (downloadsBadge) {
+    if (activeTotal > 0) {
+      downloadsBadge.textContent = String(activeTotal);
+      downloadsBadge.classList.add('is-active');
+      downloadsBadge.classList.remove('hidden');
+    } else if (totalKnown > 0) {
+      downloadsBadge.textContent = String(totalKnown);
+      downloadsBadge.classList.remove('is-active');
+      downloadsBadge.classList.remove('hidden');
+    } else {
+      downloadsBadge.classList.add('hidden');
+    }
+  }
+
+  if (downloadsEmpty) {
+    const isEmpty = (!latestBatchSnapshot || latestBatchSnapshot.total === 0) && latestHistoryList.length === 0;
+    downloadsEmpty.classList.toggle('hidden', !isEmpty);
+  }
+}
+
+function renderBatchState(batch) {
+  latestBatchSnapshot = batch || null;
+  if (!batch || (!batch.active && batch.total === 0)) {
+    if (dlPlaylistSection) dlPlaylistSection.classList.add('hidden');
+    if (playlistQueueList) {
+      playlistQueueList.innerHTML = '';
+      playlistQueueList.dataset.idsSig = '';
+    }
+    updateDownloadsBadge();
+    return;
+  }
+
+  if (dlPlaylistSection) dlPlaylistSection.classList.remove('hidden');
+  if (queuePlaylistTitle) queuePlaylistTitle.textContent = batch.playlistTitle || 'Playlist Downloads';
+  if (queueFolderTag) queueFolderTag.textContent = `📁 Downloads/${batch.playlistFolder || 'YouTube Playlist'}`;
+  if (queuePercentTag) queuePercentTag.textContent = `${batch.overallPercent || 0}%`;
+  if (queueOverallFill) queueOverallFill.style.width = `${batch.overallPercent || 0}%`;
+  if (queueCountsText) {
+    const parts = [`${batch.completed || 0}/${batch.total || 0} saved`];
+    if (batch.activeCount > 0) parts.unshift(`${batch.activeCount} active`);
+    if (batch.failed > 0) parts.push(`${batch.failed} failed`);
+    queueCountsText.textContent = parts.join(' · ');
+  }
+  if (cancelBatchBtn) {
+    cancelBatchBtn.textContent = batch.active ? 'Cancel All' : 'Clear';
+  }
+  if (retryFailedBatchBtn) {
+    const failedCount = batch.failed || 0;
+    retryFailedBatchBtn.classList.toggle('hidden', failedCount === 0);
+    retryFailedBatchBtn.textContent = failedCount > 0 ? `↻ Retry Failed (${failedCount})` : '↻ Retry Failed';
+  }
+
+  if (!playlistQueueList || !Array.isArray(batch.items)) return;
+
+  const idsSig = batch.items.map(i => i.itemId).join('|');
+  if (playlistQueueList.dataset.idsSig !== idsSig) {
+    playlistQueueList.dataset.idsSig = idsSig;
+    playlistQueueList.innerHTML = '';
+    for (const item of batch.items) {
+      const row = document.createElement('div');
+      row.className = 'pl-queue-row';
+      row.id = `plq-row-${item.itemId}`;
+      row.innerHTML = `
+        <div class="pl-queue-top">
+          <div class="pl-thumb-box">
+            <img src="${escAttr(item.thumbnailUrl || '')}" alt="" loading="lazy">
+            ${item.durationSec > 0 ? `<span class="pl-dur-tag">${escHtml(formatDuration(item.durationSec))}</span>` : ''}
+          </div>
+          <div class="pl-queue-meta">
+            <div class="pl-video-title" title="${escAttr(item.title)}">${item.index}. ${escHtml(item.title)}</div>
+            <div class="pl-queue-status-row">
+              <span class="pl-status-badge" id="plq-badge-${escAttr(item.itemId)}"></span>
+              <span class="pl-queue-detail" id="plq-detail-${escAttr(item.itemId)}"></span>
+            </div>
+          </div>
+          <button type="button" class="pl-row-action-btn hidden" id="plq-act-${escAttr(item.itemId)}"></button>
+        </div>
+        <div class="progress-bar-track hidden" id="plq-track-${escAttr(item.itemId)}">
+          <div class="progress-bar-fill" id="plq-fill-${escAttr(item.itemId)}"></div>
+        </div>
+      `;
+      const actBtn = row.querySelector(`#plq-act-${CSS.escape(item.itemId)}`);
+      if (actBtn) {
+        actBtn.addEventListener('click', async () => {
+          const act = actBtn.dataset.act;
+          if (!act) return;
+          if (act === 'folder') {
+            await chrome.runtime.sendMessage({ type: 'SHOW_DOWNLOAD_IN_FOLDER', downloadId: actBtn.dataset.dlId || item.downloadId }).catch(() => null);
+            return;
+          }
+          const msgType = act === 'retry' ? 'RETRY_PLAYLIST_ITEM' : 'CANCEL_PLAYLIST_ITEM';
+          const r = await chrome.runtime.sendMessage({ type: msgType, itemId: item.itemId }).catch(() => null);
+          if (r?.batch) renderBatchState(r.batch);
+        });
+      }
+      playlistQueueList.appendChild(row);
+    }
+  }
+
+  for (const item of batch.items) {
+    const row = document.getElementById(`plq-row-${item.itemId}`);
+    if (!row) continue;
+    row.classList.toggle('is-active', item.status === 'downloading');
+
+    const pct = Math.max(0, Math.min(100, Number(item.percent) || 0));
+    const statusText = item.status === 'complete'
+      ? 'Saved ✓'
+      : item.status === 'failed'
+        ? 'Failed'
+        : item.status === 'cancelled'
+          ? 'Cancelled'
+          : item.status === 'downloading'
+            ? `${pct}%`
+            : 'Queued';
+    const detailText = item.status === 'failed'
+      ? (item.error || item.statusLabel || 'Download failed')
+      : `${item.statusLabel || ''}${item.speedLabel ? ' · ' + item.speedLabel : ''}`;
+
+    const badgeEl = document.getElementById(`plq-badge-${item.itemId}`);
+    const detailEl = document.getElementById(`plq-detail-${item.itemId}`);
+    const trackEl = document.getElementById(`plq-track-${item.itemId}`);
+    const fillEl = document.getElementById(`plq-fill-${item.itemId}`);
+    const actBtn = document.getElementById(`plq-act-${item.itemId}`);
+
+    if (badgeEl) {
+      badgeEl.className = `pl-status-badge ${item.status}`;
+      badgeEl.textContent = statusText;
+    }
+    if (detailEl) {
+      detailEl.textContent = detailText;
+      detailEl.title = detailText;
+    }
+    if (trackEl && fillEl) {
+      trackEl.classList.toggle('hidden', item.status !== 'downloading');
+      fillEl.style.width = `${pct}%`;
+    }
+    if (actBtn) {
+      if (item.status === 'downloading' || item.status === 'queued') {
+        actBtn.className = 'pl-row-action-btn cancel';
+        actBtn.dataset.act = 'cancel';
+        actBtn.textContent = '✕';
+        actBtn.title = 'Cancel item';
+      } else if (item.status === 'failed' || item.status === 'cancelled') {
+        actBtn.className = 'pl-row-action-btn';
+        actBtn.dataset.act = 'retry';
+        actBtn.textContent = '↻ Retry';
+        actBtn.title = 'Retry item';
+      } else if (item.status === 'complete' && item.downloadId) {
+        actBtn.className = 'pl-row-action-btn';
+        actBtn.dataset.act = 'folder';
+        actBtn.dataset.dlId = String(item.downloadId);
+        actBtn.textContent = '📁';
+        actBtn.title = 'Show in folder';
+      } else {
+        actBtn.className = 'pl-row-action-btn hidden';
+        actBtn.dataset.act = '';
+      }
+    }
+  }
+  updateDownloadsBadge();
+}
+
+function renderDownloadHistory(historyList) {
+  latestHistoryList = Array.isArray(historyList) ? historyList : [];
+  if (!dlHistorySection || !downloadHistoryList) return;
+
+  if (latestHistoryList.length === 0) {
+    dlHistorySection.classList.add('hidden');
+    downloadHistoryList.innerHTML = '';
+    downloadHistoryList.dataset.idsSig = '';
+    updateDownloadsBadge();
+    return;
+  }
+
+  dlHistorySection.classList.remove('hidden');
+  const idsSig = latestHistoryList.map(h => h.itemId).join('|');
+  if (downloadHistoryList.dataset.idsSig !== idsSig) {
+    downloadHistoryList.dataset.idsSig = idsSig;
+    downloadHistoryList.innerHTML = '';
+    for (const h of latestHistoryList) {
+      const row = document.createElement('div');
+      row.className = 'pl-queue-row';
+      row.id = `dlh-row-${h.itemId}`;
+      row.innerHTML = `
+        <div class="pl-queue-top">
+          <div class="pl-thumb-box">
+            ${h.thumbnailUrl ? `<img src="${escAttr(h.thumbnailUrl)}" alt="" loading="lazy">` : ''}
+          </div>
+          <div class="pl-queue-meta">
+            <div class="pl-video-title" title="${escAttr(h.filename || h.title)}">${escHtml(h.title || h.filename)}</div>
+            <div class="pl-queue-status-row">
+              <span class="pl-status-badge" id="dlh-badge-${escAttr(h.itemId)}"></span>
+              <span class="pl-queue-detail" id="dlh-detail-${escAttr(h.itemId)}"></span>
+            </div>
+          </div>
+          <button type="button" class="pl-row-action-btn hidden" id="dlh-act-${escAttr(h.itemId)}"></button>
+        </div>
+        <div class="progress-bar-track hidden" id="dlh-track-${escAttr(h.itemId)}">
+          <div class="progress-bar-fill" id="dlh-fill-${escAttr(h.itemId)}"></div>
+        </div>
+      `;
+      const actBtn = row.querySelector(`#dlh-act-${CSS.escape(h.itemId)}`);
+      if (actBtn) {
+        actBtn.addEventListener('click', async () => {
+          const act = actBtn.dataset.act;
+          if (act === 'cancel') {
+            await chrome.runtime.sendMessage({ type: 'CANCEL_DOWNLOAD', itemId: h.itemId }).catch(() => null);
+          } else if (act === 'retry') {
+            await chrome.runtime.sendMessage({ type: 'RETRY_HISTORY_ITEM', itemId: h.itemId }).catch(() => null);
+          } else if (act === 'folder') {
+            await chrome.runtime.sendMessage({ type: 'SHOW_DOWNLOAD_IN_FOLDER', downloadId: actBtn.dataset.dlId || h.downloadId }).catch(() => null);
+          }
+        });
+      }
+      downloadHistoryList.appendChild(row);
+    }
+  }
+
+  for (const h of latestHistoryList) {
+    updateSingleDownloadRowInPlace(h.itemId, h.status, h.percent, h.statusLabel, h.speedLabel, h);
+  }
+  updateDownloadsBadge();
+}
+
+function updateSingleDownloadRowInPlace(itemId, status, percent, statusLabel, speedLabel, itemMeta = null) {
+  const meta = itemMeta || latestHistoryList.find(x => x.itemId === itemId);
+  if (meta && !itemMeta) {
+    meta.status = status;
+    meta.percent = percent;
+    meta.statusLabel = statusLabel;
+    meta.speedLabel = speedLabel;
+  }
+
+  const row = document.getElementById(`dlh-row-${itemId}`);
+  if (!row) return;
+  row.classList.toggle('is-active', status === 'downloading');
+
+  const pct = Math.max(0, Math.min(100, Number(percent) || 0));
+  const statusText = status === 'complete'
+    ? 'Saved ✓'
+    : status === 'failed'
+      ? 'Failed'
+      : status === 'cancelled'
+        ? 'Cancelled'
+        : `${pct}%`;
+  const detailText = `${statusLabel || ''}${speedLabel ? ' · ' + speedLabel : ''}`;
+
+  const badgeEl = document.getElementById(`dlh-badge-${itemId}`);
+  const detailEl = document.getElementById(`dlh-detail-${itemId}`);
+  const trackEl = document.getElementById(`dlh-track-${itemId}`);
+  const fillEl = document.getElementById(`dlh-fill-${itemId}`);
+  const actBtn = document.getElementById(`dlh-act-${itemId}`);
+
+  if (badgeEl) {
+    badgeEl.className = `pl-status-badge ${status}`;
+    badgeEl.textContent = statusText;
+  }
+  if (detailEl) {
+    detailEl.textContent = detailText;
+    detailEl.title = detailText;
+  }
+  if (trackEl && fillEl) {
+    trackEl.classList.toggle('hidden', status !== 'downloading');
+    fillEl.style.width = `${pct}%`;
+  }
+  if (actBtn) {
+    if (status === 'downloading') {
+      actBtn.className = 'pl-row-action-btn cancel';
+      actBtn.dataset.act = 'cancel';
+      actBtn.textContent = '✕';
+      actBtn.title = 'Cancel download';
+    } else if ((status === 'failed' || status === 'cancelled') && meta?.canRetry !== false) {
+      actBtn.className = 'pl-row-action-btn';
+      actBtn.dataset.act = 'retry';
+      actBtn.textContent = '↻ Retry';
+      actBtn.title = 'Retry download';
+    } else if (status === 'complete' && meta?.downloadId) {
+      actBtn.className = 'pl-row-action-btn';
+      actBtn.dataset.act = 'folder';
+      actBtn.dataset.dlId = String(meta.downloadId);
+      actBtn.textContent = '📁';
+      actBtn.title = 'Show in folder';
+    } else {
+      actBtn.className = 'pl-row-action-btn hidden';
+      actBtn.dataset.act = '';
+    }
+  }
 }

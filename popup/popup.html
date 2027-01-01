@@ -25,30 +25,57 @@
       </div>
     </div>
     <div class="header-actions">
-      <button class="icon-btn" id="scanBtn" title="Force Scan" aria-label="Force scan">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12a10 10 0 1 0 10-10v0"/><path d="M12 2v4"/><path d="M12 8a4 4 0 1 0 4 4"/></svg>
-      </button>
-      <button class="icon-btn" id="clearBtn" title="Clear all" aria-label="Clear detected media">
+      <button class="icon-btn" id="sidePanelBtn" title="Open in Side Panel" aria-label="Open in Side Panel">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <polyline points="3,6 5,6 21,6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/>
+          <rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/>
         </svg>
       </button>
-      <button class="icon-btn" id="settingsBtn" title="Settings" aria-label="Settings">
+      <button class="icon-btn" id="scanBtn" title="Rescan page for media" aria-label="Rescan page for media">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="12" cy="12" r="3"/><path d="M12 1v2m0 18v2M4.22 4.22l1.42 1.42m12.72 12.72l1.42 1.42M1 12h2m18 0h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/>
+          <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+        </svg>
+      </button>
+      <button class="icon-btn" id="clearBtn" title="Clear detected media list" aria-label="Clear detected media list">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/>
+        </svg>
+      </button>
+      <button class="icon-btn" id="settingsBtn" title="Preferences &amp; Settings" aria-label="Preferences and settings">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>
         </svg>
       </button>
     </div>
   </header>
 
-  <!-- Filter / Search Bar (Clean) -->
-  <div class="filter-bar" id="filterBar" style="display: none;">
-  </div>
+  <!-- Clean Dynamic Navigation Bar (Playlist tab appears when detected) -->
+  <nav class="nav-tabs" id="navTabs" aria-label="Popup views">
+    <button type="button" class="nav-tab active" id="tabMediaBtn">Media</button>
+    <button type="button" class="nav-tab hidden" id="tabPlaylistBtn">
+      <span>Playlist</span>
+      <span class="tab-dot hidden" id="playlistDot"></span>
+    </button>
+    <button type="button" class="nav-tab" id="tabDownloadsBtn">
+      <span>Downloads</span>
+      <span class="tab-count hidden" id="downloadsBadge">0</span>
+    </button>
+  </nav>
 
-  <!-- Settings Panel -->
-  <div class="settings-panel" id="settingsPanel">
+  <!-- Settings / Preferences Panel -->
+  <section class="settings-panel" id="settingsPanel" aria-label="Preferences">
+    <div class="settings-header">
+      <div>
+        <div class="settings-title">Preferences</div>
+        <div class="settings-subtitle">Filter &amp; download defaults</div>
+      </div>
+      <button type="button" class="settings-close-btn" id="closeSettingsBtn" title="Close preferences" aria-label="Close preferences">✕</button>
+    </div>
+
     <div class="setting-row">
-      <label class="setting-label" for="minSizeFilter">Min file size</label>
+      <div class="setting-info">
+        <label class="setting-label" for="minSizeFilter">Minimum file size</label>
+        <div class="setting-desc">Hide small clips &amp; preview fragments</div>
+      </div>
       <select class="setting-select" id="minSizeFilter">
         <option value="0">No minimum</option>
         <option value="50000">50 KB</option>
@@ -57,42 +84,194 @@
         <option value="5000000">5 MB</option>
       </select>
     </div>
+
     <div class="setting-row">
-      <label class="setting-label" for="qualityPref">Preferred quality</label>
+      <div class="setting-info">
+        <label class="setting-label" for="qualityPref">Default video quality</label>
+        <div class="setting-desc">Pre-selected resolution on video cards</div>
+      </div>
       <select class="setting-select" id="qualityPref">
-        <option value="highest">Highest</option>
+        <option value="highest">Highest available</option>
+        <option value="2160p">2160p (4K)</option>
+        <option value="1440p">1440p (2K)</option>
         <option value="1080p">1080p</option>
         <option value="720p">720p</option>
+        <option value="480p">480p</option>
         <option value="lowest">Lowest</option>
       </select>
     </div>
+
     <div class="setting-row">
-      <label class="setting-label" for="advancedToggle">Enable advanced features</label>
-      <input type="checkbox" id="advancedToggle" class="setting-checkbox" />
+      <div class="setting-info">
+        <label class="setting-label" for="parallelPref">Parallel downloads</label>
+        <div class="setting-desc">Simultaneous playlist &amp; Stream-to-Disk tasks</div>
+      </div>
+      <select class="setting-select" id="parallelPref">
+        <option value="1">1× (Sequential)</option>
+        <option value="2">2× (Default)</option>
+        <option value="3">3×</option>
+        <option value="4">4×</option>
+      </select>
+    </div>
+
+    <div class="setting-row">
+      <div class="setting-info">
+        <label class="setting-label" for="themePref">Appearance</label>
+        <div class="setting-desc">Color theme for popup interface</div>
+      </div>
+      <select class="setting-select" id="themePref">
+        <option value="system">System (Auto)</option>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </select>
+    </div>
+
+    <div class="setting-row">
+      <div class="setting-info">
+        <div class="setting-label-row">
+          <label class="setting-label" for="advancedToggle">Native Companion &amp; Tab Access</label>
+          <span class="status-pill" id="companionStatusPill">Checking...</span>
+        </div>
+        <div class="setting-desc">Enable optional <code>tabs</code> access for <code>coapp</code> (<code>yt-dlp</code> + <code>ffmpeg</code>)</div>
+      </div>
+      <label class="toggle-switch" title="Toggle optional tabs permission &amp; native companion access">
+        <input type="checkbox" id="advancedToggle" class="setting-checkbox" />
+        <span class="toggle-slider"></span>
+      </label>
+    </div>
+  </section>
+
+  <!-- Tab 1: Page Media View -->
+  <div id="mainMediaView" class="main-media-view">
+    <main class="media-list" id="mediaList"></main>
+
+    <div class="empty-state" id="emptyState">
+      <div class="empty-icon">
+        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-muted);"><polygon points="23 7 16 12 23 17 23 7"></polygon><rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect></svg>
+      </div>
+      <p class="empty-title" id="emptyTitle">No media detected</p>
+      <p class="empty-desc" id="emptyDesc">Browse a page with video or audio content.<br>MediaSniff will automatically detect it.</p>
+      <button type="button" class="btn btn-download hidden" id="emptyPlaylistBtn" style="margin-bottom: 12px; width: auto; padding: 0 16px;">Open Playlist Batch Downloader</button>
+      <div class="empty-hint">Try playing the video or clicking Rescan above.</div>
     </div>
   </div>
 
-  <!-- Media List -->
-  <main class="media-list" id="mediaList">
-    <!-- Media cards rendered by JS -->
-  </main>
-
-  <!-- Empty State -->
-  <div class="empty-state" id="emptyState">
-    <div class="empty-icon">
-      <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-muted);"><polygon points="23 7 16 12 23 17 23 7"></polygon><rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect></svg>
+  <!-- Tab 2: Playlist Batch Picker View -->
+  <section class="playlist-view hidden" id="playlistView" aria-label="Playlist Batch Downloader">
+    <div class="playlist-url-bar">
+      <input type="text" class="playlist-input" id="playlistUrlInput" placeholder="https://www.youtube.com/playlist?list=..." />
+      <button type="button" class="btn btn-secondary" id="loadPlaylistBtn">Load</button>
     </div>
-    <p class="empty-title">No media detected</p>
-    <p class="empty-desc">Browse a page with video or audio content.<br>MediaSniff will automatically detect it.</p>
-    <div class="empty-hint">Try refreshing the page (Ctrl+Shift+R) to re-detect media.</div>
-  </div>
+
+    <div class="playlist-view-meta-bar hidden" id="playlistMetaBar">
+      <div class="playlist-view-title" id="playlistViewTitle">YouTube Playlist</div>
+      <div class="playlist-view-sub" id="playlistViewSub">0 selected</div>
+    </div>
+
+    <div class="playlist-loading hidden" id="playlistLoading">
+      <div class="spinner"></div>
+      <span>Loading playlist videos...</span>
+    </div>
+
+    <div class="playlist-error hidden" id="playlistError"></div>
+
+    <div class="playlist-loaded-body hidden" id="playlistLoadedBody">
+      <div class="playlist-filter-row">
+        <input type="text" class="playlist-input" id="playlistFilterInput" placeholder="Filter playlist videos..." />
+        <button type="button" class="btn-mini-toggle" id="playlistSelectAllBtn" title="Select all visible videos">All</button>
+        <button type="button" class="btn-mini-toggle" id="playlistSelectNoneBtn" title="Unselect all visible videos">None</button>
+      </div>
+
+      <div class="playlist-video-list" id="playlistVideoList"></div>
+
+      <div class="playlist-format-box">
+        <div class="playlist-format-header">
+          <span>Batch Format</span>
+          <span class="playlist-sel-count" id="playlistSelCount">0 selected</span>
+        </div>
+        <div class="playlist-pill-row" id="playlistFormatPills">
+          <button type="button" class="pl-pill" data-mode="video" data-height="2160">4K</button>
+          <button type="button" class="pl-pill active" data-mode="video" data-height="1080">1080p</button>
+          <button type="button" class="pl-pill" data-mode="video" data-height="720">720p</button>
+          <button type="button" class="pl-pill" data-mode="video" data-height="480">480p</button>
+          <button type="button" class="pl-pill" data-mode="video" data-height="360">360p</button>
+          <button type="button" class="pl-pill" data-mode="audio" data-ext="m4a">Audio (M4A)</button>
+          <button type="button" class="pl-pill" data-mode="audio" data-ext="mp3" title="Requires coapp yt-dlp">Audio (MP3)</button>
+        </div>
+
+        <div class="playlist-options-row">
+          <label class="pl-mkv-wrap" id="playlistMkvWrap" title="Mux video + audio into Matroska .mkv">
+            <input type="checkbox" id="playlistMkvCheck" />
+            <span>MKV</span>
+          </label>
+          <button type="button" class="pl-pill pl-engine-pill" id="playlistEngineBtn" title="Switch between In-Browser engine and Native yt-dlp (coapp)">
+            Engine: In-Browser
+          </button>
+        </div>
+      </div>
+
+      <div class="playlist-cta-row">
+        <button type="button" class="btn btn-download playlist-queue-btn" id="queuePlaylistBtn" title="Download 2 videos at a time automatically into Downloads/Playlist folder (no folder prompt)">
+          Download (2×)
+        </button>
+        <button type="button" class="btn btn-secondary playlist-s2d-btn" id="streamPlaylistBtn" title="For large >2 GB 4K streams — opens a tab to pick a subfolder for direct disk streaming">
+          Stream to Disk
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 3: Unified Downloads Queue & History Manager -->
+  <section class="downloads-view hidden" id="downloadsView" aria-label="Downloads Queue and History">
+    <!-- Empty State -->
+    <div class="downloads-empty hidden" id="downloadsEmpty">
+      <div class="empty-icon">
+        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-muted);"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+      </div>
+      <p class="empty-title">No downloads yet</p>
+      <p class="empty-desc">Active downloads, playlist batches, and completed history appear here even after closing the popup.</p>
+    </div>
+
+    <!-- Playlist Batch Queue Section -->
+    <div class="dl-section hidden" id="dlPlaylistSection">
+      <div class="queue-summary-card">
+        <div class="queue-summary-top">
+          <div style="min-width:0;flex:1;">
+            <div class="playlist-view-title" id="queuePlaylistTitle">Playlist Batch</div>
+            <div class="queue-folder-tag" id="queueFolderTag">📁 Downloads/Playlist</div>
+          </div>
+          <span class="queue-percent-tag" id="queuePercentTag">0%</span>
+        </div>
+        <div class="progress-bar-track">
+          <div class="progress-bar-fill" id="queueOverallFill"></div>
+        </div>
+        <div class="queue-summary-actions">
+          <span class="queue-counts-text" id="queueCountsText">0/0 saved</span>
+          <div class="queue-action-btns">
+            <button type="button" class="btn-mini-retry hidden" id="retryFailedBatchBtn" title="Retry failed or cancelled items">↻ Retry Failed</button>
+            <button type="button" class="btn-mini-cancel" id="cancelBatchBtn">Cancel All</button>
+          </div>
+        </div>
+      </div>
+      <div class="playlist-queue-list" id="playlistQueueList"></div>
+    </div>
+
+    <!-- Single Downloads & History Section -->
+    <div class="dl-section hidden" id="dlHistorySection">
+      <div class="dl-section-header">
+        <span class="dl-section-title">Downloads &amp; History</span>
+        <button type="button" class="btn-mini-toggle" id="clearHistoryBtn" title="Clear finished downloads">Clear History</button>
+      </div>
+      <div class="dl-history-list" id="downloadHistoryList"></div>
+    </div>
+  </section>
 
   <!-- Toast -->
   <div class="toast" id="toast"></div>
 
-  <!-- Footer Troubleshooting -->
-  <footer class="footer" id="footer" style="padding: 8px; text-align: center; border-top: 1px solid var(--border); font-size: 11px; color: var(--text-muted);">
-    Try refreshing the page (Ctrl+Shift+R) to re-detect media.
+  <!-- Footer -->
+  <footer class="footer" id="footer">
+    Downloads continue in the background even if you close this popup.
   </footer>
 
   <script src="popup.js"></script>

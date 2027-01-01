@@ -290,9 +290,10 @@ class HlsDashEngine(
                     fetchText(url, headers)
                 }
                 if (rawText.isNotBlank()) {
-                    val ext = if (rawText.trimStart().startsWith("WEBVTT", ignoreCase = true) || sub.ext.equals("vtt", ignoreCase = true)) "vtt" else "srt"
+                    val normalizedSrt = normalizeAndDeduplicateSubtitlesToSrt(rawText)
+                    val ext = if (normalizedSrt != null) "srt" else if (rawText.trimStart().startsWith("WEBVTT", ignoreCase = true) || sub.ext.equals("vtt", ignoreCase = true)) "vtt" else "srt"
                     val f = File(subDir, "sub_$idx.$ext")
-                    f.writeText(rawText, Charsets.UTF_8)
+                    f.writeText(normalizedSrt ?: rawText, Charsets.UTF_8)
                     out += OnDeviceMuxer.MuxSubtitleTrack(
                         file = f,
                         language = sub.language ?: "und",
@@ -302,6 +303,124 @@ class HlsDashEngine(
             }
         }
         out
+    }
+
+    private fun parseSubtitleTimeMs(raw: String): Long? {
+        val clean = raw.trim().replace(',', '.')
+        val parts = clean.split(':')
+        return runCatching {
+            when (parts.size) {
+                3 -> ((parts[0].toLong() * 3600L) + (parts[1].toLong() * 60L)) * 1000L + kotlin.math.round(parts[2].toDouble() * 1000.0).toLong()
+                2 -> (parts[0].toLong() * 60L) * 1000L + kotlin.math.round(parts[1].toDouble() * 1000.0).toLong()
+                else -> kotlin.math.round(clean.toDouble() * 1000.0).toLong()
+            }
+        }.getOrNull()
+    }
+
+    private fun formatSrtTimestamp(ms: Long): String {
+        val total = ms.coerceAtLeast(0L)
+        val hours = total / 3_600_000L
+        val mins = (total % 3_600_000L) / 60_000L
+        val secs = (total % 60_000L) / 1_000L
+        val millis = total % 1_000L
+        return String.format(java.util.Locale.US, "%02d:%02d:%02d,%03d", hours, mins, secs, millis)
+    }
+
+    private fun normalizeAndDeduplicateSubtitlesToSrt(rawText: String): String? {
+        val trimmed = rawText.removePrefix("\uFEFF").trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("<")) return null
+        val blocks = trimmed.replace("\r\n", "\n").replace("\r", "\n").split(Regex("\n{2,}"))
+        data class Cue(var startMs: Long, var endMs: Long, var text: String)
+
+        val timingRe = Regex("""(\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{1,3}\s*-->\s*(\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{1,3}""")
+        val inlineTimeRe = Regex("""<\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3}>""")
+        val htmlTagRe = Regex("""</?[a-z][^>]*>""", RegexOption.IGNORE_CASE)
+
+        val parsed = mutableListOf<Cue>()
+        for (block in blocks) {
+            val lines = block.split('\n').map { it.trimEnd() }.filter { it.isNotBlank() }
+            if (lines.isEmpty()) continue
+            if (Regex("""^(WEBVTT|NOTE|STYLE|REGION)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lines[0])) continue
+            val timingIdx = (0 until minOf(lines.size, 3)).firstOrNull { lines[it].contains("-->") } ?: continue
+            val m = timingRe.find(lines[timingIdx]) ?: continue
+            val sep = m.value.split("-->")
+            if (sep.size != 2) continue
+            val startMs = parseSubtitleTimeMs(sep[0]) ?: continue
+            val endMs = parseSubtitleTimeMs(sep[1]) ?: continue
+            if (endMs <= startMs) continue
+
+            val cleanLines = lines.drop(timingIdx + 1)
+                .joinToString("\n")
+                .replace(inlineTimeRe, "")
+                .replace(htmlTagRe, "")
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&nbsp;", " ")
+                .split('\n')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+
+            val dedupLines = mutableListOf<String>()
+            for (line in cleanLines) {
+                if (dedupLines.isEmpty() || dedupLines.last() != line) {
+                    dedupLines += line
+                }
+            }
+            if (dedupLines.isNotEmpty()) {
+                parsed += Cue(startMs, endMs, dedupLines.joinToString("\n"))
+            }
+        }
+        if (parsed.isEmpty()) return null
+        parsed.sortWith(compareBy<Cue> { it.startMs }.thenBy { it.endMs })
+
+        val cleaned = mutableListOf<Cue>()
+        for (cur in parsed) {
+            var mergedActive = false
+            val scanFloor = maxOf(0, cleaned.size - 16)
+            for (i in (cleaned.size - 1) downTo scanFloor) {
+                val active = cleaned[i]
+                if (active.endMs + 20L >= cur.startMs && active.text == cur.text) {
+                    active.endMs = maxOf(active.endMs, cur.endMs)
+                    mergedActive = true
+                    break
+                }
+            }
+            if (mergedActive) continue
+
+            val prev = cleaned.lastOrNull()
+            if (prev != null) {
+                val prevLines = prev.text.split('\n')
+                val curLines = cur.text.split('\n').toMutableList()
+                val prevLast = prevLines.last()
+                if ((cur.endMs - cur.startMs) <= 150L && curLines.size == 1 && curLines[0] == prevLast && cur.startMs <= prev.endMs + 50L) {
+                    prev.endMs = maxOf(prev.endMs, cur.endMs)
+                    continue
+                }
+                if (curLines.size > 1 && curLines[0] == prevLast && cur.startMs <= prev.endMs + 100L) {
+                    curLines.removeAt(0)
+                    cur.text = curLines.joinToString("\n").trim()
+                    if (cur.text.isEmpty()) continue
+                }
+                if (cur.startMs < prev.endMs && (prev.endMs - cur.startMs) <= 150L) {
+                    prev.endMs = cur.startMs
+                }
+            }
+            if (cur.endMs > cur.startMs && cur.text.isNotBlank()) {
+                cleaned += cur
+            }
+        }
+        if (cleaned.isEmpty()) return null
+
+        return buildString {
+            cleaned.forEachIndexed { i, cue ->
+                append(i + 1).append('\n')
+                append(formatSrtTimestamp(cue.startMs)).append(" --> ").append(formatSrtTimestamp(cue.endMs)).append('\n')
+                append(cue.text).append("\n\n")
+            }
+        }
     }
 
     suspend fun downloadHlsStream(

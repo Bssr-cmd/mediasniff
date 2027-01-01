@@ -19,9 +19,10 @@ Incoming Download Request (START_DOWNLOAD)
   │     │     │        • Downloads & muxes losslessly to ~/Downloads
   │     │     │        • If native fails mid-stream ──► In-Browser Offscreen Fallback
   │     │     │
-  │     │     └─► NO: In-Browser YouTube Pipeline (offscreen.js)
-  │     │              • Innertube / Invidious API audio+video fetch
-  │     │              • In-browser WASM muxer / segment stitcher
+  │     │     └─► NO: In-Browser YouTube Pipeline (offscreen.js / lib/youtube-downloader.js)
+  │     │              • Innertube multi-client API + V8 player decipher + WebPO + SABR/UMP
+  │     │              • Optional fallback resolvers (Invidious / Piped / Cobalt)
+  │     │              • In-browser 4 MB ranged downloader + WASM MP4/MKV muxer
   │     │
   ├─► Is Authenticated / Native-Required HLS or DASH?
   │   (item.needsAuth || item.requiresNative || options.useNative)
@@ -74,9 +75,10 @@ All download failures across both native and browser pipelines are classified in
 
 ---
 
-## 4. Security & Cookie Isolation Policy
+## 4. Security, Header & Cookie Isolation Policy
 
-* **Least Privilege**: The `cookies` permission is used strictly for on-demand delegation during active native downloads (`chrome.cookies.getAll`).
-* **Zero Persistence**: Cookies are never written to `chrome.storage`, never exposed to popup scripts, and never passed to content scripts.
-* **Ephemeral Lifecycle**: In `coapp.py`, delegated cookies are written to a temporary file (`ms_cookies_<uuid>.txt`) with restrictive permissions, used by `yt-dlp --cookies`, and unlinked immediately in a `finally:` block upon completion, failure, or termination.
+* **Least Privilege**: The `cookies` permission is used on demand for authenticated native downloads (`chrome.cookies.getAll`) and computing YouTube `SAPISIDHASH` authentication headers during active YouTube requests.
+* **Header Sanitization**: `webRequest.onSendHeaders` only caches `Referer`, `Origin`, and `Authorization` strictly inside a bounded (500-entry, 10-minute TTL) in-memory map (`requestHeadersCache`) for CDN DNR rules. `Cookie` headers are discarded by `storeRequestHeaders()`, and `requestHeaders` are stripped from both `persistTabMedia()` (`chrome.storage.*`) and `GET_MEDIA` UI responses (`stripSensitiveMediaFields()`).
+* **Zero Cookie Persistence**: Session cookies are never written to `chrome.storage`, never exposed to popup/sidepanel UI scripts, and never passed to content scripts. Download queue history (`ms_download_history_v1`, `ms_playlist_batch_v1`) stores only compact job metadata (IDs, titles, quality, filenames), never `Cookie` or captured header arrays.
+* **Ephemeral Lifecycle**: In `coapp.py`, delegated cookies are written to a temporary file (`ms_cookies_<uuid>.txt`) with restrictive permissions (`0600` on POSIX), used by `yt-dlp --cookies`, and unlinked immediately in a `finally:` block upon completion, failure, or termination.
 * **Log Redaction**: `coapp.log` utilizes `sanitize_for_log()`, replacing sensitive headers, auth tokens, and cookies with `<N bytes redacted>`.

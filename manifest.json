@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MediaSniff",
-  "version": "1.0.0",
+  "version": "1.0.8",
   "description": "Advanced media detection & download — sniffs video/audio from web traffic including HLS and DASH streams",
   "permissions": [
     "webRequest",
@@ -12,7 +12,8 @@
     "offscreen",
     "declarativeNetRequest",
     "cookies",
-    "nativeMessaging"
+    "nativeMessaging",
+    "sidePanel"
   ],
   "optional_permissions": [
     "tabs"
@@ -48,12 +49,15 @@
     }
   ],
   "action": {
-    "default_popup": "popup/popup.html",
+    "default_title": "MediaSniff",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
       "128": "icons/icon128.png"
     }
+  },
+  "side_panel": {
+    "default_path": "popup/popup.html"
   },
   "sandbox": {
     "pages": [

@@ -30,6 +30,45 @@ function parseCipher(cipherStr) {
 }
 
 const activeDownloads = new Map(); // itemId -> Task
+const recentlyCompleted = new Map(); // itemId -> { itemId, status, statusLabel, downloadId, errorType, timestamp }
+let _heartbeatInterval = null;
+
+function syncOffscreenHeartbeat() {
+  if (activeDownloads.size > 0 && !_heartbeatInterval) {
+    _heartbeatInterval = setInterval(() => {
+      if (activeDownloads.size === 0) {
+        clearInterval(_heartbeatInterval);
+        _heartbeatInterval = null;
+        return;
+      }
+      try {
+        chrome.runtime.sendMessage({
+          type: 'OFFSCREEN_HEARTBEAT',
+          activeIds: Array.from(activeDownloads.keys())
+        }, () => { void chrome.runtime.lastError; });
+      } catch (_) {}
+    }, 15000);
+  } else if (activeDownloads.size === 0 && _heartbeatInterval) {
+    clearInterval(_heartbeatInterval);
+    _heartbeatInterval = null;
+  }
+}
+
+function recordCompletedOutcome(payload) {
+  recentlyCompleted.set(payload.itemId, {
+    itemId: payload.itemId,
+    status: payload.status,
+    statusLabel: payload.statusLabel,
+    downloadId: payload.downloadId || null,
+    errorType: payload.errorType || null,
+    timestamp: Date.now()
+  });
+  if (recentlyCompleted.size > 60) {
+    const oldestKey = recentlyCompleted.keys().next().value;
+    if (oldestKey !== undefined) recentlyCompleted.delete(oldestKey);
+  }
+}
+
 class DownloadTask {
   constructor(itemId, item, downloadType, options) {
     this.itemId = itemId;
@@ -135,6 +174,7 @@ class DownloadTask {
       }
     } finally {
       activeDownloads.delete(this.itemId);
+      syncOffscreenHeartbeat();
     }
   }
   async fetchPlaylist(url, referer) {
@@ -337,6 +377,81 @@ class DownloadTask {
     return { audioResult, isFmp4, isTs, hasDrm };
   }
 
+  async _fetchAudioThumbnailBytes() {
+    const vidId = this.item?.youtubeId || YouTubeDownloader._extractVideoId(this.item?.url || this.item?.pageUrl || '');
+    const candidates = [
+      this.options?.thumbnailUrl,
+      this.item?.thumbnail,
+      vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : null,
+      vidId ? `https://i.ytimg.com/vi/${vidId}/mqdefault.jpg` : null
+    ].filter(Boolean);
+
+    for (const thumbUrl of [...new Set(candidates)]) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 5000);
+        const resp = await fetch(thumbUrl, { signal: ctrl.signal });
+        clearTimeout(timer);
+        if (!resp.ok) continue;
+        const buf = await resp.arrayBuffer();
+        if (!buf || buf.byteLength < 256) continue;
+        const u8 = new Uint8Array(buf);
+        const isJpeg = u8[0] === 0xff && u8[1] === 0xd8;
+        const isPng = u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47;
+        if (isJpeg || isPng) {
+          return { bytes: u8, mimeType: isPng ? 'image/png' : 'image/jpeg' };
+        }
+        // Convert WebP or other image formats to JPEG via OffscreenCanvas for MP4 covr compatibility
+        if (typeof createImageBitmap === 'function' && typeof OffscreenCanvas === 'function') {
+          const ct = resp.headers.get('content-type') || 'image/webp';
+          const bmp = await createImageBitmap(new Blob([u8], { type: ct }));
+          const canvas = new OffscreenCanvas(bmp.width, bmp.height);
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(bmp, 0, 0);
+          bmp.close();
+          const jpegBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 });
+          return { bytes: new Uint8Array(await jpegBlob.arrayBuffer()), mimeType: 'image/jpeg' };
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  async _saveAudioBuffer(audioBuf, filename, mimeType = 'audio/mp4') {
+    let finalBuf = audioBuf;
+    if (audioBuf && audioBuf.byteLength > 0) {
+      const thumb = await this._fetchAudioThumbnailBytes();
+      const cleanTitle = (this.item?.title || filename || '').replace(/\.[^.]+$/, '');
+      const artist = this.item?.author || this.item?.channel || '';
+      const u8 = new Uint8Array(audioBuf);
+      const lowerName = String(filename || '').toLowerCase();
+      const lowerMime = String(mimeType || '').toLowerCase();
+
+      const isOgg = (u8.length >= 4 && u8[0] === 0x4f && u8[1] === 0x67 && u8[2] === 0x67 && u8[3] === 0x53)
+        || lowerMime.includes('ogg') || lowerMime.includes('opus') || lowerName.endsWith('.ogg') || lowerName.endsWith('.opus');
+      const isWebm = (u8.length >= 4 && u8[0] === 0x1a && u8[1] === 0x45 && u8[2] === 0xdf && u8[3] === 0xa3)
+        || lowerMime.includes('webm') || lowerName.endsWith('.webm');
+      const isMp3 = lowerMime.includes('mpeg') || lowerMime.includes('mp3') || lowerName.endsWith('.mp3')
+        || (u8.length >= 3 && u8[0] === 0x49 && u8[1] === 0x44 && u8[2] === 0x33)
+        || (u8.length >= 2 && u8[0] === 0xff && (u8[1] & 0xe0) === 0xe0 && (u8[1] & 0x06) !== 0);
+      const isMp4 = lowerMime === 'audio/mp4' || lowerName.endsWith('.m4a') || lowerName.endsWith('.mp4')
+        || WASMMuxer.detectFormat(audioBuf) === 'mp4';
+
+      if (thumb?.bytes?.byteLength > 0 || cleanTitle || artist) {
+        if (isOgg && (u8.length >= 4 && u8[0] === 0x4f && u8[1] === 0x67 && u8[2] === 0x67 && u8[3] === 0x53)) {
+          finalBuf = WASMMuxer.embedOggOpusMetadata(audioBuf, thumb?.bytes || null, thumb?.mimeType || 'image/jpeg', cleanTitle, artist);
+        } else if (isWebm) {
+          finalBuf = WASMMuxer.embedWebmMetadata(audioBuf, thumb?.bytes || null, thumb?.mimeType || 'image/jpeg', cleanTitle, artist);
+        } else if (isMp3) {
+          finalBuf = WASMMuxer.embedMp3Metadata(audioBuf, thumb?.bytes || null, thumb?.mimeType || 'image/jpeg', cleanTitle, artist);
+        } else if (isMp4 && thumb?.bytes?.byteLength > 0) {
+          finalBuf = WASMMuxer.embedM4aThumbnail(audioBuf, thumb.bytes, thumb.mimeType, cleanTitle, artist);
+        }
+      }
+    }
+    await this.triggerSave(new Blob([finalBuf], { type: mimeType }), filename);
+  }
+
   async downloadAudioOnly() {
     const referer = this.options.referer || this.item.referer || null;
     const rawBase = (this.options.filename || this.item.title || this.item.filename || 'audio').replace(/\.[^.]+$/, '');
@@ -499,8 +614,8 @@ class DownloadTask {
                   const outBuf = aParsed.initSegment
                     ? FMP4ToMP4Converter.extractAudioOnly(Transmuxer.mergeToArrayBuffer(res.init, res.segments))
                     : await TSToMP4Converter.convertMuxToArrayBuffer(null, res.segments);
-                  this.reportProgress(96, 'Saving audio...', '');
-                  await this.triggerSave(new Blob([outBuf], { type: 'audio/mp4' }), audioFilename);
+                  this.reportProgress(96, 'Embedding thumbnail & saving audio...', '');
+                  await this._saveAudioBuffer(outBuf, audioFilename, 'audio/mp4');
                   this.reportStatus('complete', 'Audio saved!');
                   return;
                 }
@@ -552,8 +667,8 @@ class DownloadTask {
             const outExt = isWebm ? '.webm' : '.m4a';
             const outName = rawBase + outExt;
             const outMime = isWebm ? 'audio/webm' : 'audio/mp4';
-            this.reportProgress(97, 'Saving audio...', '');
-            await this.triggerSave(new Blob([audioBuf], { type: outMime }), outName);
+            this.reportProgress(97, isWebm ? 'Saving audio...' : 'Embedding thumbnail & saving audio...', '');
+            await this._saveAudioBuffer(audioBuf, outName, outMime);
             this.reportStatus('complete', 'Audio saved!');
             return;
           } catch (e) {
@@ -581,13 +696,14 @@ class DownloadTask {
         const boxes = WASMMuxer.parseBoxes(new Uint8Array(buf));
         if (boxes.some(b => b.type === 'moov')) {
           const outBuf = FMP4ToMP4Converter.extractAudioOnly(buf);
-          await this.triggerSave(new Blob([outBuf], { type: 'audio/mp4' }), audioFilename);
+          await this._saveAudioBuffer(outBuf, audioFilename, 'audio/mp4');
           this.reportStatus('complete', 'Audio saved!');
           return;
         }
       }
       const extMatch = (this.item.mimeType || '').includes('mp3') ? '.mp3' : (this.item.mimeType || '').includes('webm') ? '.webm' : '.m4a';
-      await this.triggerSave(new Blob([buf], { type: this.item.mimeType || 'audio/mp4' }), rawBase + extMatch);
+      const outMime = this.item.mimeType || 'audio/mp4';
+      await this._saveAudioBuffer(buf, rawBase + extMatch, outMime);
       this.reportStatus('complete', 'Audio saved!');
       return;
     }
@@ -609,7 +725,7 @@ class DownloadTask {
         } else if (fmt === 'ts') {
           buf = await TSToMP4Converter.convertMuxToArrayBuffer(null, [buf]);
         }
-        await this.triggerSave(new Blob([buf], { type: 'audio/mp4' }), audioFilename);
+        await this._saveAudioBuffer(buf, audioFilename, 'audio/mp4');
         this.reportStatus('complete', 'Audio saved!');
         return;
       }
@@ -645,7 +761,7 @@ class DownloadTask {
       const outBuf = (fmt === 'ts' && !res.init)
         ? await TSToMP4Converter.convertMuxToArrayBuffer(null, res.segments, (p) => this.reportProgress(Math.round(90 + p * 8), 'Converting audio to M4A...', ''))
         : FMP4ToMP4Converter.extractAudioOnly(Transmuxer.mergeToArrayBuffer(res.init, res.segments), (p) => this.reportProgress(Math.round(90 + p * 8), 'Finalizing M4A...', ''));
-      await this.triggerSave(new Blob([outBuf], { type: 'audio/mp4' }), audioFilename);
+      await this._saveAudioBuffer(outBuf, audioFilename, 'audio/mp4');
       this.reportStatus('complete', 'Audio saved!');
       return;
     }
@@ -706,7 +822,7 @@ class DownloadTask {
     const outBuf = (fmt === 'ts' && !res.init)
       ? await TSToMP4Converter.convertMuxToArrayBuffer(null, res.segments, (p) => this.reportProgress(Math.round(90 + p * 8), 'Extracting audio track (.m4a)...', ''))
       : FMP4ToMP4Converter.extractAudioOnly(Transmuxer.mergeToArrayBuffer(res.init, res.segments), (p) => this.reportProgress(Math.round(90 + p * 8), 'Extracting audio track (.m4a)...', ''));
-    await this.triggerSave(new Blob([outBuf], { type: 'audio/mp4' }), audioFilename);
+    await this._saveAudioBuffer(outBuf, audioFilename, 'audio/mp4');
     this.reportStatus('complete', 'Audio saved!');
   }
   async downloadStream() {
@@ -1562,8 +1678,8 @@ class DownloadTask {
               }
             };
             pushCandidate(cand);
-            if (result.sabr?.serverAbrStreamingUrl && !pendingSabrBackup) {
-              pendingSabrBackup = {
+            if (result.sabr?.serverAbrStreamingUrl) {
+              const sabrCand = {
                 source: `innertube_sabr:${result.clientName || 'yt'}`,
                 isSabr: true,
                 isCombined: false,
@@ -1574,6 +1690,11 @@ class DownloadTask {
                 filename: this.options.filename || result.filename || null,
                 fetchOptions: cand.fetchOptions
               };
+              if (!pendingSabrBackup) {
+                pendingSabrBackup = sabrCand;
+              } else {
+                pushCandidate(sabrCand);
+              }
             }
             return result.clientName || 'fallback';
           }
@@ -1826,6 +1947,8 @@ class DownloadTask {
       // ─── Download & Mux across candidates with automatic 403/format fallback ───
       let lastErr = null;
       const candErrors = [];
+      let innertubeClientsExhausted = false;
+      let triedExternalFallback = false;
       for (let idx = 0; idx < candidates.length; idx++) {
         if (this.abortController.signal.aborted) {
           throw new DOMException('Aborted', 'AbortError');
@@ -2049,12 +2172,23 @@ class DownloadTask {
           lastErr = candErr;
           candErrors.push(`${cand.source}: ${candErr.message}`);
           console.warn(`[MediaSniff YouTube] Candidate ${cand.source} failed (${candErr.message}), trying next candidate...`);
-          // Lazily resolve rawAdaptiveFormats + BotGuard PO + SABR + next Innertube client only if fast-path fails
+          // Lazily resolve rawAdaptiveFormats + BotGuard PO + SABR + next Innertube client / external fallbacks
           if (!rawAdaptiveResolved) {
             await addRawAdaptiveCandidates();
           }
-          if (cand.source.startsWith('innertube:')) {
-            await addInnertubeCandidate({ innertubeOnly: true });
+          if (!innertubeClientsExhausted && (cand.source.startsWith('innertube') || idx === candidates.length - 1)) {
+            const addedClient = await addInnertubeCandidate({ innertubeOnly: true });
+            if (pendingSabrBackup) {
+              pushCandidate(pendingSabrBackup);
+              pendingSabrBackup = null;
+            }
+            if (!addedClient) {
+              innertubeClientsExhausted = true;
+            }
+          }
+          if (idx === candidates.length - 1 && !triedExternalFallback) {
+            triedExternalFallback = true;
+            await addInnertubeCandidate({ innertubeOnly: false, strictAudioMatch: false });
           }
         }
       }
@@ -2191,15 +2325,29 @@ class DownloadTask {
     const sanitized = sanitizeFilename(filename, '.mp4');
 
     return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        reject(new Error('Timed out waiting for Chrome Downloads API'));
+      }, 25000);
+
       chrome.runtime.sendMessage({
         type: 'TRIGGER_DOWNLOAD_SAVE',
+        itemId: this.itemId,
         url: url,
-        filename: sanitized
+        filename: sanitized,
+        subfolder: this.options?.subfolder || null
       }, (response) => {
-        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        setTimeout(() => URL.revokeObjectURL(url), 120000);
         if (chrome.runtime.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
         } else if (response && response.success) {
+          this.lastDownloadId = response.downloadId || null;
           resolve(response.downloadId);
         } else {
           reject(new Error(response?.error || 'Download failed to trigger'));
@@ -2212,17 +2360,19 @@ class DownloadTask {
     if (this.downloader) this.downloader.abort();
   }
   reportProgress(percent, statusLabel, speedLabel) {
-    chrome.runtime.sendMessage({
-      type: 'BACKGROUND_DOWNLOAD_PROGRESS',
-      itemId: this.itemId,
-      status: 'downloading',
-      percent,
-      statusLabel,
-      speedLabel
-    });
+    try {
+      chrome.runtime.sendMessage({
+        type: 'BACKGROUND_DOWNLOAD_PROGRESS',
+        itemId: this.itemId,
+        status: 'downloading',
+        percent,
+        statusLabel,
+        speedLabel
+      }, () => { void chrome.runtime.lastError; });
+    } catch (_) {}
   }
   reportStatus(status, statusLabel, extra = {}) {
-    chrome.runtime.sendMessage({
+    const payload = {
       type: 'BACKGROUND_DOWNLOAD_PROGRESS',
       itemId: this.itemId,
       status,
@@ -2230,12 +2380,42 @@ class DownloadTask {
       statusLabel,
       speedLabel: '',
       ...extra
-    });
+    };
+    if (status === 'complete' && !payload.downloadId && this.lastDownloadId) {
+      payload.downloadId = this.lastDownloadId;
+    }
+    recordCompletedOutcome(payload);
+
+    // Deliver terminal status reliably with retry in case MV3 service worker is waking up
+    const sendWithRetry = (attempt = 0) => {
+      try {
+        chrome.runtime.sendMessage(payload, (resp) => {
+          const err = chrome.runtime.lastError;
+          if (!err && resp?.ok) return;
+          if (attempt < 5) {
+            setTimeout(() => sendWithRetry(attempt + 1), 250 * (attempt + 1));
+          }
+        });
+      } catch (_) {
+        if (attempt < 5) {
+          setTimeout(() => sendWithRetry(attempt + 1), 250 * (attempt + 1));
+        }
+      }
+    };
+    sendWithRetry(0);
   }
 }
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'PING_OFFSCREEN') {
     sendResponse({ ready: true });
+    return;
+  }
+  if (message.type === 'GET_OFFSCREEN_STATE') {
+    sendResponse({
+      ready: true,
+      activeIds: Array.from(activeDownloads.keys()),
+      recentlyCompleted: Array.from(recentlyCompleted.values())
+    });
     return;
   }
   if (message.type === 'START_BACKGROUND_DOWNLOAD') {
@@ -2249,8 +2429,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       activeDownloads.delete(itemId);
     }
+    recentlyCompleted.delete(itemId);
     const task = new DownloadTask(itemId, item, downloadType, options);
     activeDownloads.set(itemId, task);
+    syncOffscreenHeartbeat();
     task.start();
     sendResponse({ received: true });
   }

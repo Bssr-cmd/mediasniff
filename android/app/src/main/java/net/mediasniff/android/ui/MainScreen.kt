@@ -67,6 +67,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -92,14 +93,19 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import net.mediasniff.android.core.DownloadStatus
 
@@ -699,17 +705,20 @@ fun MainScreen(
         } else {
             ""
         }
-        Dialog(onDismissRequest = { if (!downloading) viewModel.dismissUpdateDialog() }) {
+        Dialog(
+            onDismissRequest = { if (!downloading) viewModel.dismissUpdateDialog() },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
             Surface(
                 shape = RoundedCornerShape(24.dp),
                 color = sniffColors.surfaceCard,
                 border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.5f)),
                 tonalElevation = 6.dp,
                 shadowElevation = 14.dp,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth(0.92f)
             ) {
                 Column(
-                    modifier = Modifier.padding(22.dp),
+                    modifier = Modifier.padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Row(
@@ -747,17 +756,17 @@ fun MainScreen(
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = sniffColors.surfaceContainerLow,
+                        border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.35f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(180.dp)
+                            .heightIn(min = 160.dp, max = 300.dp)
                     ) {
-                        Text(
-                            text = release.notes,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        ChangelogFormattedContent(
+                            markdown = release.notes,
                             modifier = Modifier
+                                .fillMaxWidth()
                                 .verticalScroll(rememberScrollState())
-                                .padding(12.dp)
+                                .padding(14.dp)
                         )
                     }
 
@@ -814,43 +823,60 @@ fun MainScreen(
     }
 
     changelogText?.let { notes ->
-        Dialog(onDismissRequest = { viewModel.closeChangelog() }) {
+        Dialog(
+            onDismissRequest = { viewModel.closeChangelog() },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
             Surface(
                 shape = RoundedCornerShape(24.dp),
                 color = sniffColors.surfaceCard,
                 border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.5f)),
                 tonalElevation = 6.dp,
                 shadowElevation = 14.dp,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth(0.92f)
             ) {
                 Column(
-                    modifier = Modifier.padding(22.dp),
+                    modifier = Modifier.padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text(
-                        text = "MediaSniff Changelog",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "Installed: v${net.mediasniff.android.BuildConfig.VERSION_NAME}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = sniffColors.surfaceContainerLow,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 160.dp, max = 380.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = notes,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            text = "Release Notes",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Surface(
+                            shape = CircleShape,
+                            color = sniffColors.primarySoft
+                        ) {
+                            Text(
+                                text = "v${net.mediasniff.android.BuildConfig.VERSION_NAME}",
+                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                                fontWeight = FontWeight.SemiBold,
+                                color = sniffColors.onPrimarySoft,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = sniffColors.surfaceContainerLow,
+                        border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 200.dp, max = 440.dp)
+                    ) {
+                        ChangelogFormattedContent(
+                            markdown = notes,
                             modifier = Modifier
+                                .fillMaxWidth()
                                 .verticalScroll(rememberScrollState())
-                                .padding(12.dp)
+                                .padding(14.dp)
                         )
                     }
                     Button(
@@ -1174,6 +1200,175 @@ private fun FloatingNavPill(
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold
                 )
+            }
+        }
+    }
+}
+
+private fun cleanChangelogText(raw: String): String {
+    return raw
+        .replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace(Regex("""\[([^\]]+)\]\([^)]+\)"""), "$1")
+        .replace("`", "")
+        .replace("\\*", "*")
+        .replace("\\_", "_")
+        .replace("\\&", "&")
+        .replace(Regex("""\\(?=[A-Za-z0-9\[\](){}.-])"""), "")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .trim()
+}
+
+private fun formatChangelogAnnotatedLine(
+    raw: String,
+    strongColor: Color
+): AnnotatedString {
+    val cleaned = cleanChangelogText(raw)
+    return buildAnnotatedString {
+        var idx = 0
+        while (idx < cleaned.length) {
+            val start = cleaned.indexOf("**", idx)
+            if (start == -1) {
+                append(cleaned.substring(idx))
+                break
+            }
+            val end = cleaned.indexOf("**", start + 2)
+            if (end == -1) {
+                append(cleaned.substring(idx))
+                break
+            }
+            if (start > idx) {
+                append(cleaned.substring(idx, start))
+            }
+            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = strongColor)) {
+                append(cleaned.substring(start + 2, end))
+            }
+            idx = end + 2
+        }
+    }
+}
+
+@Composable
+private fun ChangelogFormattedContent(
+    markdown: String,
+    modifier: Modifier = Modifier
+) {
+    val sniffColors = MaterialTheme.sniffColors
+    val primaryColor = MaterialTheme.colorScheme.onSurface
+    val secondaryColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val lines = markdown
+        .replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("\r\n", "\n")
+        .replace('\r', '\n')
+        .split('\n')
+
+    var renderedVersionCount = 0
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        lines.forEach { rawLine ->
+            val line = rawLine.trim()
+            if (line.isEmpty() || line == "---" || line == "***") return@forEach
+            if (line.startsWith("# ")) return@forEach
+            if (line.startsWith("All notable changes", ignoreCase = true)) return@forEach
+            if (line.contains("**Full Changelog**", ignoreCase = true)) return@forEach
+
+            when {
+                line.startsWith("## ") -> {
+                    if (renderedVersionCount > 0) {
+                        HorizontalDivider(
+                            color = sniffColors.outlineVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                    }
+                    renderedVersionCount++
+                    val headerText = cleanChangelogText(line.removePrefix("## ").trim())
+                    val verMatch = Regex("""\[?([vV]?[0-9]+(?:\.[0-9]+)+)\]?(?:\s*[-–—]\s*(.+))?""").find(headerText)
+                    if (verMatch != null) {
+                        val verTag = verMatch.groupValues[1].let {
+                            if (it.startsWith("v", ignoreCase = true)) it else "v$it"
+                        }
+                        val datePart = verMatch.groupValues[2].trim()
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(top = if (renderedVersionCount == 1) 0.dp else 2.dp)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = sniffColors.primarySoft
+                            ) {
+                                Text(
+                                    text = verTag,
+                                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+                                    fontWeight = FontWeight.Bold,
+                                    color = sniffColors.onPrimarySoft,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                                )
+                            }
+                            if (datePart.isNotEmpty()) {
+                                Text(
+                                    text = datePart,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = secondaryColor
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = headerText,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = primaryColor,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                    }
+                }
+                line.startsWith("### ") -> {
+                    Text(
+                        text = cleanChangelogText(line.removePrefix("### ").trim()),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
+                line.startsWith("- ") || line.startsWith("* ") || line.startsWith("• ") -> {
+                    val body = line.drop(2).trim()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text(
+                            text = "•",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                        Text(
+                            text = formatChangelogAnnotatedLine(body, primaryColor),
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                lineHeight = 20.sp
+                            ),
+                            color = secondaryColor,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                else -> {
+                    Text(
+                        text = formatChangelogAnnotatedLine(line, primaryColor),
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            lineHeight = 20.sp
+                        ),
+                        color = primaryColor
+                    )
+                }
             }
         }
     }

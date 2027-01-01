@@ -156,6 +156,19 @@ def sanitize_filename(filename, default="download.mp4"):
     return filename or default
 
 
+def sanitize_subfolder(subfolder):
+    """Sanitize a single folder name inside Downloads to prevent traversal."""
+    if not subfolder or not isinstance(subfolder, str):
+        return ""
+    folder = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', subfolder)
+    folder = folder.strip('. ')
+    if folder in ("", ".", ".."):
+        return ""
+    if len(folder) > 100:
+        folder = folder[:100].strip('. ')
+    return folder
+
+
 def uniquify_output_path(path):
     """Append ' (N)' before extension if target file already exists on disk."""
     if not os.path.exists(path):
@@ -345,7 +358,11 @@ def handle_ytdlp_download(msg):
         CANCELLED_JOBS.discard(job_id)
 
     downloads_dir = platform_bins.get_downloads_dir()
-    output_path = uniquify_output_path(os.path.join(downloads_dir, filename))
+    safe_sub = sanitize_subfolder(msg.get("subfolder"))
+    target_dir = os.path.join(downloads_dir, safe_sub) if safe_sub else downloads_dir
+    if safe_sub:
+        os.makedirs(target_dir, exist_ok=True)
+    output_path = uniquify_output_path(os.path.join(target_dir, filename))
     filename = os.path.basename(output_path)
     log(f"yt-dlp Output path: {output_path} (jobId: {job_id})")
     
@@ -449,9 +466,35 @@ def handle_ytdlp_download(msg):
         else:
             cmd.append("--embed-subs")
     if audio_only:
-        audio_ext = "mp3" if output_path.lower().endswith(".mp3") else "m4a"
+        lower_out = output_path.lower()
+        if lower_out.endswith(".mp3"):
+            audio_ext = "mp3"
+        elif lower_out.endswith(".opus"):
+            audio_ext = "opus"
+        elif lower_out.endswith(".ogg"):
+            audio_ext = "vorbis"
+        else:
+            audio_ext = "m4a"
         if ffmpeg_bin:
-            cmd.extend(["-x", "--audio-format", audio_ext, "--audio-quality", "0"])
+            cmd.extend(["-x", "--audio-format", audio_ext, "--audio-quality", "0", "--add-metadata"])
+            # FFmpeg natively embeds thumbnails into m4a/mp3; yt-dlp uses mutagen for opus/vorbis
+            has_mutagen = False
+            try:
+                if os.path.basename(ytdlp_bin).lower().startswith("yt-dlp"):
+                    # PyInstaller standalone yt-dlp binaries on Win/macOS/Linux bundle mutagen;
+                    # system Python wrapper scripts need an import check
+                    if sys.platform == "win32" or not os.path.isfile(ytdlp_bin):
+                        has_mutagen = True
+                    else:
+                        with open(ytdlp_bin, "rb") as _yf:
+                            has_mutagen = not _yf.read(2) == b"#!"
+                if not has_mutagen:
+                    import importlib.util
+                    has_mutagen = importlib.util.find_spec("mutagen") is not None
+            except Exception:
+                has_mutagen = False
+            if audio_ext in ("m4a", "mp3") or has_mutagen:
+                cmd.extend(["--embed-thumbnail", "--convert-thumbnails", "jpg"])
     else:
         cmd.extend(["--merge-output-format", merge_fmt])
     cmd.extend(["-o", output_path])
@@ -596,7 +639,8 @@ def handle_ytdlp_download(msg):
                 report("failed", status_label=f"Output validation failed: {probe_info}", error=probe_info)
                 return
             log(f"yt-dlp download completed successfully! (jobId: {job_id})")
-            report("complete", status_label=f"Saved to Downloads: {filename}", output_file=output_path)
+            saved_rel = f"{safe_sub}/{filename}" if safe_sub else filename
+            report("complete", status_label=f"Saved to Downloads/{saved_rel}", output_file=output_path)
         else:
             error_detail = next((l for l in reversed(last_output_lines) if "ERROR" in l.upper()), None)
             if not error_detail and last_output_lines:
@@ -624,21 +668,21 @@ def handle_ytdlp_download(msg):
         report("failed", status_label=f"yt-dlp Error: {str(e)}", error=str(e))
     finally:
         unregister_process(job_id)
-        # Clean up any loose sidecar subtitle files created during this job when embedding into MKV
-        if wants_subs:
-            sub_exts = (".vtt", ".srt", ".ass", ".ssa", ".ttml", ".srv1", ".srv2", ".srv3", ".lrc", ".json3")
+        # Clean up any loose sidecar subtitle/thumbnail files created during this job
+        if wants_subs or audio_only:
+            sidecar_exts = (".vtt", ".srt", ".ass", ".ssa", ".ttml", ".srv1", ".srv2", ".srv3", ".lrc", ".json3", ".jpg", ".jpeg", ".png", ".webp")
             try:
                 for entry in os.listdir(out_dir):
                     if entry in preexisting_files:
                         continue
                     low = entry.lower()
-                    if entry.startswith(out_stem) and low.endswith(sub_exts):
+                    if entry.startswith(out_stem) and low.endswith(sidecar_exts):
                         sidecar = os.path.join(out_dir, entry)
                         try:
                             os.remove(sidecar)
-                            log(f"Removed sidecar subtitle file after embed: {entry}")
+                            log(f"Removed sidecar file after embed: {entry}")
                         except Exception as s_err:
-                            log(f"Warning: could not remove sidecar subtitle {entry}: {s_err}")
+                            log(f"Warning: could not remove sidecar {entry}: {s_err}")
             except Exception:
                 pass
         if sub_temp_dir and os.path.exists(sub_temp_dir):
@@ -810,6 +854,123 @@ def handle_download_and_mux(msg):
                 except Exception:
                     pass
 
+def handle_fetch_playlist(msg):
+    job_id = msg.get("jobId") or msg.get("itemId")
+    url = msg.get("url")
+    cookies = msg.get("cookies")
+
+    def report(status, status_label=None, error=None, playlist=None):
+        out = {"status": status}
+        if job_id:
+            out["jobId"] = job_id
+        if status_label is not None:
+            out["statusLabel"] = status_label
+        if error is not None:
+            out["error"] = error
+        if playlist is not None:
+            out["playlist"] = playlist
+        send_message(out)
+
+    if not url:
+        report("failed", status_label="Missing playlist URL", error="url is required")
+        return
+
+    ytdlp_bin = find_ytdlp()
+    if not ytdlp_bin:
+        ytdlp_bin = auto_download_ytdlp(job_id=job_id)
+    if not ytdlp_bin:
+        report("failed", status_label="yt-dlp is not available", error="yt-dlp not found")
+        return
+
+    cookie_file = None
+    try:
+        cmd = [
+            ytdlp_bin,
+            "--flat-playlist",
+            "-J",
+            "--no-warnings",
+            "--playlist-end", "150",
+        ]
+        if cookies:
+            cookie_file = os.path.join(tempfile.gettempdir(), f"ms_pl_cookies_{uuid.uuid4().hex}.txt")
+            with open(cookie_file, "w", encoding="utf-8") as cf:
+                cf.write(cookies)
+            try:
+                os.chmod(cookie_file, 0o600)
+            except Exception:
+                pass
+            with TEMP_COOKIE_FILES_LOCK:
+                TEMP_COOKIE_FILES.add(cookie_file)
+            cmd.extend(["--cookies", cookie_file])
+        cmd.append(url)
+
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=45,
+            **popen_platform_kwargs()
+        )
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            err_msg = (proc.stderr or "").strip().splitlines()[-1] if proc.stderr else f"Exit code {proc.returncode}"
+            report("failed", status_label=f"Playlist fetch failed: {err_msg}", error=err_msg)
+            return
+
+        root = json.loads(proc.stdout)
+        entries = root.get("entries") or []
+        videos = []
+        seen = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            vid = str(entry.get("id") or "").strip()
+            if len(vid) != 11 or vid in seen:
+                continue
+            seen.add(vid)
+            title = str(entry.get("title") or "").strip() or f"YouTube Video {vid}"
+            if title in ("[Deleted video]", "[Private video]"):
+                continue
+            channel = (entry.get("uploader") or entry.get("channel") or "").strip() or None
+            dur = int(entry.get("duration") or 0)
+            videos.append({
+                "videoId": vid,
+                "url": f"https://www.youtube.com/watch?v={vid}",
+                "title": title,
+                "channel": channel,
+                "durationSec": dur,
+                "thumbnailUrl": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                "index": len(videos) + 1,
+            })
+
+        if not videos:
+            report("failed", status_label="No downloadable videos found in playlist", error="empty playlist")
+            return
+
+        playlist = {
+            "playlistId": str(root.get("id") or ""),
+            "url": str(root.get("webpage_url") or url),
+            "title": str(root.get("title") or "YouTube Playlist").strip(),
+            "author": (root.get("uploader") or root.get("channel") or "").strip() or None,
+            "videos": videos,
+        }
+        report("complete", status_label=f"Loaded {len(videos)} playlist videos", playlist=playlist)
+    except Exception as e:
+        report("failed", status_label=f"Playlist fetch error: {e}", error=str(e))
+    finally:
+        if cookie_file:
+            with TEMP_COOKIE_FILES_LOCK:
+                TEMP_COOKIE_FILES.discard(cookie_file)
+            if os.path.exists(cookie_file):
+                try:
+                    os.remove(cookie_file)
+                except Exception:
+                    pass
+
+
 def main():
     while True:
         try:
@@ -832,6 +993,9 @@ def main():
                 t.start()
             elif action == "download_and_mux":
                 t = threading.Thread(target=handle_download_and_mux, args=(msg,), daemon=True)
+                t.start()
+            elif action == "fetch_playlist":
+                t = threading.Thread(target=handle_fetch_playlist, args=(msg,), daemon=True)
                 t.start()
             elif action == "cancel":
                 target_job = msg.get("jobId") or msg.get("itemId")

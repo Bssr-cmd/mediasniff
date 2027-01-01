@@ -10,6 +10,54 @@ import { MSG_TYPE, generateMediaId, ERROR_TYPE, classifyError } from '../shared/
 export const MEDIA_SNIFF_BUILD = 'YT-AUDIO-FIX-2026-09-14-01';
 console.log('[MediaSniff SW] Build:', MEDIA_SNIFF_BUILD);
 
+const STORAGE_KEY_UI_MODE = 'uiDisplayMode';
+let currentUiDisplayMode = 'popup';
+
+async function applyUiDisplayMode(mode = 'popup') {
+  const isSidePanel = mode === 'sidepanel';
+  currentUiDisplayMode = isSidePanel ? 'sidepanel' : 'popup';
+  try {
+    await chrome.sidePanel?.setOptions?.({ path: 'popup/popup.html', enabled: true });
+  } catch (_) {}
+  try {
+    if (isSidePanel) {
+      await chrome.action?.setPopup?.({ popup: '' });
+      await chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true });
+    } else {
+      await chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: false });
+      await chrome.action?.setPopup?.({ popup: 'popup/popup.html' });
+    }
+  } catch (_) {}
+}
+
+async function syncUiDisplayModeFromStorage() {
+  try {
+    const data = await chrome.storage?.local?.get?.({ [STORAGE_KEY_UI_MODE]: 'popup' });
+    await applyUiDisplayMode(data?.[STORAGE_KEY_UI_MODE] || 'popup');
+  } catch (_) {
+    await applyUiDisplayMode('popup');
+  }
+}
+
+syncUiDisplayModeFromStorage();
+chrome.runtime?.onInstalled?.addListener(() => { syncUiDisplayModeFromStorage(); });
+chrome.runtime?.onStartup?.addListener(() => { syncUiDisplayModeFromStorage(); });
+
+// Fallback safety net if user clicks action before setPopup / setPanelBehavior finishes on cold boot
+chrome.action?.onClicked?.addListener((tab) => {
+  if (currentUiDisplayMode === 'sidepanel') {
+    if (tab?.windowId != null) {
+      chrome.sidePanel?.open?.({ windowId: tab.windowId }).catch(() => {});
+    }
+    applyUiDisplayMode('sidepanel');
+  } else {
+    chrome.action?.setPopup?.({ popup: 'popup/popup.html' });
+    if (typeof chrome.action?.openPopup === 'function') {
+      chrome.action.openPopup(tab?.windowId != null ? { windowId: tab.windowId } : undefined).catch(() => {});
+    }
+  }
+});
+
 // ─── Native Messaging Bridge ─────────────────────────────────────────
 // Single managed connection to the native companion app (coapp.py).
 // The service worker is the ONLY context allowed to call connectNative in MV3.
@@ -21,7 +69,9 @@ class NativeMessagingBridge {
     this._port = null;
     this._connected = false;
     this._listeners = new Map();    // itemId -> { onMessage, onDone }
-    this._pendingPing = null;       // resolve/reject for ping
+    this._pendingPing = null;       // resolve for active ping
+    this._inflightPing = null;      // shared Promise for concurrent ping() calls
+    this._connectPromise = null;    // shared Promise for concurrent connect() calls
     this._reconnectTimer = null;
   }
 
@@ -47,50 +97,67 @@ class NativeMessagingBridge {
   /** Open a persistent port to the native host. Returns true if connected. */
   async connect() {
     if (this._connected && this._port) return true;
-    if (!(await this._hasPermission())) return false;
+    if (this._connectPromise) return this._connectPromise;
 
-    try {
-      this._port = chrome.runtime.connectNative(NATIVE_HOST);
-      this._connected = true;
+    this._connectPromise = (async () => {
+      if (!(await this._hasPermission())) return false;
+      try {
+        this._port = chrome.runtime.connectNative(NATIVE_HOST);
+        this._connected = true;
 
-      this._port.onMessage.addListener((msg) => this._handleMessage(msg));
-      this._port.onDisconnect.addListener(() => this._handleDisconnect());
+        this._port.onMessage.addListener((msg) => this._handleMessage(msg));
+        this._port.onDisconnect.addListener(() => this._handleDisconnect());
 
-      console.log('[MediaSniff NativeBridge] Connected to', NATIVE_HOST);
-      return true;
-    } catch (e) {
-      console.warn('[MediaSniff NativeBridge] Failed to connect:', e.message);
-      this._connected = false;
-      this._port = null;
-      return false;
-    }
+        console.log('[MediaSniff NativeBridge] Connected to', NATIVE_HOST);
+        return true;
+      } catch (e) {
+        console.warn('[MediaSniff NativeBridge] Failed to connect:', e.message);
+        this._connected = false;
+        this._port = null;
+        return false;
+      } finally {
+        this._connectPromise = null;
+      }
+    })();
+
+    return this._connectPromise;
   }
 
-  /** Send a ping and wait for pong. Resolves true/false. Timeout 3s. */
+  /** Send a ping and wait for pong. Deduplicates concurrent pings safely. */
   async ping() {
-    const connected = await this.connect();
-    if (!connected) return false;
+    if (this._inflightPing) return this._inflightPing;
 
-    return new Promise((resolve) => {
-      const timeout = setTimeout(() => {
-        this._pendingPing = null;
-        resolve(false);
-      }, 3000);
+    this._inflightPing = (async () => {
+      const connected = await this.connect();
+      if (!connected) return false;
 
-      this._pendingPing = (msg) => {
-        clearTimeout(timeout);
-        this._pendingPing = null;
-        resolve(msg && msg.status === 'pong');
-      };
+      return await new Promise((resolve) => {
+        const timeout = setTimeout(() => {
+          this._pendingPing = null;
+          resolve(false);
+        }, 3000);
 
-      try {
-        this._port.postMessage({ action: 'ping' });
-      } catch (e) {
-        clearTimeout(timeout);
-        this._pendingPing = null;
-        resolve(false);
-      }
-    });
+        this._pendingPing = (msg) => {
+          clearTimeout(timeout);
+          this._pendingPing = null;
+          resolve(Boolean(msg && msg.status === 'pong'));
+        };
+
+        try {
+          this._port.postMessage({ action: 'ping' });
+        } catch (e) {
+          clearTimeout(timeout);
+          this._pendingPing = null;
+          resolve(false);
+        }
+      });
+    })();
+
+    try {
+      return await this._inflightPing;
+    } finally {
+      this._inflightPing = null;
+    }
   }
 
   /** Send a download command to the native app. Returns immediately.
@@ -166,6 +233,10 @@ class NativeMessagingBridge {
     console.warn('[MediaSniff NativeBridge] Disconnected:', err?.message || 'unknown');
     this._connected = false;
     this._port = null;
+    if (this._pendingPing) {
+      try { this._pendingPing({ status: 'disconnected' }); } catch (_) {}
+      this._pendingPing = null;
+    }
 
     // Fail all pending listeners with correlation
     for (const [itemId, listener] of this._listeners) {
@@ -305,6 +376,411 @@ function getActiveYouTubeVideoId(tabUrl) {
   }
 }
 
+function extractYouTubePlaylistId(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    if (!host.includes('youtube.com') && !host.includes('youtu.be') && !host.includes('youtube-nocookie.com')) {
+      return null;
+    }
+    const listId = u.searchParams.get('list');
+    if (listId && /^[a-zA-Z0-9_-]{4,}$/.test(listId)) {
+      return listId;
+    }
+  } catch (_) {}
+  const m = String(rawUrl).match(/[?&]list=([a-zA-Z0-9_-]{4,})/);
+  return m ? m[1] : null;
+}
+
+async function computeYouTubeAuthHeaders() {
+  try {
+    const origin = 'https://www.youtube.com';
+    let cookies = [];
+    if (chrome.cookies?.getAll) {
+      cookies = await chrome.cookies.getAll({ domain: '.youtube.com' });
+    }
+    const getVal = (name) => cookies.find(c => c.name === name)?.value || null;
+    const sapisid = getVal('SAPISID') || getVal('__Secure-3PAPISID');
+    const apisid1p = getVal('__Secure-1PAPISID');
+    const apisid3p = getVal('__Secure-3PAPISID');
+    const ts = Math.floor(Date.now() / 1000);
+    const sha1Hex = async (str) => {
+      const buf = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(str));
+      return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+    };
+    const authParts = [];
+    if (sapisid) authParts.push(`SAPISIDHASH ${ts}_${await sha1Hex(`${ts} ${sapisid} ${origin}`)}`);
+    if (apisid1p) authParts.push(`SAPISID1PHASH ${ts}_${await sha1Hex(`${ts} ${apisid1p} ${origin}`)}`);
+    if (apisid3p) authParts.push(`SAPISID3PHASH ${ts}_${await sha1Hex(`${ts} ${apisid3p} ${origin}`)}`);
+    return {
+      ok: authParts.length > 0,
+      authorization: authParts.join(' ') || null,
+      hasCookies: cookies.length > 0
+    };
+  } catch (err) {
+    return { ok: false, authorization: null, hasCookies: false, error: err.message };
+  }
+}
+
+async function extractPlaylistFromYouTubeTab(tabId, listId) {
+  if (tabId == null || !chrome.scripting?.executeScript) return null;
+  try {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab?.url || extractYouTubePlaylistId(tab.url) !== listId) return null;
+
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: 'MAIN',
+      func: (targetListId) => {
+        try {
+          const out = { title: '', author: '', videos: [] };
+          const seen = new Set();
+          const parseDur = (raw) => {
+            if (!raw) return 0;
+            const parts = String(raw).trim().split(':').map(n => parseInt(n, 10)).filter(n => !isNaN(n));
+            if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+            if (parts.length === 2) return parts[0] * 60 + parts[1];
+            if (parts.length === 1) return parts[0];
+            return 0;
+          };
+          const add = (vid, title, channel, durSec) => {
+            if (!vid || !/^[a-zA-Z0-9_-]{11}$/.test(vid) || seen.has(vid)) return;
+            seen.add(vid);
+            out.videos.push({
+              videoId: vid,
+              url: 'https://www.youtube.com/watch?v=' + vid,
+              title: String(title || '').trim() || ('YouTube Video ' + vid),
+              channel: channel ? String(channel).trim() : null,
+              durationSec: Number(durSec) || 0,
+              thumbnailUrl: 'https://i.ytimg.com/vi/' + vid + '/hqdefault.jpg',
+              index: out.videos.length + 1
+            });
+          };
+
+          // 1. Live DOM playlist panel / playlist page renderers
+          const panelTitleEl = document.querySelector(
+            'ytd-playlist-panel-renderer #header-description h3, ' +
+            'ytd-playlist-panel-renderer .title, ' +
+            'ytd-playlist-header-renderer h1, ' +
+            'yt-dynamic-sizing-formatted-string#text'
+          );
+          if (panelTitleEl?.textContent) out.title = panelTitleEl.textContent.trim();
+
+          const rows = document.querySelectorAll(
+            'ytd-playlist-panel-video-renderer, ytm-playlist-panel-video-renderer, ytd-playlist-video-renderer'
+          );
+          for (const row of rows) {
+            const link = row.querySelector('a#wc-endpoint, a#video-title, a[href*="v="]');
+            const href = link?.getAttribute('href') || '';
+            const vm = href.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+            if (!vm) continue;
+            const titleEl = row.querySelector('#video-title, .playlist-video-title, span#video-title');
+            const chanEl = row.querySelector('#byline, ytd-channel-name a, #channel-name a, #byline-container');
+            const durEl = row.querySelector('ytd-thumbnail-overlay-time-status-renderer #text, badge-shape .badge-shape-wiz__text, .ytp-time-duration');
+            add(vm[1], titleEl?.textContent || link?.getAttribute('title') || '', chanEl?.textContent || '', parseDur(durEl?.textContent));
+          }
+
+          // 2. Fallback/supplement from live YouTube app state (ytd-app or window.ytInitialData)
+          if (out.videos.length === 0) {
+            const ytText = (obj) => {
+              if (!obj || typeof obj !== 'object') return '';
+              if (typeof obj.simpleText === 'string' && obj.simpleText.trim()) return obj.simpleText.trim();
+              if (typeof obj.content === 'string' && obj.content.trim()) return obj.content.trim();
+              if (Array.isArray(obj.runs)) return obj.runs.map(r => r?.text || '').join('').trim();
+              return '';
+            };
+            const roots = [
+              document.querySelector('ytd-app')?.data?.response,
+              window.ytInitialData
+            ].filter(Boolean);
+            const walk = (node) => {
+              if (!node || typeof node !== 'object') return;
+              if (Array.isArray(node)) { for (const x of node) walk(x); return; }
+              if (!out.title && node.playlistPanelRenderer) {
+                out.title = ytText(node.playlistPanelRenderer.titleText) || String(node.playlistPanelRenderer.title || '').trim();
+              }
+              if (!out.title && node.playlistHeaderRenderer) {
+                out.title = ytText(node.playlistHeaderRenderer.title);
+                out.author = ytText(node.playlistHeaderRenderer.ownerText);
+              }
+              if (node.playlistPanelVideoRenderer) {
+                const p = node.playlistPanelVideoRenderer;
+                add(p.videoId, ytText(p.title), ytText(p.longBylineText) || ytText(p.shortBylineText), parseDur(ytText(p.lengthText)));
+              }
+              if (node.playlistVideoRenderer) {
+                const p = node.playlistVideoRenderer;
+                add(p.videoId, ytText(p.title), ytText(p.shortBylineText) || ytText(p.longBylineText), parseInt(p.lengthSeconds, 10) || parseDur(ytText(p.lengthText)));
+              }
+              for (const v of Object.values(node)) {
+                if (v && typeof v === 'object') walk(v);
+              }
+            };
+            for (const r of roots) walk(r);
+          }
+
+          if (out.videos.length === 0) return null;
+          return {
+            playlistId: targetListId,
+            url: location.href,
+            title: out.title || document.title.replace(/\s*-\s*YouTube$/i, '').trim() || ('YouTube Playlist (' + targetListId + ')'),
+            author: out.author || null,
+            videos: out.videos
+          };
+        } catch (_) {
+          return null;
+        }
+      },
+      args: [listId]
+    });
+    const res = results?.[0]?.result;
+    return res?.videos?.length > 0 ? res : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function fetchYouTubePlaylist(playlistUrl, tabId = null) {
+  const listId = extractYouTubePlaylistId(playlistUrl);
+  if (!listId) {
+    throw new Error('Not a valid YouTube playlist URL (missing ?list= parameter).');
+  }
+
+  // Strategy 1: Read directly from the open YouTube tab (handles Mixes RD..., Watch Later, Liked, private playlists)
+  if (tabId != null) {
+    const tabPlaylist = await extractPlaylistFromYouTubeTab(tabId, listId);
+    if (tabPlaylist) return tabPlaylist;
+  }
+
+  const watchVid = getActiveYouTubeVideoId(playlistUrl);
+  const canonicalUrl = `https://www.youtube.com/playlist?list=${encodeURIComponent(listId)}`;
+  const isMixOrRadio = listId.startsWith('RD');
+  const auth = await computeYouTubeAuthHeaders();
+  const items = [];
+  const seenIds = new Set();
+  let playlistTitle = null;
+  let playlistAuthor = null;
+
+  const ytText = (obj) => {
+    if (!obj || typeof obj !== 'object') return '';
+    if (typeof obj.simpleText === 'string' && obj.simpleText.trim()) return obj.simpleText.trim();
+    if (typeof obj.content === 'string' && obj.content.trim()) return obj.content.trim();
+    if (Array.isArray(obj.runs)) {
+      return obj.runs.map(r => (r && typeof r.text === 'string' ? r.text : '')).join('').trim();
+    }
+    return '';
+  };
+
+  const parseDurationLabel = (raw) => {
+    if (!raw || typeof raw !== 'string') return 0;
+    const parts = raw.trim().split(':').map(p => parseInt(p, 10)).filter(n => !isNaN(n));
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 1) return parts[0];
+    return 0;
+  };
+
+  const addItem = (vid, rawTitle, rawChannel, durSec) => {
+    if (!vid || typeof vid !== 'string' || !/^[a-zA-Z0-9_-]{11}$/.test(vid) || seenIds.has(vid)) return;
+    seenIds.add(vid);
+    const title = String(rawTitle || '').trim() || `YouTube Video ${vid}`;
+    const chan = rawChannel ? String(rawChannel).trim() : '';
+    items.push({
+      videoId: vid,
+      url: `https://www.youtube.com/watch?v=${vid}`,
+      title,
+      channel: (chan && chan !== '•') ? chan : null,
+      durationSec: Number(durSec) || 0,
+      thumbnailUrl: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+      index: items.length + 1
+    });
+  };
+
+  const walkJson = (node, continuations) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const el of node) walkJson(el, continuations);
+      return;
+    }
+
+    if (!playlistTitle && node.playlistPanelRenderer) {
+      playlistTitle = ytText(node.playlistPanelRenderer.titleText) || String(node.playlistPanelRenderer.title || '').trim() || null;
+      playlistAuthor = playlistAuthor || ytText(node.playlistPanelRenderer.longBylineText) || null;
+    }
+    if (!playlistTitle && node.playlistHeaderRenderer) {
+      const hdr = node.playlistHeaderRenderer;
+      playlistTitle = ytText(hdr.title) || null;
+      playlistAuthor = ytText(hdr.ownerText) || null;
+    }
+    if (!playlistTitle && node.playlistMetadataRenderer?.title) {
+      playlistTitle = String(node.playlistMetadataRenderer.title).trim() || null;
+    }
+    if (!playlistTitle && node.pageHeaderViewModel?.title?.dynamicTextViewModel?.text?.content) {
+      playlistTitle = String(node.pageHeaderViewModel.title.dynamicTextViewModel.text.content).trim() || null;
+    }
+
+    if (node.playlistVideoRenderer) {
+      const pvr = node.playlistVideoRenderer;
+      const vid = pvr.videoId;
+      const title = ytText(pvr.title);
+      const chan = ytText(pvr.shortBylineText) || ytText(pvr.longBylineText);
+      const dur = parseInt(pvr.lengthSeconds, 10) || parseDurationLabel(ytText(pvr.lengthText));
+      if (vid && title) addItem(vid, title, chan, dur);
+    }
+
+    if (node.playlistPanelVideoRenderer) {
+      const ppr = node.playlistPanelVideoRenderer;
+      const vid = ppr.videoId;
+      const title = ytText(ppr.title);
+      const chan = ytText(ppr.longBylineText) || ytText(ppr.shortBylineText);
+      const dur = parseDurationLabel(ytText(ppr.lengthText));
+      if (vid && title) addItem(vid, title, chan, dur);
+    }
+
+    if (node.musicResponsiveListItemRenderer) {
+      const mr = node.musicResponsiveListItemRenderer;
+      const vid = mr.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint?.videoId;
+      if (vid) {
+        const cols = Array.isArray(mr.flexColumns) ? mr.flexColumns : [];
+        const t = ytText(cols[0]?.musicResponsiveListItemFlexColumnRenderer?.text);
+        const ch = ytText(cols[1]?.musicResponsiveListItemFlexColumnRenderer?.text).split('•')[0].trim();
+        addItem(vid, t, ch, 0);
+      }
+    }
+
+    const tok = node.continuationCommand?.token;
+    if (typeof tok === 'string' && tok.trim() && !continuations.includes(tok)) {
+      continuations.push(tok);
+    }
+
+    for (const val of Object.values(node)) {
+      if (val && typeof val === 'object') walkJson(val, continuations);
+    }
+  };
+
+  const postBrowseOrNext = async (endpoint, payload) => {
+    try {
+      await setYouTubeHeadersSessionRule({
+        clientName: 'WEB',
+        origin: 'https://www.youtube.com',
+        referer: watchVid ? `https://www.youtube.com/watch?v=${watchVid}&list=${listId}` : canonicalUrl
+      });
+      const headers = {
+        'Content-Type': 'application/json',
+        'X-YouTube-Client-Name': '1',
+        'X-YouTube-Client-Version': '2.20260401.00.00'
+      };
+      if (auth.authorization) {
+        headers['Authorization'] = auth.authorization;
+        headers['X-Goog-AuthUser'] = '0';
+        headers['X-Origin'] = 'https://www.youtube.com';
+      }
+      const resp = await fetch(`https://www.youtube.com/youtubei/v1/${endpoint}?prettyPrint=false`, {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify(payload)
+      });
+      if (!resp.ok) return null;
+      return await resp.json();
+    } catch (_) {
+      return null;
+    }
+  };
+
+  const webCtx = {
+    client: {
+      clientName: 'WEB',
+      clientVersion: '2.20260401.00.00',
+      hl: 'en',
+      gl: 'US'
+    }
+  };
+
+  if (!isMixOrRadio) {
+    const browseId = listId.startsWith('VL') ? listId : `VL${listId}`;
+    const continuations = [];
+    const browseRoot = await postBrowseOrNext('browse', { browseId, context: webCtx });
+    if (browseRoot) walkJson(browseRoot, continuations);
+
+    let page = 0;
+    while (continuations.length > 0 && items.length < 200 && page < 2) {
+      const tok = continuations.shift();
+      page++;
+      const contRoot = await postBrowseOrNext('browse', { continuation: tok, context: webCtx });
+      if (contRoot) walkJson(contRoot, continuations);
+    }
+  }
+
+  if (items.length === 0) {
+    const nextPayload = { playlistId: listId, context: webCtx };
+    if (watchVid) nextPayload.videoId = watchVid;
+    const nextRoot = await postBrowseOrNext('next', nextPayload);
+    if (nextRoot) walkJson(nextRoot, []);
+  }
+
+  if (items.length === 0) {
+    const htmlUrls = [];
+    if (watchVid) {
+      htmlUrls.push(`https://www.youtube.com/watch?v=${encodeURIComponent(watchVid)}&list=${encodeURIComponent(listId)}`);
+    }
+    if (!isMixOrRadio) {
+      htmlUrls.push(canonicalUrl);
+    }
+    for (const hUrl of htmlUrls) {
+      try {
+        const resp = await fetch(hUrl, { credentials: 'include' });
+        if (resp.ok) {
+          const html = await resp.text();
+          const initialData = _extractBalancedJson(html, 'ytInitialData');
+          if (initialData) walkJson(initialData, []);
+          if (items.length > 0) break;
+        }
+      } catch (_) {}
+    }
+  }
+
+  // Optional coapp fallback if Innertube returned empty and companion app is connected
+  if (items.length === 0 && await nativeBridge.ping()) {
+    const nativeTargetUrl = watchVid ? `https://www.youtube.com/watch?v=${encodeURIComponent(watchVid)}&list=${encodeURIComponent(listId)}` : canonicalUrl;
+    try {
+      const cookies = await extractNetscapeCookies(nativeTargetUrl);
+      const jobId = `plfetch_${Date.now()}`;
+      const nativeRes = await new Promise((resolve) => {
+        nativeBridge.sendDownload(jobId, {
+          action: 'fetch_playlist',
+          jobId,
+          url: nativeTargetUrl,
+          ...(cookies ? { cookies } : {})
+        }, {
+          onProgress: () => {},
+          onComplete: (msg) => resolve(msg?.playlist || null),
+          onFailed: () => resolve(null)
+        });
+      });
+      if (nativeRes?.videos?.length > 0) {
+        return nativeRes;
+      }
+    } catch (_) {}
+  }
+
+  if (activeDownloads.size === 0 && !playlistBatchState.active && !streamToDiskBatchActive) {
+    clearYouTubeHeadersSessionRule({ force: true }).catch(() => {});
+  }
+
+  if (items.length === 0) {
+    throw new Error('Could not load playlist videos. Make sure the playlist is public or you are signed in.');
+  }
+
+  return {
+    playlistId: listId,
+    url: watchVid ? `https://www.youtube.com/watch?v=${encodeURIComponent(watchVid)}&list=${encodeURIComponent(listId)}` : canonicalUrl,
+    title: playlistTitle || `YouTube Playlist (${listId})`,
+    author: playlistAuthor || null,
+    videos: items
+  };
+}
+
 // Eagerly restore all tabs from storage on service worker spin-up
 const storageInitPromise = (async () => {
   try {
@@ -372,8 +848,10 @@ async function dispatchToOffscreen(payload) {
       chrome.runtime.sendMessage(payload, (resp) => {
         if (chrome.runtime.lastError) {
           resolve({ error: chrome.runtime.lastError.message });
+        } else if (resp && resp.received) {
+          resolve(resp);
         } else {
-          resolve(resp || { received: true });
+          resolve({ error: 'Offscreen document did not acknowledge message' });
         }
       });
     });
@@ -425,11 +903,26 @@ const IGNORE_PATTERNS = [
 const MIN_CONTENT_LENGTH = 50000; // 50KB minimum for direct audio files
 const MIN_VIDEO_LENGTH = 500000; // 500KB minimum for direct video files (VDH 5e5 threshold)
 const HEADERS_CACHE_TTL_MS = 10 * 60 * 1000; // 600s cache TTL (VDH Zb parity)
+const ALLOWED_CAPTURED_HEADERS = new Set(['referer', 'origin', 'authorization']);
+
+function stripSensitiveMediaFields(item) {
+  if (!item || typeof item !== 'object' || !('requestHeaders' in item)) return item;
+  const { requestHeaders: _omit, ...rest } = item;
+  return rest;
+}
 
 function storeRequestHeaders(url, headersArr) {
   if (!url || !Array.isArray(headersArr) || headersArr.length === 0) return;
+  const filtered = [];
+  for (const h of headersArr) {
+    const lower = (h?.name || '').toLowerCase();
+    if (!h?.value || !ALLOWED_CAPTURED_HEADERS.has(lower)) continue;
+    filtered.push({ name: h.name, value: h.value });
+  }
+  if (filtered.length === 0) return;
+
   const now = Date.now();
-  const entry = { timeStamp: now, headers: headersArr.map(h => ({ name: h.name, value: h.value })) };
+  const entry = { timeStamp: now, headers: filtered };
   requestHeadersCache.set(url, entry);
   // Bounded cleanup of stale entries
   if (requestHeadersCache.size > 500) {
@@ -461,8 +954,23 @@ function getCapturedRequestHeaders(url) {
   return null;
 }
 
+function sanitizeDownloadPath(rawPath, fallbackExt = '.mp4') {
+  const str = String(rawPath || '').replace(/\\/g, '/');
+  const parts = str.split('/').filter(Boolean);
+  if (parts.length <= 1) {
+    return sanitizeFilename(parts[0] || rawPath, fallbackExt);
+  }
+  const filePart = sanitizeFilename(parts.pop(), fallbackExt);
+  const dirParts = parts
+    .map(d => sanitizeFilename(d, ''))
+    .filter(d => d && d !== '.' && d !== '..')
+    .map(d => d.replace(/\.+$/, '').trim())
+    .filter(Boolean);
+  return dirParts.length > 0 ? `${dirParts.join('/')}/${filePart}` : filePart;
+}
+
 function registerDownloadFilename(url, filename) {
-  const clean = sanitizeFilename(filename, '.mp4');
+  const clean = sanitizeDownloadPath(filename, '.mp4');
   if (url && clean) {
     pendingDownloadUrlFilenames.set(url, { filename: clean, expiresAt: Date.now() + 120000 });
   }
@@ -470,9 +978,11 @@ function registerDownloadFilename(url, filename) {
 }
 
 function toAsciiFallbackFilename(filename) {
-  const m = String(filename || '').match(/(\.[a-z0-9]{2,5})$/i);
+  const parts = String(filename || '').replace(/\\/g, '/').split('/').filter(Boolean);
+  const baseName = parts.pop() || '';
+  const m = baseName.match(/(\.[a-z0-9]{2,5})$/i);
   const ext = m ? m[1].toLowerCase() : '.mp4';
-  const rawStem = m ? String(filename).slice(0, -m[1].length) : String(filename || '');
+  const rawStem = m ? baseName.slice(0, -m[1].length) : baseName;
   let ascii = rawStem
     .replace(/[^A-Za-z0-9 \-().]/g, '')
     .replace(/\s+/g, ' ')
@@ -480,7 +990,10 @@ function toAsciiFallbackFilename(filename) {
     .replace(/^[\s.]+|[\s.]+$/g, '');
   if (ascii.length > 80) ascii = ascii.slice(0, 80).trim();
   if (!ascii) ascii = `MediaSniff_${Date.now()}`;
-  return `${ascii}${ext}`;
+  const asciiDirs = parts
+    .map(d => d.replace(/[^A-Za-z0-9 \-().]/g, '').replace(/\s+/g, ' ').trim().replace(/^[\s.]+|[\s.]+$/g, '').slice(0, 60))
+    .filter(Boolean);
+  return asciiDirs.length > 0 ? `${asciiDirs.join('/')}/${ascii}${ext}` : `${ascii}${ext}`;
 }
 
 function downloadWithFilename(dlOptions, callback) {
@@ -1894,6 +2407,1263 @@ async function parseDASHManifest(item, content, url, tabId = null) {
     pruneDuplicateTabMedia(tabId, item);
   }
 }
+
+// ─── Download Queue, History & Batch Engine ────────────────────────
+const STORAGE_KEY_BATCH = 'ms_playlist_batch_v1';
+const STORAGE_KEY_HISTORY = 'ms_download_history_v1';
+const MAX_DOWNLOAD_HISTORY = 50;
+
+const playlistBatchState = {
+  active: false,
+  cancelled: false,
+  playlistId: '',
+  playlistTitle: '',
+  playlistFolder: '',
+  total: 0,
+  completed: 0,
+  failed: 0,
+  concurrency: 2,
+  items: [], // Array of { itemId, videoId, index, title, channel, thumbnailUrl, durationSec, status, percent, statusLabel, speedLabel, error, retriesLeft, jobPayload }
+  pending: [], // Array of jobPayloads
+  activeJobs: new Map(), // itemId -> { title, percent, statusLabel }
+  lastError: null
+};
+
+let downloadHistory = []; // Array of single-download records (newest first)
+let _persistTimer = null;
+let _persistChain = Promise.resolve();
+const browserDownloadToItem = new Map(); // chrome downloadId -> { itemId, startedAt }
+let _reconcilePromise = null;
+let _batchWatchdogTimer = null;
+
+function ensureBatchWatchdog() {
+  if (playlistBatchState.active && !_batchWatchdogTimer) {
+    _batchWatchdogTimer = setInterval(() => {
+      if (!playlistBatchState.active) {
+        clearInterval(_batchWatchdogTimer);
+        _batchWatchdogTimer = null;
+        return;
+      }
+      reconcileActiveDownloadsAndBatch().catch(() => {});
+    }, 15000);
+  } else if (!playlistBatchState.active && _batchWatchdogTimer) {
+    clearInterval(_batchWatchdogTimer);
+    _batchWatchdogTimer = null;
+  }
+}
+
+function attachDownloadIdToItem(itemId, downloadId) {
+  if (!itemId || !downloadId) return;
+  browserDownloadToItem.set(downloadId, { itemId, startedAt: Date.now() });
+  const batchItem = playlistBatchState.items.find(it => it.itemId === itemId);
+  if (batchItem) {
+    batchItem.downloadId = downloadId;
+  }
+  const histItem = downloadHistory.find(h => h.itemId === itemId);
+  if (histItem) {
+    histItem.downloadId = downloadId;
+  }
+  schedulePersistDownloadState(true);
+}
+
+function completeTrackedItem(itemId, downloadId = null, statusLabel = 'Complete!') {
+  if (!itemId) return;
+  const activeEntry = playlistBatchState.activeJobs.get(itemId);
+  const batchItem = playlistBatchState.items.find(it => it.itemId === itemId);
+  const histItem = downloadHistory.find(h => h.itemId === itemId);
+  const alreadySettledBatch = batchItem && (batchItem.status === 'complete' || batchItem.status === 'failed' || batchItem.status === 'cancelled');
+  const alreadySettledHist = histItem && (histItem.status === 'complete' || histItem.status === 'failed' || histItem.status === 'cancelled');
+
+  if (batchItem && downloadId && !batchItem.downloadId) {
+    batchItem.downloadId = downloadId;
+  }
+  if ((batchItem && !alreadySettledBatch) || activeEntry || activeDownloads.has(itemId) || (histItem && !alreadySettledHist)) {
+    activeDownloads.delete(itemId);
+    if (activeDownloads.size === 0 && !playlistBatchState.active) {
+      clearDownloadHeadersRule();
+      clearYouTubeHeadersSessionRule({ force: true });
+    }
+    upsertSingleHistory({
+      itemId,
+      status: 'complete',
+      percent: 100,
+      statusLabel,
+      speedLabel: '',
+      downloadId: downloadId || undefined,
+      errorType: null
+    });
+    onPlaylistItemProgress(itemId, 'complete', 100, statusLabel, '', null);
+    schedulePersistDownloadState(true);
+    chrome.runtime.sendMessage({
+      type: 'BACKGROUND_DOWNLOAD_PROGRESS',
+      itemId,
+      status: 'complete',
+      percent: 100,
+      statusLabel,
+      speedLabel: '',
+      downloadId: downloadId || undefined,
+      _forwarded: true
+    }).catch(() => {});
+  }
+}
+
+async function queryOffscreenState(timeoutMs = 1200) {
+  try {
+    const hasOffscreen = await chrome.offscreen?.hasDocument?.().catch(() => false);
+    if (!hasOffscreen) return { hasOffscreen: false, ready: false, activeIds: [], recentlyCompleted: [] };
+    const resp = await new Promise((resolve) => {
+      const t = setTimeout(() => resolve(null), timeoutMs);
+      try {
+        chrome.runtime.sendMessage({ type: 'GET_OFFSCREEN_STATE' }, (r) => {
+          clearTimeout(t);
+          if (chrome.runtime.lastError) resolve(null);
+          else resolve(r || null);
+        });
+      } catch (_) {
+        clearTimeout(t);
+        resolve(null);
+      }
+    });
+    return {
+      hasOffscreen: true,
+      ready: Boolean(resp?.ready),
+      activeIds: Array.isArray(resp?.activeIds) ? resp.activeIds : [],
+      recentlyCompleted: Array.isArray(resp?.recentlyCompleted) ? resp.recentlyCompleted : []
+    };
+  } catch (_) {
+    return { hasOffscreen: false, ready: false, activeIds: [], recentlyCompleted: [] };
+  }
+}
+
+async function checkChromeDownloadState(downloadId) {
+  if (!downloadId || !chrome.downloads?.search) return null;
+  try {
+    const results = await chrome.downloads.search({ id: Number(downloadId) });
+    return Array.isArray(results) && results.length > 0 ? results[0] : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+if (chrome.downloads?.onChanged) {
+  chrome.downloads.onChanged.addListener((delta) => {
+    if (!delta?.id || !delta?.state?.current) return;
+    const nextState = delta.state.current;
+    if (nextState !== 'complete' && nextState !== 'interrupted') return;
+
+    (async () => {
+      await stateHydratedPromise;
+      const mapped = browserDownloadToItem.get(delta.id);
+      const itemId = mapped?.itemId
+        || playlistBatchState.items.find(it => it.downloadId === delta.id)?.itemId
+        || downloadHistory.find(h => h.downloadId === delta.id)?.itemId;
+      if (!itemId) return;
+
+      browserDownloadToItem.delete(delta.id);
+      if (nextState === 'complete') {
+        completeTrackedItem(itemId, delta.id, 'Complete!');
+      } else if (nextState === 'interrupted') {
+        const batchItem = playlistBatchState.items.find(it => it.itemId === itemId);
+        const histItem = downloadHistory.find(h => h.itemId === itemId);
+        const isSavingPhase = (batchItem && batchItem.status === 'downloading' && (batchItem.percent || 0) >= 95)
+          || (histItem && histItem.status === 'downloading' && (histItem.percent || 0) >= 95);
+        if (isSavingPhase) {
+          const reason = delta.error?.current || 'Download interrupted';
+          activeDownloads.delete(itemId);
+          upsertSingleHistory({
+            itemId,
+            status: 'failed',
+            percent: 0,
+            statusLabel: reason,
+            speedLabel: '',
+            errorType: reason
+          });
+          onPlaylistItemProgress(itemId, 'failed', 0, reason, '', reason);
+          schedulePersistDownloadState(true);
+        }
+      }
+    })();
+  });
+}
+
+function compactJobPayload(job) {
+  if (!job || !job.item) return null;
+  const it = job.item;
+  return {
+    itemId: job.itemId,
+    title: job.title || it.title || '',
+    downloadType: job.downloadType,
+    item: {
+      id: it.id,
+      type: it.type,
+      source: it.source,
+      youtubeId: it.youtubeId || null,
+      url: it.url || '',
+      pageUrl: it.pageUrl || '',
+      title: it.title || '',
+      author: it.author || '',
+      thumbnail: it.thumbnail || '',
+      totalDuration: Number(it.totalDuration) || 0,
+      streamType: it.streamType || null,
+      mimeType: it.mimeType || null,
+      referer: it.referer || null
+    },
+    options: job.options ? { ...job.options } : {}
+  };
+}
+
+async function persistDownloadStateNow() {
+  if (_persistTimer) {
+    clearTimeout(_persistTimer);
+    _persistTimer = null;
+  }
+  const runPersist = async () => {
+    try {
+      const batchSnapshotToSave = {
+        active: playlistBatchState.active,
+        cancelled: playlistBatchState.cancelled,
+        playlistId: playlistBatchState.playlistId,
+        playlistTitle: playlistBatchState.playlistTitle,
+        playlistFolder: playlistBatchState.playlistFolder,
+        total: playlistBatchState.total,
+        lastError: playlistBatchState.lastError,
+        items: playlistBatchState.items.map(it => ({
+          itemId: it.itemId,
+          videoId: it.videoId,
+          index: it.index,
+          title: it.title,
+          channel: it.channel,
+          thumbnailUrl: it.thumbnailUrl,
+          durationSec: it.durationSec,
+          status: it.status,
+          percent: it.percent,
+          statusLabel: it.statusLabel,
+          speedLabel: it.speedLabel,
+          error: it.error,
+          downloadId: it.downloadId || null,
+          startedAt: it.startedAt || null,
+          retriesLeft: it.retriesLeft,
+          jobPayload: compactJobPayload(it.jobPayload)
+        }))
+      };
+      const historyToSave = downloadHistory.slice(0, MAX_DOWNLOAD_HISTORY).map(h => ({
+        ...h,
+        jobPayload: compactJobPayload(h.jobPayload)
+      }));
+      await chrome.storage.local.set({
+        [STORAGE_KEY_BATCH]: batchSnapshotToSave,
+        [STORAGE_KEY_HISTORY]: historyToSave
+      });
+    } catch (err) {
+      console.warn('[MediaSniff] Failed persisting download state:', err?.message);
+    }
+  };
+  _persistChain = _persistChain.then(runPersist, runPersist);
+  return _persistChain;
+}
+
+function schedulePersistDownloadState(immediate = false) {
+  if (immediate) {
+    persistDownloadStateNow();
+    return;
+  }
+  if (_persistTimer) return;
+  _persistTimer = setTimeout(() => {
+    persistDownloadStateNow();
+  }, 1200);
+}
+
+function isPlaylistItemId(itemId) {
+  return playlistBatchState.items.some(it => it.itemId === itemId);
+}
+
+function upsertSingleHistory({ itemId, item, downloadType, options, status, percent, statusLabel, speedLabel, downloadId, errorType }) {
+  if (!itemId || isPlaylistItemId(itemId)) return;
+  let existing = downloadHistory.find(h => h.itemId === itemId);
+  if (!existing) {
+    const title = (options?.filename || item?.title || item?.filename || 'Download').replace(/\.[^.]+$/, '');
+    existing = {
+      itemId,
+      title,
+      filename: options?.filename || item?.filename || 'download.mp4',
+      url: item?.url || '',
+      source: item?.source || item?.streamType || 'media',
+      thumbnailUrl: item?.thumbnail || (item?.youtubeId ? `https://i.ytimg.com/vi/${item.youtubeId}/hqdefault.jpg` : (options?.thumbnailUrl || '')),
+      downloadType: downloadType || 'stream',
+      status: status || 'downloading',
+      percent: Number(percent) || 0,
+      statusLabel: statusLabel || 'Preparing...',
+      speedLabel: speedLabel || '',
+      downloadId: downloadId || null,
+      errorType: errorType || null,
+      timestamp: Date.now(),
+      jobPayload: item ? compactJobPayload({ itemId, item, downloadType, options }) : null
+    };
+    downloadHistory.unshift(existing);
+    if (downloadHistory.length > MAX_DOWNLOAD_HISTORY) {
+      downloadHistory = downloadHistory.slice(0, MAX_DOWNLOAD_HISTORY);
+    }
+  } else {
+    if ((existing.status === 'complete' || existing.status === 'cancelled') && status === 'downloading') {
+      return;
+    }
+    if (status) existing.status = status;
+    if (percent !== undefined && percent !== null) existing.percent = Number(percent) || 0;
+    if (statusLabel !== undefined) existing.statusLabel = statusLabel;
+    if (speedLabel !== undefined) existing.speedLabel = speedLabel;
+    if (downloadId) existing.downloadId = downloadId;
+    if (errorType !== undefined) existing.errorType = errorType;
+    if (status === 'downloading') existing.timestamp = Date.now();
+  }
+  broadcastDownloadState();
+}
+
+function recordDirectHistory(entry) {
+  downloadHistory.unshift({
+    ...entry,
+    source: 'direct',
+    downloadType: 'direct',
+    speedLabel: '',
+    timestamp: Date.now(),
+    jobPayload: null
+  });
+  if (downloadHistory.length > MAX_DOWNLOAD_HISTORY) {
+    downloadHistory = downloadHistory.slice(0, MAX_DOWNLOAD_HISTORY);
+  }
+  schedulePersistDownloadState(true);
+  broadcastDownloadState();
+}
+
+function getDownloadStateSnapshot() {
+  return {
+    active: Array.from(activeDownloads.values()),
+    history: downloadHistory.map(h => ({
+      itemId: h.itemId,
+      title: h.title,
+      filename: h.filename,
+      url: h.url,
+      source: h.source,
+      thumbnailUrl: h.thumbnailUrl,
+      downloadType: h.downloadType,
+      status: h.status,
+      percent: h.percent,
+      statusLabel: h.statusLabel,
+      speedLabel: h.speedLabel,
+      downloadId: h.downloadId,
+      timestamp: h.timestamp,
+      canRetry: Boolean(h.jobPayload)
+    })),
+    batch: getPlaylistBatchSnapshot()
+  };
+}
+
+function broadcastDownloadState() {
+  chrome.runtime.sendMessage({
+    type: 'DOWNLOAD_STATE_UPDATED',
+    state: getDownloadStateSnapshot()
+  }).catch(() => {});
+}
+
+async function reconcileActiveDownloadsAndBatch() {
+  if (_reconcilePromise) return _reconcilePromise;
+  _reconcilePromise = (async () => {
+    try {
+      const offState = await queryOffscreenState(1200);
+      const activeOffIds = new Set(offState.activeIds || []);
+      let changed = false;
+      let needsPump = false;
+
+      for (const doneEntry of (offState.recentlyCompleted || [])) {
+        if (!doneEntry?.itemId) continue;
+        const batchItem = playlistBatchState.items.find(it => it.itemId === doneEntry.itemId);
+        const histItem = downloadHistory.find(h => h.itemId === doneEntry.itemId);
+        const batchUnsettled = batchItem && batchItem.status !== 'complete' && batchItem.status !== 'failed' && batchItem.status !== 'cancelled';
+        const histUnsettled = histItem && histItem.status === 'downloading';
+        if (batchUnsettled || histUnsettled || playlistBatchState.activeJobs.has(doneEntry.itemId) || activeDownloads.has(doneEntry.itemId)) {
+          if (doneEntry.status === 'complete') {
+            completeTrackedItem(doneEntry.itemId, doneEntry.downloadId || null, doneEntry.statusLabel || 'Complete!');
+          } else {
+            activeDownloads.delete(doneEntry.itemId);
+            upsertSingleHistory({
+              itemId: doneEntry.itemId,
+              status: doneEntry.status,
+              percent: 0,
+              statusLabel: doneEntry.statusLabel || doneEntry.status,
+              speedLabel: '',
+              errorType: doneEntry.errorType || null
+            });
+            onPlaylistItemProgress(doneEntry.itemId, doneEntry.status, 0, doneEntry.statusLabel || doneEntry.status, '', doneEntry.errorType || null);
+            changed = true;
+          }
+        }
+      }
+
+      const now = Date.now();
+      for (const it of playlistBatchState.items) {
+        if (it.status !== 'downloading') continue;
+
+        if (it.downloadId) {
+          const dl = await checkChromeDownloadState(it.downloadId);
+          if (dl?.state === 'complete') {
+            completeTrackedItem(it.itemId, it.downloadId, 'Complete!');
+            changed = true;
+            continue;
+          }
+          if (dl?.state === 'interrupted') {
+            const errReason = dl.error || 'Download interrupted';
+            activeDownloads.delete(it.itemId);
+            onPlaylistItemProgress(it.itemId, 'failed', 0, errReason, '', errReason);
+            changed = true;
+            continue;
+          }
+          if (dl?.state === 'in_progress') {
+            continue;
+          }
+        }
+
+        const isOffActive = offState.ready && activeOffIds.has(it.itemId);
+        const isNativeActive = nativeBridge.isConnected && nativeBridge._listeners.has(it.itemId);
+        const startedAt = it.startedAt || playlistBatchState.activeJobs.get(it.itemId)?.startedAt || 0;
+        const pastGrace = !startedAt || (now - startedAt) > 10000;
+
+        if (!isOffActive && !isNativeActive && pastGrace && (offState.ready || !offState.hasOffscreen)) {
+          playlistBatchState.activeJobs.delete(it.itemId);
+          activeDownloads.delete(it.itemId);
+          it.status = 'queued';
+          it.percent = 0;
+          it.statusLabel = 'Queued to resume';
+          it.speedLabel = '';
+          it.downloadId = null;
+          if (it.jobPayload && !playlistBatchState.pending.some(p => p.itemId === it.itemId)) {
+            playlistBatchState.pending.push(it.jobPayload);
+          }
+          changed = true;
+          needsPump = true;
+        }
+      }
+
+      for (const h of downloadHistory) {
+        if (h.status !== 'downloading') continue;
+        if (h.downloadId) {
+          const dl = await checkChromeDownloadState(h.downloadId);
+          if (dl?.state === 'complete') {
+            completeTrackedItem(h.itemId, h.downloadId, 'Complete!');
+            changed = true;
+            continue;
+          }
+        }
+        const isOffActive = offState.ready && activeOffIds.has(h.itemId);
+        const isNativeActive = nativeBridge.isConnected && nativeBridge._listeners.has(h.itemId);
+        const pastGrace = !h.timestamp || (now - h.timestamp) > 10000;
+        if (!isOffActive && !isNativeActive && pastGrace && (offState.ready || !offState.hasOffscreen)) {
+          activeDownloads.delete(h.itemId);
+          h.status = 'failed';
+          h.statusLabel = 'Interrupted — click Retry';
+          h.speedLabel = '';
+          changed = true;
+        }
+      }
+
+      if (needsPump) {
+        pumpPlaylistBatchQueue();
+      } else if (playlistBatchState.active) {
+        const hasPendingOrActive = playlistBatchState.activeJobs.size > 0 || playlistBatchState.pending.length > 0 ||
+          playlistBatchState.items.some(it => it.status === 'queued' || it.status === 'downloading');
+        if (!hasPendingOrActive) {
+          playlistBatchState.active = false;
+          broadcastPlaylistBatchProgress(true);
+        } else if (playlistBatchState.pending.length > 0 && playlistBatchState.activeJobs.size < playlistBatchState.concurrency) {
+          pumpPlaylistBatchQueue();
+        } else if (changed) {
+          broadcastPlaylistBatchProgress(true);
+        }
+      } else if (changed) {
+        schedulePersistDownloadState(true);
+        broadcastDownloadState();
+      }
+      ensureBatchWatchdog();
+    } catch (err) {
+      console.warn('[MediaSniff] reconcileActiveDownloadsAndBatch error:', err?.message);
+    } finally {
+      _reconcilePromise = null;
+    }
+  })();
+  return _reconcilePromise;
+}
+
+const stateHydratedPromise = (async () => {
+  try {
+    const data = await chrome.storage.local.get([STORAGE_KEY_BATCH, STORAGE_KEY_HISTORY, 'parallelPref']);
+    if (data?.parallelPref !== undefined) {
+      playlistBatchState.concurrency = Math.max(1, Math.min(4, parseInt(data.parallelPref, 10) || 2));
+    }
+    const offState = await queryOffscreenState(1000);
+    const activeOffIds = new Set(offState.activeIds || []);
+    const doneById = new Map((offState.recentlyCompleted || []).map(r => [r.itemId, r]));
+
+    const savedHistory = data?.[STORAGE_KEY_HISTORY];
+    if (Array.isArray(savedHistory)) {
+      const hydratedHistory = [];
+      for (const h of savedHistory) {
+        if (h.status === 'downloading' && !activeDownloads.has(h.itemId)) {
+          const doneRec = doneById.get(h.itemId);
+          if (doneRec?.status === 'complete') {
+            hydratedHistory.push({ ...h, status: 'complete', percent: 100, statusLabel: doneRec.statusLabel || 'Complete!', speedLabel: '', downloadId: doneRec.downloadId || h.downloadId || null });
+            continue;
+          }
+          if (h.downloadId) {
+            const dl = await checkChromeDownloadState(h.downloadId);
+            if (dl?.state === 'complete') {
+              hydratedHistory.push({ ...h, status: 'complete', percent: 100, statusLabel: 'Complete!', speedLabel: '' });
+              continue;
+            }
+          }
+          const isRunningInOffscreen = offState.ready && activeOffIds.has(h.itemId);
+          if (!isRunningInOffscreen) {
+            hydratedHistory.push({ ...h, status: 'failed', statusLabel: 'Interrupted — click Retry', speedLabel: '' });
+            continue;
+          }
+          activeDownloads.set(h.itemId, {
+            itemId: h.itemId, status: h.status, percent: h.percent || 0, statusLabel: h.statusLabel || 'Downloading...', speedLabel: h.speedLabel || ''
+          });
+        }
+        hydratedHistory.push(h);
+      }
+      downloadHistory = hydratedHistory;
+    }
+
+    const savedBatch = data?.[STORAGE_KEY_BATCH];
+    if (savedBatch && Array.isArray(savedBatch.items) && savedBatch.items.length > 0) {
+      playlistBatchState.active = Boolean(savedBatch.active);
+      playlistBatchState.cancelled = Boolean(savedBatch.cancelled);
+      playlistBatchState.playlistId = savedBatch.playlistId || '';
+      playlistBatchState.playlistTitle = savedBatch.playlistTitle || '';
+      playlistBatchState.playlistFolder = savedBatch.playlistFolder || '';
+      playlistBatchState.total = savedBatch.total || savedBatch.items.length;
+      playlistBatchState.lastError = savedBatch.lastError || null;
+      playlistBatchState.items = savedBatch.items;
+      playlistBatchState.pending = [];
+      playlistBatchState.activeJobs.clear();
+
+      for (const it of playlistBatchState.items) {
+        if (it.downloadId && it.status === 'downloading') {
+          browserDownloadToItem.set(it.downloadId, { itemId: it.itemId, startedAt: it.startedAt || Date.now() });
+        }
+        if (it.status === 'downloading' && !activeDownloads.has(it.itemId)) {
+          const doneRec = doneById.get(it.itemId);
+          if (doneRec) {
+            it.status = doneRec.status;
+            it.percent = doneRec.status === 'complete' ? 100 : (it.percent || 0);
+            it.statusLabel = doneRec.statusLabel || doneRec.status;
+            it.speedLabel = '';
+            if (doneRec.downloadId) it.downloadId = doneRec.downloadId;
+            if (doneRec.status === 'failed') it.error = doneRec.statusLabel || 'Download failed';
+          } else {
+            const dl = it.downloadId ? await checkChromeDownloadState(it.downloadId) : null;
+            if (dl?.state === 'complete') {
+              it.status = 'complete';
+              it.percent = 100;
+              it.statusLabel = 'Complete!';
+              it.speedLabel = '';
+            } else {
+              const isRunning = dl?.state === 'in_progress' || (offState.ready && activeOffIds.has(it.itemId)) || (!offState.ready && offState.hasOffscreen);
+              if (!isRunning) {
+                it.status = 'queued';
+                it.percent = 0;
+                it.statusLabel = 'Queued to resume';
+                it.speedLabel = '';
+                it.downloadId = null;
+              }
+            }
+          }
+        }
+
+        if (it.status === 'queued' && it.jobPayload) {
+          playlistBatchState.pending.push(it.jobPayload);
+        } else if (it.status === 'downloading') {
+          playlistBatchState.activeJobs.set(it.itemId, {
+            title: it.title,
+            percent: it.percent || 0,
+            statusLabel: it.statusLabel || 'Downloading...',
+            startedAt: it.startedAt || Date.now()
+          });
+        }
+      }
+
+      if (playlistBatchState.active && !playlistBatchState.cancelled && playlistBatchState.pending.length > 0 && playlistBatchState.activeJobs.size < playlistBatchState.concurrency) {
+        setTimeout(() => pumpPlaylistBatchQueue(), 300);
+      } else if (playlistBatchState.pending.length === 0 && playlistBatchState.activeJobs.size === 0) {
+        playlistBatchState.active = false;
+      }
+      ensureBatchWatchdog();
+    }
+  } catch (err) {
+    console.warn('[MediaSniff] Failed hydrating download state:', err?.message);
+  }
+})();
+
+function getPlaylistBatchSnapshot() {
+  let activePercentSum = 0;
+  let currentTitle = '';
+  let currentStatus = '';
+  let completed = 0;
+  let failed = 0;
+  let cancelledCount = 0;
+
+  for (const item of playlistBatchState.items) {
+    if (item.status === 'complete') completed += 1;
+    else if (item.status === 'failed') failed += 1;
+    else if (item.status === 'cancelled') cancelledCount += 1;
+    else if (item.status === 'downloading') {
+      activePercentSum += Math.max(0, Math.min(100, Number(item.percent) || 0));
+      if (!currentTitle) {
+        currentTitle = item.title || '';
+        currentStatus = item.statusLabel || 'Downloading...';
+      }
+    }
+  }
+
+  playlistBatchState.completed = completed;
+  playlistBatchState.failed = failed;
+  const total = playlistBatchState.items.length || playlistBatchState.total || 0;
+  const settledCount = completed + failed + cancelledCount;
+  const overallPercent = total > 0
+    ? Math.min(100, Math.round(((settledCount * 100) + activePercentSum) / total))
+    : 0;
+
+  return {
+    active: playlistBatchState.active,
+    cancelled: playlistBatchState.cancelled,
+    playlistId: playlistBatchState.playlistId,
+    playlistTitle: playlistBatchState.playlistTitle,
+    playlistFolder: playlistBatchState.playlistFolder,
+    total,
+    completed,
+    failed,
+    cancelledCount,
+    remaining: playlistBatchState.pending.length + playlistBatchState.activeJobs.size,
+    activeCount: playlistBatchState.activeJobs.size,
+    overallPercent,
+    currentTitle,
+    currentStatus,
+    lastError: playlistBatchState.lastError,
+    items: playlistBatchState.items.map(it => ({
+      itemId: it.itemId,
+      videoId: it.videoId,
+      index: it.index,
+      title: it.title,
+      channel: it.channel,
+      thumbnailUrl: it.thumbnailUrl,
+      durationSec: it.durationSec,
+      status: it.status,
+      percent: it.percent,
+      statusLabel: it.statusLabel,
+      speedLabel: it.speedLabel,
+      error: it.error,
+      downloadId: it.downloadId || null
+    }))
+  };
+}
+
+function broadcastPlaylistBatchProgress(immediatePersist = false) {
+  schedulePersistDownloadState(immediatePersist);
+  chrome.runtime.sendMessage({
+    type: 'PLAYLIST_BATCH_PROGRESS',
+    batch: getPlaylistBatchSnapshot()
+  }).catch(() => {});
+}
+
+function pumpPlaylistBatchQueue() {
+  if (!playlistBatchState.active || playlistBatchState.cancelled) {
+    ensureBatchWatchdog();
+    return;
+  }
+  let startedAny = false;
+  const now = Date.now();
+  while (
+    playlistBatchState.activeJobs.size < playlistBatchState.concurrency &&
+    playlistBatchState.pending.length > 0
+  ) {
+    const next = playlistBatchState.pending.shift();
+    if (!next) break;
+    const itemEntry = playlistBatchState.items.find(it => it.itemId === next.itemId);
+    if (itemEntry) {
+      if (itemEntry.status === 'cancelled') continue;
+      itemEntry.status = 'downloading';
+      itemEntry.percent = 0;
+      itemEntry.statusLabel = 'Starting...';
+      itemEntry.speedLabel = '';
+      itemEntry.error = '';
+      itemEntry.downloadId = null;
+      itemEntry.startedAt = now;
+    }
+    playlistBatchState.activeJobs.set(next.itemId, {
+      title: next.title,
+      percent: 0,
+      statusLabel: 'Starting...',
+      startedAt: now
+    });
+    startedAny = true;
+    startDownloadJob(next);
+  }
+  const hasQueued = playlistBatchState.items.some(it => it.status === 'queued' || it.status === 'downloading');
+  if (playlistBatchState.activeJobs.size === 0 && playlistBatchState.pending.length === 0 && !hasQueued) {
+    playlistBatchState.active = false;
+  }
+  ensureBatchWatchdog();
+  broadcastPlaylistBatchProgress(startedAny || !playlistBatchState.active);
+}
+
+function onPlaylistItemProgress(itemId, status, percent, statusLabel, speedLabel = '', errorType = null) {
+  const itemEntry = playlistBatchState.items.find(it => it.itemId === itemId);
+  if (!itemEntry && !playlistBatchState.activeJobs.has(itemId)) return;
+
+  const isSettled = itemEntry && (
+    itemEntry.status === 'complete' ||
+    itemEntry.status === 'cancelled' ||
+    (itemEntry.status === 'failed' && !playlistBatchState.activeJobs.has(itemId))
+  );
+  if (isSettled) return;
+
+  const activeEntry = playlistBatchState.activeJobs.get(itemId);
+  if (status === 'complete' || status === 'failed' || status === 'cancelled') {
+    playlistBatchState.activeJobs.delete(itemId);
+    if (status === 'failed' && itemEntry && itemEntry.retriesLeft > 0 && !playlistBatchState.cancelled && errorType !== 'CANCELLED' && errorType !== 'NATIVE_UNAVAILABLE') {
+      itemEntry.retriesLeft -= 1;
+      itemEntry.status = 'queued';
+      itemEntry.percent = 0;
+      itemEntry.statusLabel = 'Transient error — retrying...';
+      itemEntry.speedLabel = '';
+      itemEntry.error = statusLabel || '';
+      itemEntry.downloadId = null;
+      playlistBatchState.pending.push(itemEntry.jobPayload);
+      broadcastPlaylistBatchProgress(true);
+      setTimeout(() => pumpPlaylistBatchQueue(), 1500);
+      return;
+    }
+    if (itemEntry) {
+      itemEntry.status = status;
+      itemEntry.percent = status === 'complete' ? 100 : (itemEntry.percent || 0);
+      itemEntry.statusLabel = statusLabel || status;
+      itemEntry.speedLabel = '';
+      if (status === 'failed') {
+        itemEntry.error = statusLabel || 'Download failed';
+        playlistBatchState.lastError = itemEntry.error;
+      }
+    }
+    pumpPlaylistBatchQueue();
+  } else {
+    if (activeEntry) {
+      activeEntry.percent = Number(percent) || 0;
+      activeEntry.statusLabel = statusLabel || 'Downloading...';
+    }
+    if (itemEntry) {
+      itemEntry.status = 'downloading';
+      itemEntry.percent = Number(percent) || 0;
+      itemEntry.statusLabel = statusLabel || 'Downloading...';
+      itemEntry.speedLabel = speedLabel || '';
+    }
+    broadcastPlaylistBatchProgress(false);
+  }
+}
+
+function sanitizeBatchFilename(rawName, ext = '.mp4') {
+  const clean = String(rawName || 'video')
+    .normalize('NFC')
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '')
+    .replace(/[\x00-\x1f\x7f-\x9f\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\uFFF0-\uFFFF]/g, '')
+    .replace(/[/\\_]+/g, ' ')
+    .replace(/&/g, 'and')
+    .replace(/[<>:"|?*]/g, '')
+    .replace(/\.{2,}/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const base = (clean || 'video').slice(0, 110).replace(/^[\s.]+|[\s.]+$/g, '') || 'video';
+  const normExt = ext.startsWith('.') ? ext : `.${ext}`;
+  return `${base}${normExt}`;
+}
+
+function cancelDownloadJob(itemId) {
+  chrome.runtime.sendMessage({
+    type: 'CANCEL_BACKGROUND_DOWNLOAD',
+    itemId
+  }).catch(() => {});
+  activeDownloads.delete(itemId);
+  if (globalThis._fallbackTracker) {
+    globalThis._fallbackTracker.delete(itemId);
+  }
+  if (nativeBridge.isConnected) {
+    nativeBridge.cancelDownload(itemId);
+  }
+  if (activeDownloads.size === 0 && !playlistBatchState.active && !streamToDiskBatchActive) {
+    clearDownloadHeadersRule();
+    clearYouTubeHeadersSessionRule({ force: false });
+  }
+  upsertSingleHistory({
+    itemId,
+    status: 'cancelled',
+    percent: 0,
+    statusLabel: 'Download cancelled',
+    speedLabel: '',
+    errorType: 'CANCELLED'
+  });
+  schedulePersistDownloadState(true);
+  onPlaylistItemProgress(itemId, 'cancelled', 0, 'Download cancelled', '', 'CANCELLED');
+  chrome.runtime.sendMessage({
+    type: 'BACKGROUND_DOWNLOAD_PROGRESS',
+    itemId,
+    status: 'cancelled',
+    percent: 0,
+    statusLabel: 'Download cancelled',
+    speedLabel: '',
+    errorType: 'CANCELLED'
+  }).catch(() => {});
+}
+
+function startDownloadJob({ itemId, item, downloadType, options }) {
+  console.log('[MediaSniff SW] startDownloadJob:', { itemId, downloadType, options });
+  return (async () => {
+    // Sync latest direct URLs and audioUrl from mediaRegistry and pending maps
+      for (const [tId, tabMedia] of mediaRegistry.entries()) {
+        if (tabMedia.has(itemId)) {
+          const regItem = tabMedia.get(itemId);
+          item = Object.assign({}, regItem, item);
+          item.directAudioUrls = Object.assign({}, regItem.directAudioUrls || {}, item.directAudioUrls || {});
+          item.directVideoUrls = Object.assign({}, regItem.directVideoUrls || {}, item.directVideoUrls || {});
+          if (regItem.audioUrl) item.audioUrl = regItem.audioUrl;
+          if (regItem.videoUrl) item.videoUrl = regItem.videoUrl;
+          if (regItem.rawAdaptiveFormats) item.rawAdaptiveFormats = regItem.rawAdaptiveFormats;
+          if (regItem.rawFormats) item.rawFormats = regItem.rawFormats;
+          if (regItem.jsUrl) item.jsUrl = regItem.jsUrl;
+          if (regItem.visitorData) item.visitorData = regItem.visitorData;
+          if (regItem.poToken) item.poToken = regItem.poToken;
+          break;
+        }
+      }
+
+      const yId = item?.youtubeId || (item?.url && getActiveYouTubeVideoId(item.url));
+      if (yId) {
+        for (const [key, ptEntry] of pendingYouTubePoTokens.entries()) {
+          if (ptEntry?.poToken && (!ptEntry.videoId || ptEntry.videoId === yId) && !item.poToken) {
+            item.poToken = ptEntry.poToken;
+          }
+        }
+        for (const [key, pendingA] of pendingYouTubeAudio.entries()) {
+          if (key.endsWith(`_${yId}`) || key.endsWith('_active')) {
+            item.directAudioUrls = Object.assign({}, item.directAudioUrls || {}, pendingA);
+            if (!item.audioUrl && (pendingA.mp4 || pendingA.default || pendingA.webm)) {
+              item.audioUrl = pendingA.mp4 || pendingA.default || pendingA.webm;
+            }
+          }
+        }
+        for (const [key, pendingV] of pendingYouTubeVideo.entries()) {
+          if (key.endsWith(`_${yId}`) || key.endsWith('_active')) {
+            item.directVideoUrls = Object.assign({}, item.directVideoUrls || {}, pendingV);
+            if (!item.videoUrl) {
+              item.videoUrl = pendingV['1080'] || Object.values(pendingV)[0];
+            }
+          }
+        }
+      }
+
+      // Keep mediaRegistry updated with these live direct URLs
+      for (const [tId, tabMedia] of mediaRegistry.entries()) {
+        if (tabMedia.has(itemId)) {
+          const regItem = tabMedia.get(itemId);
+          regItem.directAudioUrls = Object.assign({}, regItem.directAudioUrls || {}, item.directAudioUrls || {});
+          regItem.directVideoUrls = Object.assign({}, regItem.directVideoUrls || {}, item.directVideoUrls || {});
+          if (item.audioUrl) regItem.audioUrl = item.audioUrl;
+          if (item.videoUrl) regItem.videoUrl = item.videoUrl;
+          break;
+        }
+      }
+
+      if (item.source === 'youtube' || item.youtubeId) {
+        console.log('[YT DOWNLOAD SNAPSHOT]', {
+          id: item.id,
+          youtubeId: item.youtubeId,
+          directAudioKeys: Object.keys(item.directAudioUrls || {}),
+          directVideoKeys: Object.keys(item.directVideoUrls || {}),
+          hasAudioUrl: Boolean(item.audioUrl),
+          audioUrl: item.audioUrl,
+          options
+        });
+      }
+
+      const referer = item?.referer || options?.referer || null;
+      const involvedUrls = [item?.url];
+      const qualityIndex = options?.qualityIndex !== undefined ? parseInt(options.qualityIndex) : 0;
+      const audioIndex = options?.audioIndex !== undefined ? parseInt(options.audioIndex) : 0;
+      
+      const selectedVariant = item?.variants?.[qualityIndex] || item?.variants?.[0];
+      if (selectedVariant?.url) involvedUrls.push(selectedVariant.url);
+      if (selectedVariant?.initUrl) involvedUrls.push(selectedVariant.initUrl);
+      if (selectedVariant?.segments?.[0]) {
+        const s0 = selectedVariant.segments[0];
+        involvedUrls.push(typeof s0 === 'string' ? s0 : s0?.url);
+      }
+      const selectedAudio = item?.audioRenditions?.[audioIndex] || item?.audioRenditions?.[0];
+      if (selectedAudio?.url) involvedUrls.push(selectedAudio.url);
+      if (selectedAudio?.initUrl) involvedUrls.push(selectedAudio.initUrl);
+      if (selectedAudio?.segments?.[0]) {
+        const a0 = selectedAudio.segments[0];
+        involvedUrls.push(typeof a0 === 'string' ? a0 : a0?.url);
+      }
+      if (Array.isArray(item?.variants)) {
+        for (const v of item.variants) {
+          if (v?.url) involvedUrls.push(v.url);
+          if (v?.initUrl) involvedUrls.push(v.initUrl);
+        }
+      }
+
+      const isYouTubeEarly = item?.source === 'youtube' || (item?.url && (item.url.includes('youtube.com') || item.url.includes('googlevideo.com')));
+      if (!isYouTubeEarly && (referer || item?.requestHeaders)) {
+        await setDownloadHeadersRule(item?.url || selectedVariant?.url, referer, involvedUrls.filter(Boolean), item?.requestHeaders || getCapturedRequestHeaders(item?.url));
+      }
+
+      // Check if any card on this tab or any tab already has segments for variant
+      if (selectedVariant && (!selectedVariant.segments || selectedVariant.segments.length === 0)) {
+        for (const mediaMap of mediaRegistry.values()) {
+          for (const existingItem of mediaMap.values()) {
+            if (existingItem.segments?.length > 0) {
+              const urlMatches = existingItem.url === selectedVariant.url ||
+                getBaseUrl(existingItem.url) === getBaseUrl(selectedVariant.url) ||
+                (selectedVariant.url && existingItem.url.includes(selectedVariant.url.split('?')[0]));
+              if (urlMatches) {
+                selectedVariant.segments = existingItem.segments;
+                selectedVariant.initUrl = existingItem.initUrl;
+                console.log('[MediaSniff] Reused pre-sniffed segments from existing card for variant.');
+                break;
+              }
+            }
+          }
+          if (selectedVariant.segments) break;
+        }
+      }
+
+      // Pre-fetch variant segments in background service worker if still missing
+      if (downloadType === 'stream') {
+        if (selectedVariant && (!selectedVariant.segments || selectedVariant.segments.length === 0)) {
+          try {
+            const vContent = await fetchManifest(selectedVariant.url, referer);
+            const vParsed = HLSParser.parse(vContent, selectedVariant.url);
+            if (vParsed.segments?.length > 0) {
+              selectedVariant.segments = vParsed.segments;
+              selectedVariant.initUrl = vParsed.initSegment || null;
+            }
+          } catch (e) {
+            console.warn('[MediaSniff] Failed pre-fetching variant playlist in worker:', e.message);
+          }
+        } else if ((!item.segments || item.segments.length === 0) && (!item.variants || item.variants.length === 0)) {
+          try {
+            const mContent = await fetchManifest(item.url, referer);
+            const mParsed = HLSParser.parse(mContent, item.url);
+            if (mParsed.type === 'media' && mParsed.segments?.length > 0) {
+              item.segments = mParsed.segments;
+              item.initUrl = mParsed.initSegment || null;
+            }
+          } catch (e) {
+            console.warn('[MediaSniff] Failed pre-fetching stream playlist in worker:', e.message);
+          }
+        }
+      } else if (downloadType === 'mux') {
+        if (selectedVariant && (!selectedVariant.segments || selectedVariant.segments.length === 0)) {
+          try {
+            const vContent = await fetchManifest(selectedVariant.url, referer);
+            const vParsed = HLSParser.parse(vContent, selectedVariant.url);
+            if (vParsed.segments?.length > 0) {
+              selectedVariant.segments = vParsed.segments;
+              selectedVariant.initUrl = vParsed.initSegment || null;
+            } else if (vParsed.variants?.length > 0) {
+              const vSubUrl = vParsed.variants[0].url;
+              const vSubContent = await fetchManifest(vSubUrl, referer);
+              const vSubParsed = HLSParser.parse(vSubContent, vSubUrl);
+              if (vSubParsed.segments?.length > 0) {
+                selectedVariant.segments = vSubParsed.segments;
+                selectedVariant.initUrl = vSubParsed.initSegment || null;
+              }
+            }
+          } catch (e) {
+            console.warn('[MediaSniff] Failed pre-fetching video variant in worker:', e.message);
+          }
+        }
+        if (selectedAudio && selectedAudio.url && (!selectedAudio.segments || selectedAudio.segments.length === 0 || !selectedAudio.initUrl)) {
+          try {
+            const aContent = await fetchManifest(selectedAudio.url, referer);
+            const aParsed = HLSParser.parse(aContent, selectedAudio.url);
+            if (aParsed.segments?.length > 0) {
+              selectedAudio.segments = aParsed.segments;
+              selectedAudio.initUrl = aParsed.initSegment || null;
+            } else if (aParsed.variants?.length > 0) {
+              const aSubUrl = aParsed.variants[0].url;
+              const aSubContent = await fetchManifest(aSubUrl, referer);
+              const aSubParsed = HLSParser.parse(aSubContent, aSubUrl);
+              if (aSubParsed.segments?.length > 0) {
+                selectedAudio.segments = aSubParsed.segments;
+                selectedAudio.initUrl = aSubParsed.initSegment || null;
+              }
+            }
+          } catch (e) {
+            console.warn('[MediaSniff] Failed pre-fetching audio rendition in worker:', e.message);
+          }
+        }
+      }
+
+      activeDownloads.set(itemId, {
+        itemId,
+        status: 'downloading',
+        percent: 0,
+        statusLabel: 'Preparing...',
+        speedLabel: ''
+      });
+      upsertSingleHistory({
+        itemId,
+        item,
+        downloadType,
+        options,
+        status: 'downloading',
+        percent: 0,
+        statusLabel: 'Preparing...',
+        speedLabel: ''
+      });
+      schedulePersistDownloadState(true);
+      // Broadcast initial state immediately to popup
+      chrome.runtime.sendMessage({
+        type: 'BACKGROUND_DOWNLOAD_PROGRESS',
+        itemId,
+        status: 'downloading',
+        percent: 0,
+        statusLabel: 'Preparing...',
+        speedLabel: ''
+      }).catch(() => {});
+
+      // Tracking set for fallbacks to avoid duplicate triggers across async events
+      if (!globalThis._fallbackTracker) {
+        globalThis._fallbackTracker = new Set();
+      }
+      const fallbackTracker = globalThis._fallbackTracker;
+
+      const broadcastProgress = (status, percent, statusLabel, rawError = null, speedLabel = '') => {
+        let errorType = null;
+        const isTerminal = (status === 'complete' || status === 'failed' || status === 'cancelled');
+        if (isTerminal) {
+          activeDownloads.delete(itemId);
+          fallbackTracker.delete(itemId);
+        } else {
+          activeDownloads.set(itemId, {
+            itemId,
+            status,
+            percent,
+            statusLabel,
+            speedLabel
+          });
+        }
+        if (status === 'failed') {
+          const classified = classifyError(statusLabel, rawError);
+          statusLabel = classified.message;
+          errorType = classified.type;
+        }
+        upsertSingleHistory({
+          itemId,
+          status,
+          percent: status === 'complete' ? 100 : percent,
+          statusLabel,
+          speedLabel,
+          errorType
+        });
+        schedulePersistDownloadState(isTerminal);
+        onPlaylistItemProgress(itemId, status, percent, statusLabel, speedLabel, errorType);
+        chrome.runtime.sendMessage({
+          type: 'BACKGROUND_DOWNLOAD_PROGRESS',
+          itemId,
+          status,
+          percent,
+          statusLabel,
+          speedLabel,
+          errorType
+        }).catch(() => {});
+      };
+
+      const triggerBrowserFallback = async (reason, fallbackType = 'youtube') => {
+        if (fallbackTracker.has(itemId)) {
+          console.log('[MediaSniff] Fallback already active for item:', itemId);
+          return;
+        }
+        fallbackTracker.add(itemId);
+        console.warn(`[MediaSniff] Triggering in-browser fallback (${fallbackType}) for ${itemId}: ${reason}`);
+        try {
+          await dispatchToOffscreen({
+            type: 'START_BACKGROUND_DOWNLOAD',
+            itemId,
+            item,
+            downloadType: fallbackType,
+            options
+          });
+        } catch (fallbackErr) {
+          fallbackTracker.delete(itemId);
+          broadcastProgress('failed', 0, 'In-browser fallback failed: ' + fallbackErr.message, fallbackErr);
+        }
+      };
+
+      // Source-aware routing (Phase C):
+      // 1. YouTube / yt-dlp / Instagram:
+      //    ├─ Explicit audio-only button -> always run in-browser audio extractor
+      //    ├─ Native available → native yt-dlp
+      //    └─ Native unavailable → existing browser pipeline
+      const isExplicitAudioOnly = downloadType === 'audio' || Boolean(options?.audioOnly);
+      const isInstagram = item.source === 'instagram' || (item.url && (item.url.includes('instagram.com') || item.url.includes('cdninstagram.com')));
+      const isYouTubeItem = item.source === 'youtube' || (item.url && (item.url.includes('youtube.com') || item.url.includes('googlevideo.com')));
+      const isYouTube = !isExplicitAudioOnly && downloadType !== 'mux' && (downloadType === 'youtube' || isYouTubeItem);
+      const isYtDlp = downloadType === 'ytdlp';
+
+      // Native Companion Routing:
+      // Only use native companion (yt-dlp / coapp) when explicitly selected by the user
+      // (ytdlp button, Engine: yt-dlp (coapp), native_stream, or options.useNative),
+      // or when a stream strictly requires native (requiresNative) and browser wasn't forced.
+      const useNativeSelected = Boolean(
+        !options?.preferBrowser && (
+          isYtDlp ||
+          downloadType === 'native_stream' ||
+          options?.useNative === true ||
+          item.requiresNative
+        )
+      );
+
+      if (useNativeSelected) {
+        const isNativeAvailable = await nativeBridge.ping();
+
+        if (isNativeAvailable) {
+          let targetUrl = item.streamType === 'direct' ? item.url : (item.masterUrl || item.url || item.pageUrl);
+          if (isInstagram) {
+            targetUrl = item.pageUrl || (item.shortcode ? `https://www.instagram.com/reel/${item.shortcode}/` : item.url);
+          } else if (isYouTube) {
+            const yId = item.youtubeId || (item.url && getActiveYouTubeVideoId(item.url)) || (item.pageUrl && getActiveYouTubeVideoId(item.pageUrl));
+            if (yId) {
+              targetUrl = `https://www.youtube.com/watch?v=${yId}`;
+            } else if (item.pageUrl && item.pageUrl.includes('youtube.com/watch')) {
+              targetUrl = item.pageUrl;
+            }
+          }
+          
+          // Secure cookie delegation (never logged, never sent to UI)
+          const cookies = await extractNetscapeCookies(isInstagram ? 'https://www.instagram.com' : targetUrl);
+          
+          const selectedVariant = (options?.qualityIndex !== undefined && item.variants?.[options.qualityIndex]) || null;
+          const targetQuality = options?.ytQuality || options?.quality || (selectedVariant?.height ? String(selectedVariant.height) : null) || '1080';
+          const wantsNativeSubs = Boolean((Array.isArray(options?.subIndices) && options.subIndices.length > 0) || (Array.isArray(options?.subLangs) && options.subLangs.length > 0));
+          const wantsMultiAudio = Boolean(options?.allAudio || (options?.audioIndices?.length > 1));
+          const wantsAllAudio = Boolean(options?.allAudio);
+          let targetFilename = options.filename || (options?.audioOnly ? 'audio.m4a' : 'download.mp4');
+          if ((wantsNativeSubs || wantsMultiAudio) && !options?.audioOnly) {
+            targetFilename = targetFilename.replace(/\.[^.]+$/, '') + '.mkv';
+          }
+          const payload = {
+            action: 'ytdlp_download',
+            jobId: itemId,
+            url: targetUrl,
+            quality: targetQuality,
+            audioOnly: Boolean(downloadType === 'audio' || options?.audioOnly),
+            embedSubs: wantsNativeSubs,
+            subLangs: Array.isArray(options?.subLangs) ? options.subLangs : [],
+            allAudio: wantsAllAudio,
+            audioLangs: Array.isArray(options?.audioLangs) ? options.audioLangs : [],
+            filename: targetFilename,
+            ...(options?.subfolder ? { subfolder: options.subfolder } : {}),
+            headers: {
+              'User-Agent': navigator.userAgent,
+              'Referer': isInstagram ? 'https://www.instagram.com/' : (item.pageUrl || item.url || 'https://www.youtube.com/')
+            }
+          };
+          if (cookies) {
+            payload.cookies = cookies;
+          }
+
+          console.log(`[MediaSniff] Routing ${isInstagram ? 'Instagram' : isYouTube ? 'YouTube' : 'authenticated stream'} to native yt-dlp:`, itemId);
+          nativeBridge.sendDownload(itemId, payload, {
+            onProgress: (msg) => broadcastProgress('downloading', msg.percent || 0, msg.statusLabel || 'Downloading...', null, msg.speedLabel || ''),
+            onComplete: (msg) => broadcastProgress('complete', 100, msg.statusLabel || 'Completed by yt-dlp!'),
+            onFailed: async (errorMsg) => {
+              if (isYtDlp || downloadType === 'native_stream') {
+                const isHostMissing = /host disconnected|not found|specified native messaging/i.test(errorMsg || '');
+                broadcastProgress(
+                  'failed',
+                  0,
+                  isHostMissing ? 'Native companion app (coapp) is not installed or registered. Run coapp\\install.bat.' : (errorMsg || 'yt-dlp failed'),
+                  isHostMissing ? 'NATIVE_UNAVAILABLE' : errorMsg
+                );
+                return;
+              }
+              console.warn('[MediaSniff] Native yt-dlp failed, falling back to browser offscreen pipeline:', errorMsg);
+              if (isInstagram && (item.url || item.directMp4Urls)) {
+                let dlUrl = item.url;
+                if (item.availableQualities?.length > 0) {
+                  dlUrl = item.availableQualities[0].url;
+                }
+                downloadWithFilename({
+                  url: dlUrl,
+                  filename: sanitizeFilename(options.filename || item.filename) || 'download.mp4',
+                  saveAs: true
+                });
+                broadcastProgress('complete', 100, 'Downloaded via direct MP4 fallback');
+                return;
+              }
+              const fallbackType = (downloadType === 'audio' || options?.audioOnly)
+                ? 'audio'
+                : (isYouTube ? 'youtube' : (downloadType === 'mux' || selectedAudio ? 'mux' : 'stream'));
+              triggerBrowserFallback(errorMsg, fallbackType);
+            }
+          });
+          return;
+        } else if (downloadType === 'ytdlp' || downloadType === 'native_stream') {
+          if (isInstagram && (item.url || item.directMp4Urls) && !isYtDlp) {
+            let dlUrl = item.url;
+            if (item.availableQualities?.length > 0) {
+              dlUrl = item.availableQualities[0].url;
+            }
+            downloadWithFilename({
+              url: dlUrl,
+              filename: sanitizeFilename(options.filename || item.filename) || 'download.mp4',
+              saveAs: true
+            });
+            broadcastProgress('complete', 100, 'Downloaded via direct MP4');
+            return;
+          }
+          // Explicitly report missing native companion instead of silently running in-browser downloader
+          broadcastProgress('failed', 0, 'Native companion app (coapp) not installed or not running. Run coapp\\install.bat.', 'NATIVE_UNAVAILABLE');
+          return;
+        }
+        console.log(`[MediaSniff] Native host unavailable; routing ${isInstagram ? 'Instagram' : isYouTube ? 'YouTube' : 'HLS/DASH'} to in-browser pipeline.`);
+      }
+
+      // 3. Public / Simple HLS/DASH or Native Fallback:
+      //    → existing browser/WASM path
+      const offscreenType = (downloadType === 'audio' || options?.audioOnly)
+        ? 'audio'
+        : (isYouTube ? 'youtube' : downloadType);
+      console.log('[MediaSniff SW] Dispatching START_BACKGROUND_DOWNLOAD to offscreen:', { itemId, downloadType: offscreenType, options });
+      await dispatchToOffscreen({
+        type: 'START_BACKGROUND_DOWNLOAD',
+        itemId, item, downloadType: offscreenType, options
+      });
+    })().catch(err => {
+      console.error('[MediaSniff] Failed to start background download:', err);
+      activeDownloads.delete(itemId);
+      const classified = classifyError(err.message, err);
+      onPlaylistItemProgress(itemId, 'failed', 0, classified.message, '', classified.type);
+      chrome.runtime.sendMessage({
+        type: 'BACKGROUND_DOWNLOAD_PROGRESS',
+        itemId,
+        status: 'failed',
+        percent: 0,
+        statusLabel: classified.message,
+        speedLabel: '',
+        errorType: classified.type
+      }).catch(() => {});
+    });
+}
+
+  // Start background download (opens offscreen document and delegates task)
+
 // ─── Content Script Messages ────────────────────────────────────────
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'GET_MEDIA') {
@@ -1911,8 +3681,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               it.eligibility = MediaEligibilityDetector.classify(it);
             }
           }
+          let tabPlaylistId = null;
+          let tabPlaylistUrl = null;
           try {
             const tab = await chrome.tabs.get(tabId);
+            if (tab?.url) {
+              tabPlaylistId = extractYouTubePlaylistId(tab.url);
+              if (tabPlaylistId) tabPlaylistUrl = tab.url;
+            }
             const activeYtId = tab?.url ? getActiveYouTubeVideoId(tab.url) : null;
             if (activeYtId) {
               const liveMap = mediaRegistry.get(tabId);
@@ -1975,18 +3751,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               items = Array.from(targetMap.values());
             }
           } catch (_) {}
-          sendResponse({ media: items });
+          sendResponse({ media: items.map(stripSensitiveMediaFields), playlistId: tabPlaylistId, playlistUrl: tabPlaylistUrl });
         } else {
           // If no tabId specified, return all items from all active tab registries
           const allItems = [];
           for (const map of mediaRegistry.values()) {
             allItems.push(...map.values());
           }
-          sendResponse({ media: allItems });
+          sendResponse({ media: allItems.map(stripSensitiveMediaFields), playlistId: null, playlistUrl: null });
         }
       } catch (err) {
         console.warn('[MediaSniff] Error handling GET_MEDIA:', err);
-        sendResponse({ media: [] });
+        sendResponse({ media: [], playlistId: null, playlistUrl: null });
       }
     })();
     return true;
@@ -2565,10 +4341,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message.type === 'DOWNLOAD_DIRECT') {
     let saveFilename = sanitizeFilename(message.filename, '.mp4');
+    const directId = `direct_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     downloadWithFilename({
       url: message.url,
       filename: saveFilename,
       saveAs: true
+    }, (downloadId, errMsg) => {
+      recordDirectHistory({
+        itemId: directId,
+        title: saveFilename,
+        filename: saveFilename,
+        url: message.url,
+        status: downloadId ? 'complete' : 'failed',
+        percent: downloadId ? 100 : 0,
+        statusLabel: downloadId ? 'Saved via Chrome Downloads' : (errMsg || 'Download failed'),
+        downloadId: downloadId || null
+      });
     });
     return true;
   }
@@ -2638,6 +4426,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // Handle requests from offscreen to trigger downloads (since offscreen cannot call downloads API)
   if (message.type === 'TRIGGER_DOWNLOAD_SAVE') {
     let saveFilename = sanitizeFilename(message.filename, '.mp4');
+    if (message.subfolder) {
+      const safeFolder = sanitizeFilename(String(message.subfolder), '')?.replace(/\.+$/, '').trim();
+      if (safeFolder && safeFolder !== '.' && safeFolder !== '..') {
+        saveFilename = `${safeFolder}/${saveFilename}`;
+      }
+    }
     downloadWithFilename({
       url: message.url,
       filename: saveFilename,
@@ -2648,6 +4442,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       } else if (!downloadId && chrome.runtime.lastError) {
         sendResponse({ success: false, error: chrome.runtime.lastError.message });
       } else {
+        if (downloadId && message.itemId) {
+          attachDownloadIdToItem(message.itemId, downloadId);
+        }
         sendResponse({ success: true, downloadId });
       }
     });
@@ -2680,41 +4477,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message.type === 'CLEAR_YT_CLIENT_HEADERS') {
     (async () => {
-      await clearYouTubeHeadersSessionRule();
+      await clearYouTubeHeadersSessionRule({ force: Boolean(message.force) });
       sendResponse({ ok: true });
     })();
+    return true;
+  }
+  if (message.type === 'SET_S2D_BATCH_ACTIVE') {
+    streamToDiskBatchActive = Boolean(message.active);
+    if (!streamToDiskBatchActive && activeDownloads.size === 0 && !playlistBatchState.active) {
+      clearYouTubeHeadersSessionRule({ force: true });
+    }
+    sendResponse({ ok: true });
     return true;
   }
   // Compute authenticated SAPISIDHASH Authorization header from Chrome's YouTube cookies
   if (message.type === 'GET_YT_AUTH_HEADERS') {
     (async () => {
-      try {
-        const origin = 'https://www.youtube.com';
-        let cookies = [];
-        if (chrome.cookies?.getAll) {
-          cookies = await chrome.cookies.getAll({ domain: '.youtube.com' });
-        }
-        const getVal = (name) => cookies.find(c => c.name === name)?.value || null;
-        const sapisid = getVal('SAPISID') || getVal('__Secure-3PAPISID');
-        const apisid1p = getVal('__Secure-1PAPISID');
-        const apisid3p = getVal('__Secure-3PAPISID');
-        const ts = Math.floor(Date.now() / 1000);
-        const sha1Hex = async (str) => {
-          const buf = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(str));
-          return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
-        };
-        const authParts = [];
-        if (sapisid) authParts.push(`SAPISIDHASH ${ts}_${await sha1Hex(`${ts} ${sapisid} ${origin}`)}`);
-        if (apisid1p) authParts.push(`SAPISID1PHASH ${ts}_${await sha1Hex(`${ts} ${apisid1p} ${origin}`)}`);
-        if (apisid3p) authParts.push(`SAPISID3PHASH ${ts}_${await sha1Hex(`${ts} ${apisid3p} ${origin}`)}`);
-        sendResponse({
-          ok: authParts.length > 0,
-          authorization: authParts.join(' ') || null,
-          hasCookies: cookies.length > 0
-        });
-      } catch (err) {
-        sendResponse({ ok: false, authorization: null, error: err.message });
-      }
+      sendResponse(await computeYouTubeAuthHeaders());
     })();
     return true;
   }
@@ -2872,424 +4651,371 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     })();
     return true;
   }
-  // Start background download (opens offscreen document and delegates task)
   if (message.type === 'START_DOWNLOAD') {
-    let { itemId, item, downloadType, options } = message;
-    console.log('[MediaSniff SW] START_DOWNLOAD received:', { itemId, downloadType, options });
     (async () => {
-      // Sync latest direct URLs and audioUrl from mediaRegistry and pending maps
-      for (const [tId, tabMedia] of mediaRegistry.entries()) {
-        if (tabMedia.has(itemId)) {
-          const regItem = tabMedia.get(itemId);
-          item = Object.assign({}, regItem, item);
-          item.directAudioUrls = Object.assign({}, regItem.directAudioUrls || {}, item.directAudioUrls || {});
-          item.directVideoUrls = Object.assign({}, regItem.directVideoUrls || {}, item.directVideoUrls || {});
-          if (regItem.audioUrl) item.audioUrl = regItem.audioUrl;
-          if (regItem.videoUrl) item.videoUrl = regItem.videoUrl;
-          if (regItem.rawAdaptiveFormats) item.rawAdaptiveFormats = regItem.rawAdaptiveFormats;
-          if (regItem.rawFormats) item.rawFormats = regItem.rawFormats;
-          if (regItem.jsUrl) item.jsUrl = regItem.jsUrl;
-          if (regItem.visitorData) item.visitorData = regItem.visitorData;
-          if (regItem.poToken) item.poToken = regItem.poToken;
-          break;
-        }
+      await stateHydratedPromise;
+      startDownloadJob(message);
+      sendResponse({ success: true });
+    })();
+    return true;
+  }
+
+  // Fetch YouTube playlist items via active tab, Innertube, or optional coapp fallback
+  if (message.type === 'FETCH_PLAYLIST') {
+    (async () => {
+      try {
+        const playlist = await fetchYouTubePlaylist(message.playlistUrl, message.tabId ?? sender?.tab?.id ?? null);
+        sendResponse({ ok: true, playlist });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || 'Failed to load playlist' });
+      }
+    })();
+    return true;
+  }
+
+  // Queue selected playlist videos for managed batch downloading
+  if (message.type === 'START_PLAYLIST_BATCH') {
+    (async () => {
+      await stateHydratedPromise;
+      const { playlist, selectedVideos, options = {} } = message;
+      if (!Array.isArray(selectedVideos) || selectedVideos.length === 0) {
+        sendResponse({ ok: false, error: 'No playlist videos selected.' });
+        return;
       }
 
-      const yId = item?.youtubeId || (item?.url && getActiveYouTubeVideoId(item.url));
-      if (yId) {
-        for (const [key, ptEntry] of pendingYouTubePoTokens.entries()) {
-          if (ptEntry?.poToken && (!ptEntry.videoId || ptEntry.videoId === yId) && !item.poToken) {
-            item.poToken = ptEntry.poToken;
-          }
-        }
-        for (const [key, pendingA] of pendingYouTubeAudio.entries()) {
-          if (key.endsWith(`_${yId}`) || key.endsWith('_active')) {
-            item.directAudioUrls = Object.assign({}, item.directAudioUrls || {}, pendingA);
-            if (!item.audioUrl && (pendingA.mp4 || pendingA.default || pendingA.webm)) {
-              item.audioUrl = pendingA.mp4 || pendingA.default || pendingA.webm;
-            }
-          }
-        }
-        for (const [key, pendingV] of pendingYouTubeVideo.entries()) {
-          if (key.endsWith(`_${yId}`) || key.endsWith('_active')) {
-            item.directVideoUrls = Object.assign({}, item.directVideoUrls || {}, pendingV);
-            if (!item.videoUrl) {
-              item.videoUrl = pendingV['1080'] || Object.values(pendingV)[0];
-            }
-          }
-        }
-      }
+      const qualityHeight = Math.max(144, Math.min(2160, parseInt(options.qualityHeight, 10) || 1080));
+      const isAudioOnly = Boolean(options.isAudioOnly);
+      const audioExt = (options.audioExt === 'mp3' || options.audioExt === 'm4a' || options.audioExt === 'opus')
+        ? options.audioExt
+        : 'm4a';
+      const embedMkv = !isAudioOnly && (Boolean(options.embedMkv) || qualityHeight >= 1440);
+      const useYtDlp = Boolean(options.useYtDlp) || (isAudioOnly && audioExt === 'mp3');
 
-      // Keep mediaRegistry updated with these live direct URLs
-      for (const [tId, tabMedia] of mediaRegistry.entries()) {
-        if (tabMedia.has(itemId)) {
-          const regItem = tabMedia.get(itemId);
-          regItem.directAudioUrls = Object.assign({}, regItem.directAudioUrls || {}, item.directAudioUrls || {});
-          regItem.directVideoUrls = Object.assign({}, regItem.directVideoUrls || {}, item.directVideoUrls || {});
-          if (item.audioUrl) regItem.audioUrl = item.audioUrl;
-          if (item.videoUrl) regItem.videoUrl = item.videoUrl;
-          break;
-        }
-      }
+      const playlistFolder = sanitizeBatchFilename(playlist?.title || 'YouTube Playlist', '').replace(/\.+$/, '').trim() || 'YouTube Playlist';
+      const padWidth = String(selectedVideos[selectedVideos.length - 1]?.index || selectedVideos.length).length;
 
-      if (item.source === 'youtube' || item.youtubeId) {
-        console.log('[YT DOWNLOAD SNAPSHOT]', {
-          id: item.id,
-          youtubeId: item.youtubeId,
-          directAudioKeys: Object.keys(item.directAudioUrls || {}),
-          directVideoKeys: Object.keys(item.directVideoUrls || {}),
-          hasAudioUrl: Boolean(item.audioUrl),
-          audioUrl: item.audioUrl,
-          options
+      const jobs = selectedVideos.map((video, idxPos) => {
+        const chan = video.channel ? String(video.channel).trim() : '';
+        const rawTitle = (chan && !String(video.title || '').toLowerCase().startsWith(chan.toLowerCase()))
+          ? `${chan} - ${video.title}`
+          : (video.title || `YouTube Video ${video.videoId}`);
+        const trackNum = String(video.index || (idxPos + 1)).padStart(Math.max(2, padWidth), '0');
+        const ext = isAudioOnly ? `.${audioExt}` : (embedMkv ? '.mkv' : '.mp4');
+        const nameBase = isAudioOnly ? `${trackNum}. ${rawTitle}` : `${trackNum}. ${rawTitle} (${qualityHeight}p)`;
+        const filename = sanitizeBatchFilename(nameBase, ext);
+        const itemId = `pl_${playlist?.playlistId || 'yt'}_${video.videoId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const thumbUrl = video.thumbnailUrl || `https://i.ytimg.com/vi/${video.videoId}/hqdefault.jpg`;
+        return {
+          itemId,
+          title: video.title || rawTitle,
+          downloadType: useYtDlp ? 'ytdlp' : (isAudioOnly ? 'audio' : 'youtube'),
+          item: {
+            id: itemId,
+            type: isAudioOnly ? 'audio' : 'video',
+            source: 'youtube',
+            youtubeId: video.videoId,
+            url: video.url || `https://www.youtube.com/watch?v=${video.videoId}`,
+            pageUrl: playlist?.url || `https://www.youtube.com/watch?v=${video.videoId}`,
+            title: rawTitle,
+            author: chan || undefined,
+            thumbnail: thumbUrl,
+            totalDuration: Number(video.durationSec) || 0,
+            variants: [],
+            availableQualities: [
+              { label: `${qualityHeight}p`, height: qualityHeight, width: 0 }
+            ]
+          },
+          options: {
+            filename,
+            subfolder: playlistFolder,
+            thumbnailUrl: thumbUrl,
+            ytQuality: String(qualityHeight),
+            quality: String(qualityHeight),
+            audioOnly: isAudioOnly,
+            embedMkv,
+            preferBrowser: !useYtDlp,
+            useNative: useYtDlp,
+            forceMux: !useYtDlp && !isAudioOnly && embedMkv
+          }
+        };
+      });
+
+      if (!playlistBatchState.active) {
+        playlistBatchState.items = [];
+        playlistBatchState.pending = [];
+        playlistBatchState.activeJobs.clear();
+        playlistBatchState.completed = 0;
+        playlistBatchState.failed = 0;
+        playlistBatchState.total = 0;
+        playlistBatchState.lastError = null;
+        playlistBatchState.cancelled = false;
+      }
+      if (options.concurrency !== undefined) {
+        playlistBatchState.concurrency = Math.max(1, Math.min(4, parseInt(options.concurrency, 10) || 2));
+      }
+      playlistBatchState.active = true;
+      playlistBatchState.cancelled = false;
+      playlistBatchState.playlistId = playlist?.playlistId || '';
+      playlistBatchState.playlistTitle = playlist?.title || 'YouTube Playlist';
+      playlistBatchState.playlistFolder = playlistFolder;
+      for (let i = 0; i < jobs.length; i++) {
+        const job = jobs[i];
+        const srcVideo = selectedVideos[i] || {};
+        playlistBatchState.items.push({
+          itemId: job.itemId,
+          videoId: srcVideo.videoId || job.item?.youtubeId || '',
+          index: srcVideo.index || (i + 1),
+          title: job.title,
+          channel: srcVideo.channel || '',
+          thumbnailUrl: job.item?.thumbnail || '',
+          durationSec: Number(srcVideo.durationSec) || 0,
+          status: 'queued',
+          percent: 0,
+          statusLabel: 'Queued',
+          speedLabel: '',
+          error: '',
+          retriesLeft: 1,
+          jobPayload: job
         });
       }
+      playlistBatchState.total = playlistBatchState.items.length;
+      playlistBatchState.pending.push(...jobs);
 
-      const referer = item?.referer || options?.referer || null;
-      const involvedUrls = [item?.url];
-      const qualityIndex = options?.qualityIndex !== undefined ? parseInt(options.qualityIndex) : 0;
-      const audioIndex = options?.audioIndex !== undefined ? parseInt(options.audioIndex) : 0;
-      
-      const selectedVariant = item?.variants?.[qualityIndex] || item?.variants?.[0];
-      if (selectedVariant?.url) involvedUrls.push(selectedVariant.url);
-      if (selectedVariant?.initUrl) involvedUrls.push(selectedVariant.initUrl);
-      if (selectedVariant?.segments?.[0]) {
-        const s0 = selectedVariant.segments[0];
-        involvedUrls.push(typeof s0 === 'string' ? s0 : s0?.url);
-      }
-      const selectedAudio = item?.audioRenditions?.[audioIndex] || item?.audioRenditions?.[0];
-      if (selectedAudio?.url) involvedUrls.push(selectedAudio.url);
-      if (selectedAudio?.initUrl) involvedUrls.push(selectedAudio.initUrl);
-      if (selectedAudio?.segments?.[0]) {
-        const a0 = selectedAudio.segments[0];
-        involvedUrls.push(typeof a0 === 'string' ? a0 : a0?.url);
-      }
-      if (Array.isArray(item?.variants)) {
-        for (const v of item.variants) {
-          if (v?.url) involvedUrls.push(v.url);
-          if (v?.initUrl) involvedUrls.push(v.initUrl);
-        }
-      }
+      pumpPlaylistBatchQueue();
+      sendResponse({ ok: true, batch: getPlaylistBatchSnapshot() });
+    })();
+    return true;
+  }
 
-      const isYouTubeEarly = item?.source === 'youtube' || (item?.url && (item.url.includes('youtube.com') || item.url.includes('googlevideo.com')));
-      if (!isYouTubeEarly && (referer || item?.requestHeaders)) {
-        await setDownloadHeadersRule(item?.url || selectedVariant?.url, referer, involvedUrls.filter(Boolean), item?.requestHeaders || getCapturedRequestHeaders(item?.url));
-      }
-
-      // Check if any card on this tab or any tab already has segments for variant
-      if (selectedVariant && (!selectedVariant.segments || selectedVariant.segments.length === 0)) {
-        for (const mediaMap of mediaRegistry.values()) {
-          for (const existingItem of mediaMap.values()) {
-            if (existingItem.segments?.length > 0) {
-              const urlMatches = existingItem.url === selectedVariant.url ||
-                getBaseUrl(existingItem.url) === getBaseUrl(selectedVariant.url) ||
-                (selectedVariant.url && existingItem.url.includes(selectedVariant.url.split('?')[0]));
-              if (urlMatches) {
-                selectedVariant.segments = existingItem.segments;
-                selectedVariant.initUrl = existingItem.initUrl;
-                console.log('[MediaSniff] Reused pre-sniffed segments from existing card for variant.');
-                break;
-              }
-            }
+  if (message.type === 'RETRY_FAILED_PLAYLIST_ITEMS') {
+    (async () => {
+      await stateHydratedPromise;
+      let queuedCount = 0;
+      for (const entry of playlistBatchState.items) {
+        if ((entry.status === 'failed' || entry.status === 'cancelled') && entry.jobPayload) {
+          entry.status = 'queued';
+          entry.percent = 0;
+          entry.statusLabel = 'Queued for retry';
+          entry.speedLabel = '';
+          entry.error = '';
+          entry.downloadId = null;
+          entry.retriesLeft = 1;
+          if (!playlistBatchState.pending.some(p => p.itemId === entry.itemId)) {
+            playlistBatchState.pending.push(entry.jobPayload);
           }
-          if (selectedVariant.segments) break;
+          queuedCount += 1;
         }
       }
+      if (queuedCount > 0) {
+        playlistBatchState.active = true;
+        playlistBatchState.cancelled = false;
+        pumpPlaylistBatchQueue();
+      }
+      sendResponse({ ok: queuedCount > 0, retried: queuedCount, batch: getPlaylistBatchSnapshot() });
+    })();
+    return true;
+  }
 
-      // Pre-fetch variant segments in background service worker if still missing
-      if (downloadType === 'stream') {
-        if (selectedVariant && (!selectedVariant.segments || selectedVariant.segments.length === 0)) {
-          try {
-            const vContent = await fetchManifest(selectedVariant.url, referer);
-            const vParsed = HLSParser.parse(vContent, selectedVariant.url);
-            if (vParsed.segments?.length > 0) {
-              selectedVariant.segments = vParsed.segments;
-              selectedVariant.initUrl = vParsed.initSegment || null;
-            }
-          } catch (e) {
-            console.warn('[MediaSniff] Failed pre-fetching variant playlist in worker:', e.message);
+  if (message.type === 'RETRY_PLAYLIST_ITEM') {
+    (async () => {
+      await stateHydratedPromise;
+      const entry = playlistBatchState.items.find(it => it.itemId === message.itemId);
+      if (!entry) {
+        sendResponse({ ok: false, error: 'Item not found' });
+        return;
+      }
+      if (entry.status === 'downloading' || entry.status === 'queued') {
+        sendResponse({ ok: true, batch: getPlaylistBatchSnapshot() });
+        return;
+      }
+      entry.status = 'queued';
+      entry.percent = 0;
+      entry.statusLabel = 'Queued for retry';
+      entry.speedLabel = '';
+      entry.error = '';
+      entry.downloadId = null;
+      entry.retriesLeft = 1;
+      playlistBatchState.active = true;
+      playlistBatchState.cancelled = false;
+      playlistBatchState.pending.push(entry.jobPayload);
+      pumpPlaylistBatchQueue();
+      sendResponse({ ok: true, batch: getPlaylistBatchSnapshot() });
+    })();
+    return true;
+  }
+
+  if (message.type === 'RETRY_FAILED_PLAYLIST_ITEMS') {
+    (async () => {
+      await stateHydratedPromise;
+      let queuedCount = 0;
+      for (const entry of playlistBatchState.items) {
+        if ((entry.status === 'failed' || entry.status === 'cancelled') && entry.jobPayload) {
+          entry.status = 'queued';
+          entry.percent = 0;
+          entry.statusLabel = 'Queued for retry';
+          entry.speedLabel = '';
+          entry.error = '';
+          entry.downloadId = null;
+          entry.retriesLeft = 1;
+          if (!playlistBatchState.pending.some(p => p.itemId === entry.itemId)) {
+            playlistBatchState.pending.push(entry.jobPayload);
           }
-        } else if ((!item.segments || item.segments.length === 0) && (!item.variants || item.variants.length === 0)) {
-          try {
-            const mContent = await fetchManifest(item.url, referer);
-            const mParsed = HLSParser.parse(mContent, item.url);
-            if (mParsed.type === 'media' && mParsed.segments?.length > 0) {
-              item.segments = mParsed.segments;
-              item.initUrl = mParsed.initSegment || null;
-            }
-          } catch (e) {
-            console.warn('[MediaSniff] Failed pre-fetching stream playlist in worker:', e.message);
-          }
-        }
-      } else if (downloadType === 'mux') {
-        if (selectedVariant && (!selectedVariant.segments || selectedVariant.segments.length === 0)) {
-          try {
-            const vContent = await fetchManifest(selectedVariant.url, referer);
-            const vParsed = HLSParser.parse(vContent, selectedVariant.url);
-            if (vParsed.segments?.length > 0) {
-              selectedVariant.segments = vParsed.segments;
-              selectedVariant.initUrl = vParsed.initSegment || null;
-            } else if (vParsed.variants?.length > 0) {
-              const vSubUrl = vParsed.variants[0].url;
-              const vSubContent = await fetchManifest(vSubUrl, referer);
-              const vSubParsed = HLSParser.parse(vSubContent, vSubUrl);
-              if (vSubParsed.segments?.length > 0) {
-                selectedVariant.segments = vSubParsed.segments;
-                selectedVariant.initUrl = vSubParsed.initSegment || null;
-              }
-            }
-          } catch (e) {
-            console.warn('[MediaSniff] Failed pre-fetching video variant in worker:', e.message);
-          }
-        }
-        if (selectedAudio && selectedAudio.url && (!selectedAudio.segments || selectedAudio.segments.length === 0 || !selectedAudio.initUrl)) {
-          try {
-            const aContent = await fetchManifest(selectedAudio.url, referer);
-            const aParsed = HLSParser.parse(aContent, selectedAudio.url);
-            if (aParsed.segments?.length > 0) {
-              selectedAudio.segments = aParsed.segments;
-              selectedAudio.initUrl = aParsed.initSegment || null;
-            } else if (aParsed.variants?.length > 0) {
-              const aSubUrl = aParsed.variants[0].url;
-              const aSubContent = await fetchManifest(aSubUrl, referer);
-              const aSubParsed = HLSParser.parse(aSubContent, aSubUrl);
-              if (aSubParsed.segments?.length > 0) {
-                selectedAudio.segments = aSubParsed.segments;
-                selectedAudio.initUrl = aSubParsed.initSegment || null;
-              }
-            }
-          } catch (e) {
-            console.warn('[MediaSniff] Failed pre-fetching audio rendition in worker:', e.message);
-          }
+          queuedCount += 1;
         }
       }
-
-      activeDownloads.set(itemId, {
-        itemId,
-        status: 'downloading',
-        percent: 0,
-        statusLabel: 'Preparing...',
-        speedLabel: ''
-      });
-      // Broadcast initial state immediately to popup
-      chrome.runtime.sendMessage({
-        type: 'BACKGROUND_DOWNLOAD_PROGRESS',
-        itemId,
-        status: 'downloading',
-        percent: 0,
-        statusLabel: 'Preparing...',
-        speedLabel: ''
-      }).catch(() => {});
-
-      // Tracking set for fallbacks to avoid duplicate triggers across async events
-      if (!globalThis._fallbackTracker) {
-        globalThis._fallbackTracker = new Set();
+      if (queuedCount > 0) {
+        playlistBatchState.active = true;
+        playlistBatchState.cancelled = false;
+        pumpPlaylistBatchQueue();
       }
-      const fallbackTracker = globalThis._fallbackTracker;
+      sendResponse({ ok: queuedCount > 0, retried: queuedCount, batch: getPlaylistBatchSnapshot() });
+    })();
+    return true;
+  }
 
-      const broadcastProgress = (status, percent, statusLabel, rawError = null, speedLabel = '') => {
-        let errorType = null;
-        if (status === 'complete' || status === 'failed' || status === 'cancelled') {
-          activeDownloads.delete(itemId);
-          fallbackTracker.delete(itemId);
-        } else {
-          activeDownloads.set(itemId, {
-            itemId,
-            status,
-            percent,
-            statusLabel,
-            speedLabel
-          });
+  if (message.type === 'CANCEL_PLAYLIST_ITEM') {
+    (async () => {
+      await stateHydratedPromise;
+      const entry = playlistBatchState.items.find(it => it.itemId === message.itemId);
+      if (entry) {
+        playlistBatchState.pending = playlistBatchState.pending.filter(j => j.itemId !== message.itemId);
+        if (entry.status === 'downloading') {
+          cancelDownloadJob(message.itemId);
+        } else if (entry.status === 'queued') {
+          entry.status = 'cancelled';
+          entry.statusLabel = 'Cancelled';
+          entry.speedLabel = '';
+          pumpPlaylistBatchQueue();
         }
-        if (status === 'failed') {
-          const classified = classifyError(statusLabel, rawError);
-          statusLabel = classified.message;
-          errorType = classified.type;
-        }
-        chrome.runtime.sendMessage({
-          type: 'BACKGROUND_DOWNLOAD_PROGRESS',
-          itemId,
-          status,
-          percent,
-          statusLabel,
-          speedLabel,
-          errorType
-        }).catch(() => {});
-      };
-
-      const triggerBrowserFallback = async (reason, fallbackType = 'youtube') => {
-        if (fallbackTracker.has(itemId)) {
-          console.log('[MediaSniff] Fallback already active for item:', itemId);
-          return;
-        }
-        fallbackTracker.add(itemId);
-        console.warn(`[MediaSniff] Triggering in-browser fallback (${fallbackType}) for ${itemId}: ${reason}`);
-        try {
-          await dispatchToOffscreen({
-            type: 'START_BACKGROUND_DOWNLOAD',
-            itemId,
-            item,
-            downloadType: fallbackType,
-            options
-          });
-        } catch (fallbackErr) {
-          fallbackTracker.delete(itemId);
-          broadcastProgress('failed', 0, 'In-browser fallback failed: ' + fallbackErr.message, fallbackErr);
-        }
-      };
-
-      // Source-aware routing (Phase C):
-      // 1. YouTube / yt-dlp / Instagram:
-      //    ├─ Explicit audio-only button -> always run in-browser audio extractor
-      //    ├─ Native available → native yt-dlp
-      //    └─ Native unavailable → existing browser pipeline
-      const isExplicitAudioOnly = downloadType === 'audio' || Boolean(options?.audioOnly);
-      const isInstagram = item.source === 'instagram' || (item.url && (item.url.includes('instagram.com') || item.url.includes('cdninstagram.com')));
-      const isYouTubeItem = item.source === 'youtube' || (item.url && (item.url.includes('youtube.com') || item.url.includes('googlevideo.com')));
-      const isYouTube = !isExplicitAudioOnly && downloadType !== 'mux' && (downloadType === 'youtube' || isYouTubeItem);
-      const isYtDlp = downloadType === 'ytdlp';
-
-      // 2. Authenticated / Native-Required HLS / DASH:
-      //    ├─ Native available → native yt-dlp (streams HLS/DASH manifest with cookies/headers)
-      //    └─ Native unavailable → existing browser path (stream/mux)
-      const isAuthStream = Boolean(
-        !isExplicitAudioOnly && (
-          downloadType === 'native_stream' ||
-          options?.useNative ||
-          item.needsAuth ||
-          item.requiresNative
-        )
-      );
-
-      if ((isYouTube && !options?.forceMux) || isAuthStream || isYtDlp) {
-        const isNativeAvailable = await nativeBridge.ping();
-
-        if (isNativeAvailable) {
-          let targetUrl = item.streamType === 'direct' ? item.url : (item.masterUrl || item.url || item.pageUrl);
-          if (isInstagram) {
-            targetUrl = item.pageUrl || (item.shortcode ? `https://www.instagram.com/reel/${item.shortcode}/` : item.url);
-          } else if (isYouTube) {
-            const yId = item.youtubeId || (item.url && getActiveYouTubeVideoId(item.url)) || (item.pageUrl && getActiveYouTubeVideoId(item.pageUrl));
-            if (yId) {
-              targetUrl = `https://www.youtube.com/watch?v=${yId}`;
-            } else if (item.pageUrl && item.pageUrl.includes('youtube.com/watch')) {
-              targetUrl = item.pageUrl;
-            }
-          }
-          
-          // Secure cookie delegation (never logged, never sent to UI)
-          const cookies = await extractNetscapeCookies(isInstagram ? 'https://www.instagram.com' : targetUrl);
-          
-          const selectedVariant = (options?.qualityIndex !== undefined && item.variants?.[options.qualityIndex]) || null;
-          const targetQuality = options?.ytQuality || options?.quality || (selectedVariant?.height ? String(selectedVariant.height) : null) || '1080';
-          const wantsNativeSubs = Boolean((Array.isArray(options?.subIndices) && options.subIndices.length > 0) || (Array.isArray(options?.subLangs) && options.subLangs.length > 0));
-          const wantsMultiAudio = Boolean(options?.allAudio || (options?.audioIndices?.length > 1));
-          const wantsAllAudio = Boolean(options?.allAudio);
-          let targetFilename = options.filename || (options?.audioOnly ? 'audio.m4a' : 'download.mp4');
-          if ((wantsNativeSubs || wantsMultiAudio) && !options?.audioOnly) {
-            targetFilename = targetFilename.replace(/\.[^.]+$/, '') + '.mkv';
-          }
-          const payload = {
-            action: 'ytdlp_download',
-            jobId: itemId,
-            url: targetUrl,
-            quality: targetQuality,
-            audioOnly: Boolean(downloadType === 'audio' || options?.audioOnly),
-            embedSubs: wantsNativeSubs,
-            subLangs: Array.isArray(options?.subLangs) ? options.subLangs : [],
-            allAudio: wantsAllAudio,
-            audioLangs: Array.isArray(options?.audioLangs) ? options.audioLangs : [],
-            filename: targetFilename,
-            headers: {
-              'User-Agent': navigator.userAgent,
-              'Referer': isInstagram ? 'https://www.instagram.com/' : (item.pageUrl || item.url || 'https://www.youtube.com/')
-            }
-          };
-          if (cookies) {
-            payload.cookies = cookies;
-          }
-
-          console.log(`[MediaSniff] Routing ${isInstagram ? 'Instagram' : isYouTube ? 'YouTube' : 'authenticated stream'} to native yt-dlp:`, itemId);
-          nativeBridge.sendDownload(itemId, payload, {
-            onProgress: (msg) => broadcastProgress('downloading', msg.percent || 0, msg.statusLabel || 'Downloading...', null, msg.speedLabel || ''),
-            onComplete: (msg) => broadcastProgress('complete', 100, msg.statusLabel || 'Completed by yt-dlp!'),
-            onFailed: async (errorMsg) => {
-              if (isYtDlp || downloadType === 'native_stream') {
-                const isHostMissing = /host disconnected|not found|specified native messaging/i.test(errorMsg || '');
-                broadcastProgress(
-                  'failed',
-                  0,
-                  isHostMissing ? 'Native companion app (coapp) is not installed or registered. Run coapp\\install.bat.' : (errorMsg || 'yt-dlp failed'),
-                  isHostMissing ? 'NATIVE_UNAVAILABLE' : errorMsg
-                );
-                return;
-              }
-              console.warn('[MediaSniff] Native yt-dlp failed, falling back to browser offscreen pipeline:', errorMsg);
-              if (isInstagram && (item.url || item.directMp4Urls)) {
-                let dlUrl = item.url;
-                if (item.availableQualities?.length > 0) {
-                  dlUrl = item.availableQualities[0].url;
-                }
-                downloadWithFilename({
-                  url: dlUrl,
-                  filename: sanitizeFilename(options.filename || item.filename) || 'download.mp4',
-                  saveAs: true
-                });
-                broadcastProgress('complete', 100, 'Downloaded via direct MP4 fallback');
-                return;
-              }
-              const fallbackType = (downloadType === 'audio' || options?.audioOnly)
-                ? 'audio'
-                : (isYouTube ? 'youtube' : (downloadType === 'mux' || selectedAudio ? 'mux' : 'stream'));
-              triggerBrowserFallback(errorMsg, fallbackType);
-            }
-          });
-          return;
-        } else if (downloadType === 'ytdlp' || downloadType === 'native_stream') {
-          if (isInstagram && (item.url || item.directMp4Urls) && !isYtDlp) {
-            let dlUrl = item.url;
-            if (item.availableQualities?.length > 0) {
-              dlUrl = item.availableQualities[0].url;
-            }
-            downloadWithFilename({
-              url: dlUrl,
-              filename: sanitizeFilename(options.filename || item.filename) || 'download.mp4',
-              saveAs: true
-            });
-            broadcastProgress('complete', 100, 'Downloaded via direct MP4');
-            return;
-          }
-          // Explicitly report missing native companion instead of silently running in-browser downloader
-          broadcastProgress('failed', 0, 'Native companion app (coapp) not installed or not running. Run coapp\\install.bat.', 'NATIVE_UNAVAILABLE');
-          return;
-        }
-        console.log(`[MediaSniff] Native host unavailable; routing ${isInstagram ? 'Instagram' : isYouTube ? 'YouTube' : 'HLS/DASH'} to in-browser pipeline.`);
       }
+      sendResponse({ ok: true, batch: getPlaylistBatchSnapshot() });
+    })();
+    return true;
+  }
 
-      // 3. Public / Simple HLS/DASH or Native Fallback:
-      //    → existing browser/WASM path
-      const offscreenType = (downloadType === 'audio' || options?.audioOnly)
-        ? 'audio'
-        : (isYouTube ? 'youtube' : downloadType);
-      console.log('[MediaSniff SW] Dispatching START_BACKGROUND_DOWNLOAD to offscreen:', { itemId, downloadType: offscreenType, options });
-      await dispatchToOffscreen({
-        type: 'START_BACKGROUND_DOWNLOAD',
-        itemId, item, downloadType: offscreenType, options
-      });
-    })().catch(err => {
-      console.error('[MediaSniff] Failed to start background download:', err);
-      activeDownloads.delete(itemId);
-      const classified = classifyError(err.message, err);
-      chrome.runtime.sendMessage({
-        type: 'BACKGROUND_DOWNLOAD_PROGRESS',
-        itemId,
-        status: 'failed',
-        percent: 0,
-        statusLabel: classified.message,
-        speedLabel: '',
-        errorType: classified.type
-      }).catch(() => {});
-    });
-    sendResponse({ success: true });
+  if (message.type === 'GET_PLAYLIST_BATCH_STATUS') {
+    (async () => {
+      await stateHydratedPromise;
+      await reconcileActiveDownloadsAndBatch();
+      sendResponse({ batch: getPlaylistBatchSnapshot() });
+    })();
+    return true;
+  }
+
+  if (message.type === 'CANCEL_PLAYLIST_BATCH') {
+    (async () => {
+      await stateHydratedPromise;
+      if (!playlistBatchState.active) {
+        playlistBatchState.items = [];
+        playlistBatchState.pending = [];
+        playlistBatchState.activeJobs.clear();
+        playlistBatchState.total = 0;
+        playlistBatchState.completed = 0;
+        playlistBatchState.failed = 0;
+        playlistBatchState.lastError = null;
+        playlistBatchState.cancelled = false;
+        ensureBatchWatchdog();
+        clearYouTubeHeadersSessionRule({ force: true });
+        broadcastPlaylistBatchProgress(true);
+        sendResponse({ ok: true, batch: getPlaylistBatchSnapshot() });
+        return;
+      }
+      playlistBatchState.cancelled = true;
+      playlistBatchState.pending = [];
+      for (const entry of playlistBatchState.items) {
+        if (entry.status === 'queued') {
+          entry.status = 'cancelled';
+          entry.statusLabel = 'Cancelled';
+        }
+      }
+      const activeIds = Array.from(playlistBatchState.activeJobs.keys());
+      for (const id of activeIds) {
+        cancelDownloadJob(id);
+      }
+      playlistBatchState.activeJobs.clear();
+      playlistBatchState.active = false;
+      ensureBatchWatchdog();
+      broadcastPlaylistBatchProgress(true);
+      sendResponse({ ok: true, batch: getPlaylistBatchSnapshot() });
+    })();
+    return true;
+  }
+
+  if (message.type === 'GET_DOWNLOAD_STATE') {
+    (async () => {
+      await stateHydratedPromise;
+      await reconcileActiveDownloadsAndBatch();
+      sendResponse(getDownloadStateSnapshot());
+    })();
+    return true;
+  }
+
+  if (message.type === 'SET_PLAYLIST_CONCURRENCY') {
+    (async () => {
+      await stateHydratedPromise;
+      const nextConc = Math.max(1, Math.min(4, parseInt(message.concurrency, 10) || 2));
+      playlistBatchState.concurrency = nextConc;
+      if (playlistBatchState.active && !playlistBatchState.cancelled) {
+        pumpPlaylistBatchQueue();
+      }
+      sendResponse({ ok: true, concurrency: nextConc });
+    })();
+    return true;
+  }
+
+  if (message.type === 'RETRY_HISTORY_ITEM') {
+    (async () => {
+      await stateHydratedPromise;
+      const entry = downloadHistory.find(h => h.itemId === message.itemId);
+      if (!entry?.jobPayload) {
+        sendResponse({ ok: false, error: 'Cannot retry this item.' });
+        return;
+      }
+      entry.status = 'downloading';
+      entry.percent = 0;
+      entry.statusLabel = 'Preparing...';
+      entry.speedLabel = '';
+      entry.downloadId = null;
+      entry.timestamp = Date.now();
+      startDownloadJob(entry.jobPayload);
+      sendResponse({ ok: true, state: getDownloadStateSnapshot() });
+    })();
+    return true;
+  }
+
+  if (message.type === 'REMOVE_HISTORY_ITEM') {
+    (async () => {
+      await stateHydratedPromise;
+      downloadHistory = downloadHistory.filter(h => h.itemId !== message.itemId);
+      schedulePersistDownloadState(true);
+      broadcastDownloadState();
+      sendResponse({ ok: true, state: getDownloadStateSnapshot() });
+    })();
+    return true;
+  }
+
+  if (message.type === 'CLEAR_DOWNLOAD_HISTORY') {
+    (async () => {
+      await stateHydratedPromise;
+      downloadHistory = downloadHistory.filter(h => h.status === 'downloading');
+      schedulePersistDownloadState(true);
+      broadcastDownloadState();
+      sendResponse({ ok: true, state: getDownloadStateSnapshot() });
+    })();
+    return true;
+  }
+
+  if (message.type === 'SHOW_DOWNLOAD_IN_FOLDER') {
+    if (message.downloadId && chrome.downloads?.show) {
+      try {
+        chrome.downloads.show(Number(message.downloadId));
+      } catch (_) {}
+    } else if (chrome.downloads?.showDefaultFolder) {
+      try {
+        chrome.downloads.showDefaultFolder();
+      } catch (_) {}
+    }
+    sendResponse({ ok: true });
     return true;
   }
   
@@ -3332,29 +5058,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   // Cancel background download
   if (message.type === 'CANCEL_DOWNLOAD') {
-    const { itemId } = message;
-    clearDownloadHeadersRule();
-    clearYouTubeHeadersSessionRule();
-    chrome.runtime.sendMessage({
-      type: 'CANCEL_BACKGROUND_DOWNLOAD',
-      itemId
-    });
-    activeDownloads.delete(itemId);
-    if (globalThis._fallbackTracker) {
-      globalThis._fallbackTracker.delete(itemId);
-    }
-    if (nativeBridge.isConnected) {
-      nativeBridge.cancelDownload(itemId);
-    }
-    chrome.runtime.sendMessage({
-      type: 'BACKGROUND_DOWNLOAD_PROGRESS',
-      itemId,
-      status: 'cancelled',
-      percent: 0,
-      statusLabel: 'Download cancelled',
-      speedLabel: '',
-      errorType: 'CANCELLED'
-    }).catch(() => {});
+    cancelDownloadJob(message.itemId);
     sendResponse({ success: true });
     return true;
   }
@@ -3375,31 +5079,75 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     })();
     return true;
   }
+  // Keep service worker awake and reconcile active queue while offscreen tasks run
+  if (message.type === 'OFFSCREEN_HEARTBEAT') {
+    (async () => {
+      await stateHydratedPromise;
+      await reconcileActiveDownloadsAndBatch();
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (message.type === 'SET_UI_DISPLAY_MODE') {
+    (async () => {
+      const mode = message.mode === 'sidepanel' ? 'sidepanel' : 'popup';
+      await chrome.storage?.local?.set?.({ [STORAGE_KEY_UI_MODE]: mode });
+      await applyUiDisplayMode(mode);
+      sendResponse({ ok: true, mode });
+    })();
+    return true;
+  }
+
   // Process progress updates sent from the offscreen document
   if (message.type === 'BACKGROUND_DOWNLOAD_PROGRESS') {
-    const { itemId, status, percent, statusLabel, speedLabel } = message;
+    if (message._forwarded) {
+      sendResponse({ ok: true });
+      return false;
+    }
+    (async () => {
+      await stateHydratedPromise;
+      const { itemId, status, percent, statusLabel, speedLabel, downloadId, errorType } = message;
+      const isTerminal = (status === 'complete' || status === 'failed' || status === 'cancelled');
 
-    if (status === 'complete' || status === 'failed' || status === 'cancelled') {
-      activeDownloads.delete(itemId);
-      clearDownloadHeadersRule();
-      clearYouTubeHeadersSessionRule();
-    } else {
-      activeDownloads.set(itemId, {
-        itemId, status, percent, statusLabel, speedLabel
-      });
-    }
-    // Forward to popup (if popup is open)
-    chrome.runtime.sendMessage({...message, _forwarded: true}).catch(() => {
-      // Popup closed, ignore error
-    });
-    // Close offscreen document if no more active downloads
-    if (activeDownloads.size === 0) {
-      setTimeout(async () => {
-        if (activeDownloads.size === 0 && await chrome.offscreen.hasDocument()) {
-          chrome.offscreen.closeDocument().catch(() => { });
+      if (downloadId) {
+        attachDownloadIdToItem(itemId, downloadId);
+      }
+
+      if (isTerminal) {
+        activeDownloads.delete(itemId);
+        if (activeDownloads.size === 0 && !playlistBatchState.active) {
+          clearDownloadHeadersRule();
+          clearYouTubeHeadersSessionRule({ force: true });
         }
-      }, 60000);
-    }
+      } else {
+        activeDownloads.set(itemId, {
+          itemId, status, percent, statusLabel, speedLabel
+        });
+      }
+      upsertSingleHistory({
+        itemId,
+        status,
+        percent: status === 'complete' ? 100 : percent,
+        statusLabel,
+        speedLabel,
+        downloadId: downloadId || undefined,
+        errorType: errorType || null
+      });
+      schedulePersistDownloadState(isTerminal);
+      onPlaylistItemProgress(itemId, status, percent, statusLabel, speedLabel, errorType || null);
+      sendResponse({ ok: true });
+      // Forward to popup (if popup is open)
+      chrome.runtime.sendMessage({...message, _forwarded: true}).catch(() => {});
+      // Close offscreen document if no more active downloads or pending playlist batch work
+      if (activeDownloads.size === 0 && !playlistBatchState.active) {
+        setTimeout(async () => {
+          if (activeDownloads.size === 0 && !playlistBatchState.active && await chrome.offscreen.hasDocument()) {
+            chrome.offscreen.closeDocument().catch(() => { });
+          }
+        }, 60000);
+      }
+    })();
     return true;
   }
 });
@@ -3538,7 +5286,7 @@ function debouncedPersist(tabId) {
 async function persistTabMedia(tabId) {
   await storageInitPromise;
   const tabMedia = mediaRegistry.get(tabId);
-  const items = tabMedia ? Array.from(tabMedia.values()) : [];
+  const items = tabMedia ? Array.from(tabMedia.values()).map(stripSensitiveMediaFields) : [];
   const key = getStorageKey(tabId);
   const storage = chrome.storage?.session || chrome.storage?.local;
   if (!storage) return;
@@ -3667,8 +5415,20 @@ async function fetchViaYouTubeTab(url, range = '') {
 }
 
 const YT_SESSION_RULE_IDS = [3001, 3002, 3003, 3004];
+const YT_CLIENT_RULE_IDS = new Set();
+let streamToDiskBatchActive = false;
 
-async function setYouTubeHeadersSessionRule({ userAgent = null, origin = null, referer = null } = {}) {
+function _clientRuleIdPair(clientName) {
+  let h = 0;
+  const s = String(clientName || 'default');
+  for (let i = 0; i < s.length; i++) {
+    h = ((h * 31) + s.charCodeAt(i)) & 0x3ff;
+  }
+  const base = 3100 + (h % 400) * 2;
+  return [base, base + 1];
+}
+
+async function setYouTubeHeadersSessionRule({ userAgent = null, origin = null, referer = null, clientName = null } = {}) {
   if (!chrome.declarativeNetRequest?.updateSessionRules) return;
   try {
     const requestHeaders = [];
@@ -3714,8 +5474,38 @@ async function setYouTubeHeadersSessionRule({ userAgent = null, origin = null, r
       }
     ];
 
+    const removeIds = [...YT_SESSION_RULE_IDS];
+    if (clientName && /^[A-Za-z0-9_]+$/.test(clientName)) {
+      const [cid1, cid2] = _clientRuleIdPair(clientName);
+      YT_CLIENT_RULE_IDS.add(cid1);
+      YT_CLIENT_RULE_IDS.add(cid2);
+      removeIds.push(cid1, cid2);
+      baseRules.push({
+        id: cid1,
+        priority: 4,
+        action: { type: 'modifyHeaders', requestHeaders },
+        condition: {
+          tabIds: [-1],
+          urlFilter: `||googlevideo.com/videoplayback*c=${clientName}*`,
+          resourceTypes: ['xmlhttprequest', 'media', 'other']
+        }
+      });
+      if (chrome.runtime?.id) {
+        baseRules.push({
+          id: cid2,
+          priority: 4,
+          action: { type: 'modifyHeaders', requestHeaders },
+          condition: {
+            initiatorDomains: [chrome.runtime.id],
+            urlFilter: `||googlevideo.com/videoplayback*c=${clientName}*`,
+            resourceTypes: ['xmlhttprequest', 'media', 'other']
+          }
+        });
+      }
+    }
+
     await chrome.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: YT_SESSION_RULE_IDS,
+      removeRuleIds: removeIds,
       addRules: baseRules
     });
 
@@ -3755,11 +5545,16 @@ async function setYouTubeHeadersSessionRule({ userAgent = null, origin = null, r
   }
 }
 
-async function clearYouTubeHeadersSessionRule() {
+async function clearYouTubeHeadersSessionRule({ force = false } = {}) {
   if (!chrome.declarativeNetRequest?.updateSessionRules) return;
+  if (!force && (activeDownloads.size > 1 || playlistBatchState.active || streamToDiskBatchActive)) {
+    return;
+  }
   try {
+    const allIds = [...YT_SESSION_RULE_IDS, ...YT_CLIENT_RULE_IDS];
+    YT_CLIENT_RULE_IDS.clear();
     await chrome.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: YT_SESSION_RULE_IDS
+      removeRuleIds: allIds
     });
   } catch (_) {}
 }

@@ -2,6 +2,7 @@ import { TSToMP4Converter } from "./lib/ts-converter.js";
 import { FMP4ToMP4Converter } from "./lib/fmp4-converter.js";
 import { MKVMuxer } from "./lib/mkv-muxer.js";
 import { YouTubeDownloader } from "./lib/youtube-downloader.js";
+import { SabrDownloader } from "./lib/yt-sabr.js";
 import { Transmuxer } from "./lib/transmuxer.js";
 import { WASMMuxer } from "./lib/muxer.js";
 import { SegmentDownloader } from "./lib/segment-downloader.js";
@@ -10,6 +11,8 @@ import { DASHParser } from "./lib/dash-parser.js";
 import { MediaEligibilityDetector, StreamValidator } from "./lib/media-eligibility.js";
 
 const urlParams = new URLSearchParams(window.location.search);
+const modeParam = urlParams.get("mode") || "single";
+const batchKeyParam = urlParams.get("batchKey") || "";
 const itemId = urlParams.get("itemId");
 const tabId = parseInt(urlParams.get("tabId"));
 const qualityIndex = parseInt(urlParams.get("qualityIndex") || "0");
@@ -600,6 +603,10 @@ async function startDownload() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  if (modeParam === "playlist" && batchKeyParam) {
+    initPlaylistStreamToDisk(batchKeyParam);
+    return;
+  }
   // We need a user gesture to trigger showSaveFilePicker
   const btn = document.createElement("button");
   btn.textContent = "Start Download";
@@ -611,6 +618,641 @@ document.addEventListener("DOMContentLoaded", () => {
   };
   document.querySelector(".card").appendChild(btn);
 });
+
+function sanitizeDiskSegment(raw, fallback = "media") {
+  const clean = String(raw || "")
+    .normalize("NFC")
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "")
+    .replace(/[\x00-\x1f\x7f-\x9f\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\uFFF0-\uFFFF]/g, "")
+    .replace(/[/\\_]+/g, " ")
+    .replace(/&/g, "and")
+    .replace(/[<>:"|?*]/g, "")
+    .replace(/\.{2,}/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[\s.]+|[\s.]+$/g, "");
+  return (clean || fallback).slice(0, 110).replace(/^[\s.]+|[\s.]+$/g, "") || fallback;
+}
+
+async function fetchImageBytesForM4a(url, videoId) {
+  const cands = [
+    url,
+    videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : null,
+    videoId ? `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg` : null
+  ].filter(Boolean);
+  for (const u of [...new Set(cands)]) {
+    try {
+      const resp = await fetch(u);
+      if (!resp.ok) continue;
+      const u8 = new Uint8Array(await resp.arrayBuffer());
+      if (u8.length < 256) continue;
+      const isJpg = u8[0] === 0xff && u8[1] === 0xd8;
+      const isPng = u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47;
+      if (isJpg || isPng) return { bytes: u8, mimeType: isPng ? "image/png" : "image/jpeg" };
+      if (typeof createImageBitmap === "function" && typeof OffscreenCanvas === "function") {
+        const bmp = await createImageBitmap(new Blob([u8], { type: resp.headers.get("content-type") || "image/webp" }));
+        const c = new OffscreenCanvas(bmp.width, bmp.height);
+        c.getContext("2d").drawImage(bmp, 0, 0);
+        bmp.close();
+        const jb = await c.convertToBlob({ type: "image/jpeg", quality: 0.9 });
+        return { bytes: new Uint8Array(await jb.arrayBuffer()), mimeType: "image/jpeg" };
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+function openS2dHandlesDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open("ms_s2d_handles_v1", 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains("handles")) db.createObjectStore("handles");
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function loadSavedRootDirHandle() {
+  try {
+    const db = await openS2dHandlesDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction("handles", "readonly");
+      const req = tx.objectStore("handles").get("playlistRootDir");
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+  } catch (_) {
+    return null;
+  }
+}
+
+async function saveRootDirHandle(handle) {
+  try {
+    const db = await openS2dHandlesDb();
+    await new Promise((resolve) => {
+      const tx = db.transaction("handles", "readwrite");
+      tx.objectStore("handles").put(handle, "playlistRootDir");
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch (_) {}
+}
+
+async function initPlaylistStreamToDisk(batchKey) {
+  const singleCard = document.getElementById("singleCard");
+  const plManager = document.getElementById("playlistManager");
+  const plTitle = document.getElementById("plTitle");
+  const plSub = document.getElementById("plSub");
+  const plDirectBtn = document.getElementById("plDirectDownloadsBtn");
+  const plPickBtn = document.getElementById("plPickFolderBtn");
+  const plCancelAllBtn = document.getElementById("plCancelAllBtn");
+  const plFolderLabel = document.getElementById("plFolderLabel");
+  const plOverallPct = document.getElementById("plOverallPct");
+  const plOverallFill = document.getElementById("plOverallFill");
+  const plCountsLabel = document.getElementById("plCountsLabel");
+  const plParallelLabel = document.getElementById("plParallelLabel");
+  const plListEl = document.getElementById("plList");
+
+  singleCard.classList.add("hidden");
+  plManager.classList.remove("hidden");
+
+  const [stored, prefData] = await Promise.all([
+    chrome.storage.local.get(batchKey),
+    chrome.storage.local.get({ parallelPref: "2" })
+  ]);
+  const cfg = stored?.[batchKey];
+  if (cfg) {
+    chrome.storage.local.remove(batchKey).catch(() => {});
+  }
+  if (!cfg || !Array.isArray(cfg.selectedVideos) || cfg.selectedVideos.length === 0) {
+    plTitle.textContent = "Playlist configuration not found";
+    plSub.textContent = "Return to the MediaSniff popup and launch Stream to Disk again.";
+    if (plDirectBtn) plDirectBtn.disabled = true;
+    plPickBtn.disabled = true;
+    return;
+  }
+
+  const playlist = cfg.playlist || {};
+  const opts = cfg.options || {};
+  const initialConcurrency = Math.max(1, Math.min(4, parseInt(opts.concurrency ?? prefData?.parallelPref, 10) || 2));
+  const qualityHeight = parseInt(opts.qualityHeight, 10) || 1080;
+  const isAudioOnly = Boolean(opts.isAudioOnly);
+  const embedMkv = !isAudioOnly && (Boolean(opts.embedMkv) || qualityHeight >= 1440);
+  const folderName = sanitizeDiskSegment(playlist.title || "YouTube Playlist", "YouTube Playlist");
+  const padWidth = Math.max(2, String(cfg.selectedVideos[cfg.selectedVideos.length - 1]?.index || cfg.selectedVideos.length).length);
+
+  plTitle.textContent = playlist.title || "YouTube Playlist";
+  plSub.textContent = `${cfg.selectedVideos.length} items · ${isAudioOnly ? "Audio (M4A)" : `${qualityHeight}p${embedMkv ? " MKV" : " MP4"}`}`;
+  plFolderLabel.textContent = `Auto target: Downloads/${folderName}/`;
+  if (plDirectBtn) plDirectBtn.textContent = `Save to Downloads/${folderName.slice(0, 22)}${folderName.length > 22 ? "…" : ""}/`;
+
+  let savedRootCandidate = await loadSavedRootDirHandle();
+  if (savedRootCandidate) {
+    plPickBtn.textContent = `Stream to ${savedRootCandidate.name}/${folderName.slice(0, 14)}…`;
+  }
+
+  let swBatchMode = false;
+
+  const state = {
+    destDirHandle: null,
+    active: false,
+    cancelled: false,
+    concurrency: initialConcurrency,
+    activeCount: 0,
+    items: cfg.selectedVideos.map((v, idx) => {
+      const trackNum = String(v.index || (idx + 1)).padStart(padWidth, "0");
+      const chan = v.channel ? String(v.channel).trim() : "";
+      const rawTitle = (chan && !String(v.title || "").toLowerCase().startsWith(chan.toLowerCase()))
+        ? `${chan} - ${v.title}`
+        : (v.title || `YouTube Video ${v.videoId}`);
+      const cleanBase = sanitizeDiskSegment(isAudioOnly ? `${trackNum}. ${rawTitle}` : `${trackNum}. ${rawTitle} (${qualityHeight}p)`, `track_${trackNum}`);
+      return {
+        id: `${v.videoId}_${idx}`,
+        videoId: v.videoId,
+        index: v.index || (idx + 1),
+        title: v.title || rawTitle,
+        rawTitle,
+        channel: chan,
+        url: v.url || `https://www.youtube.com/watch?v=${v.videoId}`,
+        thumbnailUrl: v.thumbnailUrl || `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
+        baseFilename: cleanBase,
+        status: "queued",
+        percent: 0,
+        statusLabel: "Waiting for folder...",
+        retriesLeft: 1,
+        abortController: null
+      };
+    })
+  };
+
+  function renderPlaylistUI() {
+    let saved = 0;
+    let failed = 0;
+    let cancelled = 0;
+    let pctSum = 0;
+    for (const it of state.items) {
+      if (it.status === "complete") { saved++; pctSum += 100; }
+      else if (it.status === "failed") { failed++; pctSum += 100; }
+      else if (it.status === "cancelled") { cancelled++; pctSum += 100; }
+      else if (it.status === "downloading") pctSum += Math.max(0, Math.min(100, it.percent));
+    }
+    const total = state.items.length;
+    const overall = total > 0 ? Math.round(pctSum / total) : 0;
+    plOverallPct.textContent = `${overall}%`;
+    plOverallFill.style.width = `${overall}%`;
+    plCountsLabel.textContent = `${saved}/${total} saved${failed ? ` · ${failed} failed` : ""}${cancelled ? ` · ${cancelled} cancelled` : ""}`;
+    plCancelAllBtn.classList.toggle("hidden", !state.active);
+
+    plListEl.innerHTML = "";
+    for (const it of state.items) {
+      const row = document.createElement("div");
+      row.className = `pl-item${it.status === "downloading" ? " active" : ""}`;
+      const badgeText = it.status === "complete" ? "Saved ✓"
+        : it.status === "failed" ? "Failed"
+        : it.status === "cancelled" ? "Cancelled"
+        : it.status === "downloading" ? `${Math.round(it.percent)}%`
+        : "Queued";
+      const btnHtml = (it.status === "downloading" || it.status === "queued") && state.destDirHandle
+        ? `<button type="button" class="btn-sm" data-act="cancel">Cancel</button>`
+        : (it.status === "failed" || it.status === "cancelled") && state.destDirHandle
+          ? `<button type="button" class="btn-sm" data-act="retry">Retry</button>`
+          : "";
+      row.innerHTML = `
+        <div class="pl-item-top">
+          <img class="pl-thumb" src="${it.thumbnailUrl}" alt="">
+          <div class="pl-item-info">
+            <div class="pl-item-title">${it.index}. ${it.title.replace(/</g, "&lt;")}</div>
+            <div class="pl-item-meta">
+              <span class="pill ${it.status}">${badgeText}</span>
+              <span>${String(it.statusLabel || "").replace(/</g, "&lt;")}</span>
+            </div>
+          </div>
+          ${btnHtml}
+        </div>
+        ${it.status === "downloading" ? `<div class="progress-bar"><div class="progress-fill" style="width:${Math.round(it.percent)}%"></div></div>` : ""}
+      `;
+      const actBtn = row.querySelector("[data-act]");
+      if (actBtn) {
+        actBtn.onclick = () => {
+          if (actBtn.dataset.act === "cancel") {
+            it.status = "cancelled";
+            it.statusLabel = "Cancelled";
+            if (it.abortController) it.abortController.abort();
+            renderPlaylistUI();
+          } else if (actBtn.dataset.act === "retry") {
+            it.status = "queued";
+            it.percent = 0;
+            it.statusLabel = "Queued for retry...";
+            it.retriesLeft = 1;
+            state.cancelled = false;
+            pumpDiskWorkers();
+          }
+        };
+      }
+      plListEl.appendChild(row);
+    }
+  }
+
+  async function processDiskItem(it) {
+    it.abortController = new AbortController();
+    const signal = it.abortController.signal;
+    let writable = null;
+    let fileHandle = null;
+    let createdName = null;
+
+    const openWritableFor = async (ext) => {
+      const targetName = `${it.baseFilename}.${ext}`;
+      createdName = targetName;
+      fileHandle = await state.destDirHandle.getFileHandle(targetName, { create: true });
+      return await fileHandle.createWritable();
+    };
+
+    try {
+      it.status = "downloading";
+      it.percent = 3;
+      it.statusLabel = "Resolving YouTube streams...";
+      renderPlaylistUI();
+
+      const resolved = await YouTubeDownloader.getDownloadUrl(it.url, String(qualityHeight), {
+        preferMp4: true,
+        allowWebmForHd: !isAudioOnly
+      });
+      if (!resolved) throw new Error("Unable to resolve stream URLs.");
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+
+      const fetchOpts = {
+        clientName: resolved.clientName || null,
+        userAgent: resolved.clientUserAgent || null,
+        origin: resolved.clientOrigin || "https://www.youtube.com",
+        referer: resolved.clientReferer || "https://www.youtube.com/"
+      };
+
+      if (isAudioOnly) {
+        let audioBuf = null;
+        let isWebm = false;
+        if (resolved.isSabr && resolved.sabr?.serverAbrStreamingUrl && resolved.sabr?.sabrAudioFormat) {
+          const sPot = resolved.sabr.poToken || await YouTubeDownloader.ensurePoToken(it.videoId) || YouTubeDownloader.createColdStartToken(it.videoId);
+          const sabrOut = await SabrDownloader.download({
+            serverAbrStreamingUrl: resolved.sabr.serverAbrStreamingUrl,
+            videoPlaybackUstreamerConfig: resolved.sabr.videoPlaybackUstreamerConfig,
+            videoId: it.videoId,
+            audioFormat: resolved.sabr.sabrAudioFormat,
+            poToken: sPot,
+            clientInfo: resolved.sabr.clientInfo,
+            audioOnly: true,
+            signal,
+            onProgress: (p) => {
+              it.percent = Math.round(10 + p.percent * 0.78);
+              it.statusLabel = `SABR Audio: ${p.sizeLabel}${p.speedLabel ? " · " + p.speedLabel : ""}`;
+              renderPlaylistUI();
+            }
+          });
+          audioBuf = sabrOut.audioBuffer;
+          isWebm = Boolean(resolved.sabr.sabrAudioFormat?.mimeType?.includes("webm"));
+        } else if (resolved.audioUrl || resolved.url) {
+          const aUrl = resolved.audioUrl || resolved.url;
+          audioBuf = await YouTubeDownloader.downloadStreamBuffer(aUrl, (p) => {
+            it.percent = Math.round(10 + p.percent * 0.78);
+            it.statusLabel = `Audio: ${p.sizeLabel}${p.speedLabel ? " · " + p.speedLabel : ""}`;
+            renderPlaylistUI();
+          }, signal, fetchOpts);
+          isWebm = WASMMuxer.detectFormat(audioBuf) === "webm";
+        } else {
+          throw new Error("No audio stream found.");
+        }
+
+        if (!isWebm && WASMMuxer.detectFormat(audioBuf) === "mp4") {
+          const boxes = WASMMuxer.parseBoxes(new Uint8Array(audioBuf));
+          if (boxes.some(b => b.type === "moof")) {
+            audioBuf = FMP4ToMP4Converter.extractAudioOnly(audioBuf);
+          }
+          it.statusLabel = "Embedding album cover & writing M4A...";
+          renderPlaylistUI();
+          const thumb = await fetchImageBytesForM4a(it.thumbnailUrl, it.videoId);
+          if (thumb?.bytes?.length) {
+            audioBuf = WASMMuxer.embedM4aThumbnail(audioBuf, thumb.bytes, thumb.mimeType, it.title, it.channel || "");
+          }
+        }
+        writable = await openWritableFor(isWebm ? "webm" : "m4a");
+        await writeBufferInBatches(audioBuf, writable, (p) => {
+          it.percent = Math.round(88 + p * 12);
+          renderPlaylistUI();
+        });
+        await writable.close();
+        writable = null;
+      } else {
+        let videoBuf = null;
+        let audioBuf = null;
+
+        if (resolved.isSabr && resolved.sabr?.serverAbrStreamingUrl) {
+          const sPot = resolved.sabr.poToken || await YouTubeDownloader.ensurePoToken(it.videoId) || YouTubeDownloader.createColdStartToken(it.videoId);
+          const sabrOut = await SabrDownloader.download({
+            serverAbrStreamingUrl: resolved.sabr.serverAbrStreamingUrl,
+            videoPlaybackUstreamerConfig: resolved.sabr.videoPlaybackUstreamerConfig,
+            videoId: it.videoId,
+            videoFormat: resolved.sabr.sabrVideoFormat,
+            audioFormat: resolved.sabr.sabrAudioFormat,
+            poToken: sPot,
+            clientInfo: resolved.sabr.clientInfo,
+            audioOnly: false,
+            signal,
+            onProgress: (p) => {
+              it.percent = Math.round(8 + p.percent * 0.72);
+              it.statusLabel = `SABR: ${p.sizeLabel}${p.speedLabel ? " · " + p.speedLabel : ""}`;
+              renderPlaylistUI();
+            }
+          });
+          videoBuf = sabrOut.videoBuffer;
+          audioBuf = sabrOut.audioBuffer;
+        } else if (resolved.hlsManifestUrl && !resolved.url) {
+          const hlsMaster = await fetchPlaylist(resolved.hlsManifestUrl, "https://www.youtube.com/");
+          const parsed = HLSParser.parse(hlsMaster, resolved.hlsManifestUrl);
+          const sortedVars = [...(parsed.variants || [])].sort((a, b) => (b.height || 0) - (a.height || 0));
+          const chosenVar = sortedVars.find(v => (v.height || 0) <= qualityHeight) || sortedVars[0];
+          if (!chosenVar?.url) throw new Error("No HLS variant found.");
+          const vRes = await resolvePlaylistSegments(chosenVar.url, "https://www.youtube.com/", 0);
+          const vDl = new SegmentDownloader({ concurrency: 6, onProgress: (p) => {
+            it.percent = Math.round(8 + p.percent * 0.45);
+            it.statusLabel = `HLS Video: ${p.completed}/${p.total}`;
+            renderPlaylistUI();
+          }});
+          vDl.abortController = it.abortController;
+          const vAll = await vDl.downloadAll(vRes.segments, vRes.initUrl);
+          videoBuf = Transmuxer.mergeToArrayBuffer(vAll.init, vAll.segments);
+          const aTrack = parsed.audioTracks?.[0];
+          if (aTrack?.uri || aTrack?.url) {
+            const aRes = await resolvePlaylistSegments(aTrack.uri || aTrack.url, "https://www.youtube.com/", 0);
+            const aDl = new SegmentDownloader({ concurrency: 6 });
+            aDl.abortController = it.abortController;
+            const aAll = await aDl.downloadAll(aRes.segments, aRes.initUrl);
+            audioBuf = Transmuxer.mergeToArrayBuffer(aAll.init, aAll.segments);
+          }
+        } else if (resolved.isCombined) {
+          videoBuf = await YouTubeDownloader.downloadStreamBuffer(resolved.url, (p) => {
+            it.percent = Math.round(8 + p.percent * 0.78);
+            it.statusLabel = `Video: ${p.sizeLabel}${p.speedLabel ? " · " + p.speedLabel : ""}`;
+            renderPlaylistUI();
+          }, signal, fetchOpts);
+        } else {
+          videoBuf = await YouTubeDownloader.downloadStreamBuffer(resolved.url, (p) => {
+            it.percent = Math.round(8 + p.percent * 0.42);
+            it.statusLabel = `Video: ${p.sizeLabel}${p.speedLabel ? " · " + p.speedLabel : ""}`;
+            renderPlaylistUI();
+          }, signal, fetchOpts);
+          audioBuf = await YouTubeDownloader.downloadStreamBuffer(resolved.audioUrl, (p) => {
+            it.percent = Math.round(50 + p.percent * 0.30);
+            it.statusLabel = `Audio: ${p.sizeLabel}${p.speedLabel ? " · " + p.speedLabel : ""}`;
+            renderPlaylistUI();
+          }, signal, fetchOpts);
+        }
+
+        if (!audioBuf) {
+          writable = await openWritableFor("mp4");
+          await writeBufferInBatches(videoBuf, writable, (p) => {
+            it.percent = Math.round(86 + p * 14);
+            renderPlaylistUI();
+          });
+          await writable.close();
+          writable = null;
+        } else {
+          const vFmt = WASMMuxer.detectFormat(videoBuf);
+          const aFmt = WASMMuxer.detectFormat(audioBuf);
+          const useMkv = embedMkv || vFmt === "webm" || aFmt === "webm";
+          if (useMkv) {
+            writable = await openWritableFor("mkv");
+            it.statusLabel = "Muxing MKV directly to disk...";
+            renderPlaylistUI();
+            await MKVMuxer.muxToWritable({
+              video: videoBuf,
+              audios: [{ buffer: audioBuf, language: "und", name: "Audio" }],
+              subtitles: []
+            }, writable, (p) => {
+              it.percent = Math.round(80 + p * 20);
+              renderPlaylistUI();
+            });
+            await writable.close();
+            writable = null;
+          } else {
+            writable = await openWritableFor("mp4");
+            it.statusLabel = "Muxing MP4 directly to disk...";
+            renderPlaylistUI();
+            await FMP4ToMP4Converter.convertToWritable(videoBuf, audioBuf, writable, (p) => {
+              it.percent = Math.round(80 + p * 20);
+              renderPlaylistUI();
+            });
+            await writable.close();
+            writable = null;
+          }
+        }
+      }
+
+      it.status = "complete";
+      it.percent = 100;
+      it.statusLabel = `Saved to ${folderName}/${createdName}`;
+    } catch (err) {
+      if (writable) {
+        try { await writable.abort(); } catch (_) {}
+      }
+      if (signal.aborted || err?.name === "AbortError") {
+        it.status = "cancelled";
+        it.statusLabel = "Cancelled";
+      } else if (it.retriesLeft > 0 && !state.cancelled) {
+        it.retriesLeft -= 1;
+        it.status = "queued";
+        it.percent = 0;
+        it.statusLabel = "Transient error — retrying...";
+      } else {
+        it.status = "failed";
+        it.statusLabel = err?.message || "Failed";
+      }
+    } finally {
+      state.activeCount = Math.max(0, state.activeCount - 1);
+      renderPlaylistUI();
+      pumpDiskWorkers();
+    }
+  }
+
+  function pumpDiskWorkers() {
+    if (state.cancelled || !state.destDirHandle) return;
+    while (state.activeCount < state.concurrency) {
+      const next = state.items.find(it => it.status === "queued");
+      if (!next) break;
+      state.activeCount += 1;
+      processDiskItem(next);
+    }
+    const stillWorking = state.activeCount > 0 || state.items.some(it => it.status === "queued");
+    state.active = stillWorking;
+    if (!stillWorking) {
+      chrome.runtime.sendMessage({ type: "SET_S2D_BATCH_ACTIVE", active: false }).catch(() => {});
+      if (plDirectBtn) plDirectBtn.disabled = false;
+      plPickBtn.disabled = false;
+      plPickBtn.textContent = savedRootCandidate ? `Stream to ${savedRootCandidate.name}/${folderName.slice(0, 12)}…` : "Choose Subfolder (Stream)";
+    }
+    renderPlaylistUI();
+  }
+
+  function syncSwBatchToState(batch) {
+    if (!batch || !Array.isArray(batch.items)) return;
+    state.active = Boolean(batch.active);
+    state.cancelled = Boolean(batch.cancelled);
+    for (let i = 0; i < batch.items.length; i++) {
+      const bItem = batch.items[i];
+      const local = state.items.find(x => x.videoId === bItem.videoId && x.index === bItem.index) || state.items[i];
+      if (!local) continue;
+      local.swItemId = bItem.itemId;
+      local.status = bItem.status;
+      local.percent = Number(bItem.percent) || 0;
+      local.statusLabel = bItem.status === "failed"
+        ? (bItem.error || bItem.statusLabel || "Failed")
+        : `${bItem.statusLabel || ""}${bItem.speedLabel ? " · " + bItem.speedLabel : ""}`;
+    }
+    if (!state.active) {
+      if (plDirectBtn) plDirectBtn.disabled = false;
+      plPickBtn.disabled = false;
+    }
+    renderPlaylistUI();
+  }
+
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (!swBatchMode) return;
+    if (msg?.type === "PLAYLIST_BATCH_PROGRESS" && msg.batch) {
+      syncSwBatchToState(msg.batch);
+    } else if (msg?.type === "DOWNLOAD_STATE_UPDATED" && msg.state?.batch) {
+      syncSwBatchToState(msg.state.batch);
+    }
+  });
+
+  if (plParallelLabel) {
+    plParallelLabel.textContent = state.concurrency === 1
+      ? "1 download at a time"
+      : `Up to ${state.concurrency}× parallel downloads`;
+  }
+
+  chrome.storage?.onChanged?.addListener((changes, area) => {
+    if (area !== "local" || !changes.parallelPref) return;
+    const nextConc = Math.max(1, Math.min(4, parseInt(changes.parallelPref.newValue, 10) || 2));
+    state.concurrency = nextConc;
+    if (plParallelLabel) {
+      plParallelLabel.textContent = nextConc === 1
+        ? "1 download at a time"
+        : `Up to ${nextConc}× parallel downloads`;
+    }
+    if (!swBatchMode && state.active && state.destDirHandle) {
+      pumpDiskWorkers();
+    }
+  });
+
+  if (plDirectBtn) {
+    plDirectBtn.onclick = async () => {
+      swBatchMode = true;
+      state.cancelled = false;
+      state.active = true;
+      plDirectBtn.disabled = true;
+      plPickBtn.disabled = true;
+      plFolderLabel.textContent = `Saving automatically into: Downloads/${folderName}/`;
+      const resp = await chrome.runtime.sendMessage({
+        type: "START_PLAYLIST_BATCH",
+        playlist,
+        selectedVideos: cfg.selectedVideos,
+        options: { ...opts, concurrency: state.concurrency }
+      }).catch(() => null);
+      if (resp?.ok && resp.batch) {
+        syncSwBatchToState(resp.batch);
+      } else {
+        state.active = false;
+        plDirectBtn.disabled = false;
+        plPickBtn.disabled = false;
+        plFolderLabel.textContent = resp?.error || "Failed to start batch download.";
+      }
+    };
+  }
+
+  plPickBtn.onclick = async () => {
+    try {
+      swBatchMode = false;
+      let rootDir = null;
+      if (savedRootCandidate) {
+        try {
+          let perm = await savedRootCandidate.queryPermission({ mode: "readwrite" });
+          if (perm !== "granted") {
+            perm = await savedRootCandidate.requestPermission({ mode: "readwrite" });
+          }
+          if (perm === "granted") {
+            rootDir = savedRootCandidate;
+          }
+        } catch (_) {
+          savedRootCandidate = null;
+        }
+      }
+      if (!rootDir) {
+        rootDir = await window.showDirectoryPicker({
+          id: "mediasniff_playlist",
+          mode: "readwrite",
+          startIn: "downloads"
+        });
+        savedRootCandidate = rootDir;
+        saveRootDirHandle(rootDir);
+      }
+      state.destDirHandle = await rootDir.getDirectoryHandle(folderName, { create: true });
+      plFolderLabel.textContent = `Saving into: ${rootDir.name}/${folderName}/`;
+      state.cancelled = false;
+      state.active = true;
+      if (plDirectBtn) plDirectBtn.disabled = true;
+      plPickBtn.disabled = true;
+      plPickBtn.textContent = `Streaming (${state.concurrency}× Parallel)...`;
+      for (const it of state.items) {
+        if (it.status === "complete" && plPickBtn.dataset.doneOnce === "1") {
+          continue;
+        }
+        if (it.status === "queued" || it.status === "cancelled" || it.status === "failed") {
+          it.status = "queued";
+          it.percent = 0;
+          it.statusLabel = "Queued";
+        }
+      }
+      plPickBtn.dataset.doneOnce = "1";
+      await chrome.runtime.sendMessage({ type: "SET_S2D_BATCH_ACTIVE", active: true }).catch(() => {});
+      pumpDiskWorkers();
+    } catch (e) {
+      if (e?.name !== "AbortError") {
+        const msg = e?.message || "Folder selection failed";
+        plFolderLabel.textContent = /system files/i.test(msg)
+          ? `Chrome blocks File System Access on root Downloads. Click "Save to Downloads/${folderName}/" above, or choose a subfolder inside Downloads.`
+          : `Folder selection failed: ${msg}`;
+      }
+    }
+  };
+
+  plCancelAllBtn.onclick = () => {
+    state.cancelled = true;
+    if (swBatchMode) {
+      chrome.runtime.sendMessage({ type: "CANCEL_PLAYLIST_BATCH" }).catch(() => {});
+      state.active = false;
+      if (plDirectBtn) plDirectBtn.disabled = false;
+      plPickBtn.disabled = false;
+      renderPlaylistUI();
+      return;
+    }
+    for (const it of state.items) {
+      if (it.status === "queued") {
+        it.status = "cancelled";
+        it.statusLabel = "Cancelled";
+      } else if (it.status === "downloading" && it.abortController) {
+        it.abortController.abort();
+      }
+    }
+    state.active = false;
+    chrome.runtime.sendMessage({ type: "SET_S2D_BATCH_ACTIVE", active: false }).catch(() => {});
+    if (plDirectBtn) plDirectBtn.disabled = false;
+    plPickBtn.disabled = false;
+    plPickBtn.textContent = savedRootCandidate ? `Resume (${savedRootCandidate.name}/${folderName.slice(0, 12)}…)` : "Choose Subfolder (Stream)";
+    renderPlaylistUI();
+  };
+
+  renderPlaylistUI();
+}
 
 async function fetchSubtitleEntries(item, subIndices, referer = null, fallbackCaptions = null) {
   const subs = Array.isArray(item?.subtitles) ? item.subtitles : [];
