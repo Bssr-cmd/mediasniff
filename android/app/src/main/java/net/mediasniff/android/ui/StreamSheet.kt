@@ -658,7 +658,7 @@ fun StreamSheet(
                         text = if (selectedAudios.size > 1) {
                             "Matroska (.mkv) required for ${selectedAudios.size} audio tracks"
                         } else if (selectedFormat.ext.equals("mkv", ignoreCase = true)) {
-                            "Mux to Matroska (.mkv) for 2K/4K VP9/AV1 compatibility"
+                            "Mux to Matroska (.mkv) for WebM/VP9 compatibility"
                         } else {
                             "Mux as Matroska (.mkv) container"
                         },

@@ -83,6 +83,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -151,6 +152,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import android.webkit.WebSettings
 import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -162,10 +164,12 @@ import net.mediasniff.android.core.FormatOption
 import net.mediasniff.android.core.Protocol
 import net.mediasniff.android.core.StreamFilters
 import net.mediasniff.android.data.BrowserStateStore
+import net.mediasniff.android.data.HistoryEntry
 import net.mediasniff.android.data.RecentLinkItem
 import net.mediasniff.android.data.SavedBookmarkItem
 import net.mediasniff.android.data.SavedBrowserTab
 import net.mediasniff.android.data.SavedShortcutItem
+import net.mediasniff.android.data.UrlSuggestion
 import net.mediasniff.android.engine.BrowserDownloadHelper
 import net.mediasniff.android.sniffer.SnifferWebViewFactory
 
@@ -176,7 +180,8 @@ private data class BrowserTabState(
     val isStartPage: Boolean,
     val loadProgress: Int,
     val canGoBack: Boolean,
-    val holder: SnifferWebViewFactory.Holder
+    val holder: SnifferWebViewFactory.Holder,
+    val isIncognito: Boolean = false
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -189,6 +194,7 @@ fun SnifferTab(
     adBlockEnabled: Boolean,
     snifferEnabled: Boolean,
     backgroundPlayEnabled: Boolean,
+    darkMode: Boolean = false,
     isSiteFullscreen: Boolean,
     isMediaPlaying: Boolean = false,
     blockedCount: Int,
@@ -236,6 +242,7 @@ fun SnifferTab(
     var showDetectedDrawer by remember { mutableStateOf(false) }
     var showTabSwitcher by remember { mutableStateOf(false) }
     var showBookmarksSheet by remember { mutableStateOf(false) }
+    var showHistorySheet by remember { mutableStateOf(false) }
     var contextMenuTarget by remember { mutableStateOf<SnifferWebViewFactory.BrowserContextMenuTarget?>(null) }
 
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
@@ -248,6 +255,7 @@ fun SnifferTab(
 
     val browserStore = remember { BrowserStateStore(context.applicationContext) }
     var recentLinks by remember { mutableStateOf(browserStore.loadRecentLinks()) }
+    var historyEntries by remember { mutableStateOf(browserStore.loadHistory()) }
     var shortcuts by remember { mutableStateOf(browserStore.loadShortcuts()) }
 
     val tabs = remember { mutableStateListOf<BrowserTabState>() }
@@ -256,9 +264,15 @@ fun SnifferTab(
 
     fun persistBrowserTabs() {
         if (tabs.isEmpty()) return
+        val persistable = tabs.filter { !it.isIncognito }
+        val persistActiveId = if (persistable.any { it.id == activeTabId }) {
+            activeTabId
+        } else {
+            persistable.firstOrNull()?.id.orEmpty()
+        }
         browserStore.saveTabs(
-            tabs = tabs.map { SavedBrowserTab(it.id, it.title, it.url, it.isStartPage) },
-            activeTabId = activeTabId
+            tabs = persistable.map { SavedBrowserTab(it.id, it.title, it.url, it.isStartPage) },
+            activeTabId = persistActiveId
         )
     }
 
@@ -268,6 +282,7 @@ fun SnifferTab(
     val latestAdBlockEnabled = rememberUpdatedState(adBlockEnabled)
     val latestSnifferEnabled = rememberUpdatedState(snifferEnabled)
     val latestBackgroundPlay = rememberUpdatedState(backgroundPlayEnabled)
+    val latestDarkMode = rememberUpdatedState(darkMode)
     val latestEnterFullscreen = rememberUpdatedState(onEnterFullscreen)
     val latestExitFullscreen = rememberUpdatedState(onExitFullscreen)
 
@@ -275,7 +290,8 @@ fun SnifferTab(
         id: String,
         title: String = "New Tab",
         url: String = "",
-        isStartPage: Boolean = true
+        isStartPage: Boolean = true,
+        isIncognito: Boolean = false
     ): BrowserTabState {
         lateinit var createdHolder: SnifferWebViewFactory.Holder
         createdHolder = SnifferWebViewFactory.create(
@@ -286,6 +302,7 @@ fun SnifferTab(
             initialAdBlockEnabled = latestAdBlockEnabled.value,
             initialSnifferEnabled = latestSnifferEnabled.value,
             initialBackgroundPlayEnabled = latestBackgroundPlay.value,
+            initialDarkMode = latestDarkMode.value,
             onPageChanged = { navUrl, navTitle ->
                 val idx = tabs.indexOfFirst { it.id == id }
                 if (idx >= 0) {
@@ -297,10 +314,13 @@ fun SnifferTab(
                         if (id == latestActiveTabId.value && !latestIsEditingAddress.value) {
                             addressText = navUrl
                         }
-                        if (navUrl.startsWith("http", ignoreCase = true)) {
-                            recentLinks = browserStore.recordRecentLink(navUrl, cleanTitle)
+                        if (!existing.isIncognito) {
+                            if (navUrl.startsWith("http", ignoreCase = true)) {
+                                recentLinks = browserStore.recordRecentLink(navUrl, cleanTitle)
+                                historyEntries = browserStore.recordHistory(navUrl, cleanTitle)
+                            }
+                            persistBrowserTabs()
                         }
-                        persistBrowserTabs()
                     }
                 }
             },
@@ -317,14 +337,22 @@ fun SnifferTab(
             onExitFullscreen = { latestExitFullscreen.value() },
             onContextMenu = { target -> contextMenuTarget = target }
         )
+        if (isIncognito) {
+            runCatching {
+                createdHolder.webView.settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                @Suppress("DEPRECATION")
+                createdHolder.webView.settings.saveFormData = false
+            }
+        }
         return BrowserTabState(
             id = id,
-            title = title,
+            title = if (isStartPage && isIncognito) "Private Tab" else title,
             url = url,
             isStartPage = isStartPage,
             loadProgress = 0,
             canGoBack = false,
-            holder = createdHolder
+            holder = createdHolder,
+            isIncognito = isIncognito
         )
     }
 
@@ -374,6 +402,17 @@ fun SnifferTab(
 
     LaunchedEffect(desktopMode) {
         tabs.forEach { it.holder.setDesktopMode(desktopMode) }
+    }
+
+    var lastAppliedDarkMode by remember { mutableStateOf(darkMode) }
+    LaunchedEffect(darkMode) {
+        tabs.forEach { it.holder.setDarkMode(darkMode) }
+        if (lastAppliedDarkMode != darkMode) {
+            lastAppliedDarkMode = darkMode
+            if (!activeTab.isStartPage) {
+                webView.reload()
+            }
+        }
     }
 
     LaunchedEffect(adBlockEnabled) {
@@ -443,14 +482,24 @@ fun SnifferTab(
         if (idx >= 0) tabs[idx] = transform(tabs[idx])
     }
 
+    fun cleanupIncognitoTab(tab: BrowserTabState) {
+        if (!tab.isIncognito) return
+        runCatching {
+            tab.holder.webView.clearHistory()
+            tab.holder.webView.clearFormData()
+            tab.holder.webView.clearCache(true)
+        }
+    }
+
     fun resetTabToHome(tabId: String) {
         val idx = tabs.indexOfFirst { it.id == tabId }
         if (idx < 0) return
         val tab = tabs[idx]
         tab.holder.webView.stopLoading()
         tab.holder.webView.loadUrl("about:blank")
+        cleanupIncognitoTab(tab)
         tabs[idx] = tab.copy(
-            title = "New Tab",
+            title = if (tab.isIncognito) "Private Tab" else "New Tab",
             url = "",
             isStartPage = true,
             loadProgress = 0,
@@ -461,19 +510,19 @@ fun SnifferTab(
             isEditingAddress = false
         }
         onClearStreams(tabId)
-        persistBrowserTabs()
+        if (!tab.isIncognito) persistBrowserTabs()
     }
 
-    fun createAndSwitchNewTab(): BrowserTabState {
+    fun createAndSwitchNewTab(isIncognito: Boolean = false): BrowserTabState {
         tabCounter[0] += 1
         val newId = "tab_${tabCounter[0]}"
-        val newTab = buildTab(newId)
+        val newTab = buildTab(newId, isIncognito = isIncognito)
         tabs.add(newTab)
         activeTabId = newId
         addressText = ""
         isEditingAddress = false
         showTabSwitcher = false
-        persistBrowserTabs()
+        if (!isIncognito) persistBrowserTabs()
         return newTab
     }
 
@@ -493,8 +542,9 @@ fun SnifferTab(
             isEditingAddress = false
         }
         onCloseBrowserTab(removed.id)
+        cleanupIncognitoTab(removed)
         removed.holder.webView.destroy()
-        persistBrowserTabs()
+        if (!removed.isIncognito) persistBrowserTabs()
     }
 
     fun closeAllTabs() {
@@ -510,6 +560,7 @@ fun SnifferTab(
         showTabSwitcher = false
         oldTabs.forEach {
             onCloseBrowserTab(it.id)
+            cleanupIncognitoTab(it)
             it.holder.webView.destroy()
         }
         persistBrowserTabs()
@@ -548,14 +599,18 @@ fun SnifferTab(
         val idx = tabs.indexOfFirst { it.id == targetTab.id }
         if (idx >= 0) {
             val hostTitle = runCatching { android.net.Uri.parse(target).host }.getOrNull().orEmpty().ifBlank { "Loading..." }
-            tabs[idx] = tabs[idx].copy(
+            val currentTab = tabs[idx]
+            tabs[idx] = currentTab.copy(
                 url = target,
                 title = hostTitle,
                 isStartPage = false,
                 loadProgress = 5
             )
-            recentLinks = browserStore.recordRecentLink(target, hostTitle)
-            persistBrowserTabs()
+            if (!currentTab.isIncognito) {
+                recentLinks = browserStore.recordRecentLink(target, hostTitle)
+                historyEntries = browserStore.recordHistory(target, hostTitle)
+                persistBrowserTabs()
+            }
         }
         startSearchText = ""
         addressText = target
@@ -656,9 +711,17 @@ fun SnifferTab(
                                         .padding(start = 10.dp, end = 4.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Shield,
-                                        contentDescription = if (adBlockEnabled) "Shields ON" else "Shields OFF",
-                                        tint = if (adBlockEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                        imageVector = if (activeTab.isIncognito) Icons.Default.VisibilityOff else Icons.Default.Shield,
+                                        contentDescription = when {
+                                            activeTab.isIncognito -> "Private Tab"
+                                            adBlockEnabled -> "Shields ON"
+                                            else -> "Shields OFF"
+                                        },
+                                        tint = when {
+                                            activeTab.isIncognito -> Color(0xFFB388FF)
+                                            adBlockEnabled -> MaterialTheme.colorScheme.primary
+                                            else -> MaterialTheme.colorScheme.outline
+                                        },
                                         modifier = Modifier
                                             .size(16.dp)
                                             .clickable { onToggleAdBlock(!adBlockEnabled) }
@@ -799,8 +862,17 @@ fun SnifferTab(
                 )
 
                 if (activeTab.isStartPage && !inPipMode) {
+                    val startSuggestions = remember(startSearchText, shortcuts, bookmarks, historyEntries) {
+                        browserStore.searchSuggestions(
+                            query = startSearchText,
+                            shortcuts = shortcuts,
+                            bookmarks = bookmarks,
+                            history = historyEntries
+                        )
+                    }
                     SnifferStartPage(
                         searchQuery = startSearchText,
+                        isIncognito = activeTab.isIncognito,
                         desktopMode = desktopMode,
                         adBlockEnabled = adBlockEnabled,
                         snifferEnabled = snifferEnabled,
@@ -808,7 +880,10 @@ fun SnifferTab(
                         recentLinks = recentLinks,
                         shortcuts = shortcuts,
                         bookmarksCount = bookmarks.size,
+                        historyCount = historyEntries.size,
+                        suggestions = startSuggestions,
                         onOpenBookmarks = { showBookmarksSheet = true },
+                        onOpenHistory = { showHistorySheet = true },
                         onClearRecentLinks = { recentLinks = browserStore.clearRecentLinks() },
                         onSaveShortcuts = {
                             shortcuts = it
@@ -822,6 +897,31 @@ fun SnifferTab(
                         onPasteClick = { pasteClipboardAndAct(intoStartSearch = true) },
                         onNavigate = { navigateInTab(activeTab, it) }
                     )
+                }
+
+                // Floating URL & History Suggestions Overlay when typing in Address Bar
+                if (isEditingAddress && addressText.isNotBlank() && !inPipMode && !isSiteFullscreen) {
+                    val barSuggestions = remember(addressText, shortcuts, bookmarks, historyEntries) {
+                        browserStore.searchSuggestions(
+                            query = addressText,
+                            shortcuts = shortcuts,
+                            bookmarks = bookmarks,
+                            history = historyEntries
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(if (activeTab.isStartPage) Alignment.BottomCenter else Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        UrlSuggestionsCard(
+                            suggestions = barSuggestions,
+                            query = addressText,
+                            onSelectUrl = { navigateInTab(activeTab, it) },
+                            onSearchGoogle = { navigateInTab(activeTab, addressText) }
+                        )
+                    }
                 }
             }
 
@@ -874,9 +974,9 @@ fun SnifferTab(
                                         .padding(horizontal = 12.dp)
                                 ) {
                                     Icon(
-                                        Icons.Default.Lock,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        imageVector = if (activeTab.isIncognito) Icons.Default.VisibilityOff else Icons.Default.Lock,
+                                        contentDescription = if (activeTab.isIncognito) "Private Tab" else null,
+                                        tint = if (activeTab.isIncognito) Color(0xFFB388FF) else MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(15.dp)
                                     )
                                     Spacer(Modifier.width(7.dp))
@@ -1096,7 +1196,9 @@ fun SnifferTab(
                 if (snifferEnabled) SnifferWebViewFactory.triggerRescan(webView)
             }
             "new_tab" -> createAndSwitchNewTab()
+            "new_private_tab" -> createAndSwitchNewTab(isIncognito = true)
             "bookmarks" -> showBookmarksSheet = true
+            "history" -> showHistorySheet = true
         }
         onConsumeBrowserMenuAction()
     }
@@ -1322,6 +1424,122 @@ fun SnifferTab(
         }
     }
 
+    // History Sheet
+    if (showHistorySheet) {
+        val historySheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showHistorySheet = false },
+            sheetState = historySheetState,
+            containerColor = sniffColors.surfaceCard
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "History (${historyEntries.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (historyEntries.isNotEmpty()) {
+                        TextButton(onClick = { historyEntries = browserStore.clearHistory() }) {
+                            Text("Clear All")
+                        }
+                    }
+                }
+                if (historyEntries.isEmpty()) {
+                    Text(
+                        text = "No browsing history yet. Private tabs never save history.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 380.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(historyEntries, key = { it.id }) { item ->
+                            val timeLabel = remember(item.visitedAt) {
+                                android.text.format.DateFormat.format("MMM d, HH:mm", item.visitedAt).toString()
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = sniffColors.surfaceContainerLow,
+                                border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        showHistorySheet = false
+                                        navigateInTab(activeTab, item.url)
+                                    }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .background(sniffColors.primarySoft)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.History,
+                                            contentDescription = null,
+                                            tint = sniffColors.onPrimarySoft,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = item.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "$timeLabel • ${item.url}",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { historyEntries = browserStore.removeHistoryEntry(item.id) },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = "Remove history item",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Tabs & Quick Controls Sheet
     if (showTabSwitcher) {
         val tabSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1348,7 +1566,7 @@ fun SnifferTab(
                         fontWeight = FontWeight.Bold
                     )
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         if (tabs.size > 1) {
@@ -1356,18 +1574,29 @@ fun SnifferTab(
                                 onClick = { closeAllTabs() },
                                 shape = CircleShape,
                                 border = BorderStroke(1.dp, sniffColors.outlineVariant),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                 modifier = Modifier.height(34.dp)
                             ) {
                                 Icon(Icons.Default.ClearAll, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(4.dp))
+                                Spacer(Modifier.width(3.dp))
                                 Text("Close All", style = MaterialTheme.typography.labelMedium)
                             }
+                        }
+                        OutlinedButton(
+                            onClick = { createAndSwitchNewTab(isIncognito = true) },
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, sniffColors.outlineVariant),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            Icon(Icons.Default.VisibilityOff, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Private", style = MaterialTheme.typography.labelMedium)
                         }
                         Button(
                             onClick = { createAndSwitchNewTab() },
                             shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             modifier = Modifier.height(34.dp)
                         ) {
                             Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -1459,10 +1688,10 @@ fun SnifferTab(
                             rowTabs.forEach { tab ->
                                 val isCurrent = tab.id == activeTab.id
                                 val tabStreamsCount = detectedStreamsByTab[tab.id]?.size ?: 0
-                                val hostLabel = if (tab.isStartPage) {
-                                    "Start Page"
-                                } else {
-                                    runCatching { android.net.Uri.parse(tab.url).host }.getOrNull() ?: tab.url
+                                val hostLabel = when {
+                                    tab.isStartPage && tab.isIncognito -> "Private Start"
+                                    tab.isStartPage -> "Start Page"
+                                    else -> runCatching { android.net.Uri.parse(tab.url).host }.getOrNull() ?: tab.url
                                 }
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
@@ -1490,7 +1719,11 @@ fun SnifferTab(
                                         ) {
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
-                                                    text = if (tab.isStartPage) "New Tab" else tab.title,
+                                                    text = when {
+                                                        tab.isStartPage && tab.isIncognito -> "Private Tab"
+                                                        tab.isStartPage -> "New Tab"
+                                                        else -> tab.title
+                                                    },
                                                     style = MaterialTheme.typography.labelLarge,
                                                     fontWeight = FontWeight.SemiBold,
                                                     maxLines = 1,
@@ -1531,6 +1764,19 @@ fun SnifferTab(
                                                         style = MaterialTheme.typography.labelSmall,
                                                         fontWeight = FontWeight.SemiBold,
                                                         color = sniffColors.onSecondaryContainer,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                    )
+                                                }
+                                            } else if (tab.isIncognito) {
+                                                Surface(
+                                                    shape = CircleShape,
+                                                    color = Color(0xFF4A148C).copy(alpha = 0.16f)
+                                                ) {
+                                                    Text(
+                                                        text = "Private",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = Color(0xFF7B1FA2),
                                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                                     )
                                                 }
@@ -2277,6 +2523,7 @@ private fun normalizeShortcutUrl(raw: String): String {
 @Composable
 private fun SnifferStartPage(
     searchQuery: String,
+    isIncognito: Boolean = false,
     desktopMode: Boolean,
     adBlockEnabled: Boolean,
     snifferEnabled: Boolean,
@@ -2284,7 +2531,10 @@ private fun SnifferStartPage(
     recentLinks: List<RecentLinkItem>,
     shortcuts: List<SavedShortcutItem>,
     bookmarksCount: Int = 0,
+    historyCount: Int = 0,
+    suggestions: List<UrlSuggestion> = emptyList(),
     onOpenBookmarks: () -> Unit = {},
+    onOpenHistory: () -> Unit = {},
     onClearRecentLinks: () -> Unit,
     onSaveShortcuts: (List<SavedShortcutItem>) -> Unit,
     onResetShortcuts: () -> Unit,
@@ -2436,14 +2686,14 @@ private fun SnifferStartPage(
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 24.dp)
+                    verticalArrangement = Arrangement.spacedBy(13.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 18.dp)
                 ) {
                     Text(
                         text = "MediaSniff",
                         style = MaterialTheme.typography.headlineLarge.copy(
-                            fontSize = 32.sp,
-                            lineHeight = 38.sp
+                            fontSize = 28.sp,
+                            lineHeight = 34.sp
                         ),
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface
@@ -2486,6 +2736,24 @@ private fun SnifferStartPage(
                             borderColor = if (bookmarksCount > 0) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else Color.Transparent,
                             onClick = onOpenBookmarks
                         )
+                        StatusPillChip(
+                            icon = Icons.Default.History,
+                            label = if (historyCount > 0) "History ($historyCount)" else "History",
+                            bgColor = if (historyCount > 0) sniffColors.primarySoft else sniffColors.surfaceContainer,
+                            fgColor = if (historyCount > 0) sniffColors.onPrimarySoft else MaterialTheme.colorScheme.onSurfaceVariant,
+                            borderColor = if (historyCount > 0) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else Color.Transparent,
+                            onClick = onOpenHistory
+                        )
+                        if (isIncognito) {
+                            StatusPillChip(
+                                icon = Icons.Default.VisibilityOff,
+                                label = "Private Tab",
+                                bgColor = Color(0xFF4A148C).copy(alpha = 0.14f),
+                                fgColor = Color(0xFF7B1FA2),
+                                borderColor = Color(0xFF7B1FA2).copy(alpha = 0.28f),
+                                onClick = {}
+                            )
+                        }
                     }
 
                     // Spotlight Search / Paste Capsule
@@ -2516,8 +2784,8 @@ private fun SnifferStartPage(
                             ) {
                                 if (searchQuery.isEmpty()) {
                                     Text(
-                                        text = "Search or paste video URL...",
-                                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
+                                        text = "Search or paste link...",
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
                                         color = MaterialTheme.colorScheme.outline,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -2577,6 +2845,15 @@ private fun SnifferStartPage(
                                 )
                             }
                         }
+                    }
+
+                    if (searchQuery.isNotBlank()) {
+                        UrlSuggestionsCard(
+                            suggestions = suggestions,
+                            query = searchQuery,
+                            onSelectUrl = onNavigate,
+                            onSearchGoogle = { onNavigate(searchQuery) }
+                        )
                     }
                 }
             }
@@ -2842,15 +3119,15 @@ private fun SnifferStartPage(
                                                             }
                                                         }
                                                     )
-                                                    .padding(12.dp)
+                                                    .padding(10.dp)
                                             ) {
-                                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                                                     Row(
                                                         modifier = Modifier.fillMaxWidth(),
                                                         horizontalArrangement = Arrangement.SpaceBetween,
                                                         verticalAlignment = Alignment.CenterVertically
                                                     ) {
-                                                        ShortcutBrandLogo(shortcut = site, size = 36.dp)
+                                                        ShortcutBrandLogo(shortcut = site, size = 32.dp)
                                                         if (isEditingShortcuts) {
                                                             Surface(
                                                                 shape = CircleShape,
@@ -2892,7 +3169,7 @@ private fun SnifferStartPage(
                                                             text = site.subtitle.ifBlank {
                                                                 runCatching { android.net.Uri.parse(site.url).host }.getOrNull().orEmpty()
                                                             },
-                                                            style = MaterialTheme.typography.labelSmall,
+                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis
@@ -3017,7 +3294,7 @@ private fun SnifferStartPage(
                                                                 text = site.subtitle.ifBlank {
                                                                     runCatching { android.net.Uri.parse(site.url).host }.getOrNull().orEmpty()
                                                                 },
-                                                                style = MaterialTheme.typography.labelSmall,
+                                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                                 textAlign = TextAlign.Center,
                                                                 maxLines = 1,
@@ -3597,6 +3874,86 @@ private fun ShortcutInputField(
                     ),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun UrlSuggestionsCard(
+    suggestions: List<UrlSuggestion>,
+    query: String,
+    onSelectUrl: (String) -> Unit,
+    onSearchGoogle: () -> Unit
+) {
+    val sniffColors = MaterialTheme.sniffColors
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = sniffColors.surfaceCard,
+        border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.5f)),
+        shadowElevation = 6.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(vertical = 4.dp)) {
+            suggestions.forEach { item ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelectUrl(item.url) }
+                        .padding(horizontal = 12.dp, vertical = 9.dp)
+                ) {
+                    Icon(
+                        imageVector = when (item.source) {
+                            "Bookmark" -> Icons.Default.Bookmark
+                            "History" -> Icons.Default.History
+                            else -> Icons.Default.ArrowOutward
+                        },
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = item.title,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${item.source} • ${item.url}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                HorizontalDivider(color = sniffColors.outlineVariant.copy(alpha = 0.25f))
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onSearchGoogle)
+                    .padding(horizontal = 12.dp, vertical = 9.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Search,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = "Search Google for \"${query.trim()}\"",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }

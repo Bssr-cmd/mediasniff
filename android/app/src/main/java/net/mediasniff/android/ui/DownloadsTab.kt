@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -90,7 +91,10 @@ fun DownloadsTab(
     isFetching: Boolean,
     engineReady: Boolean,
     engineError: String?,
+    saveLocationLabel: String = "Downloads/MediaSniff",
     onAnalyzeUrl: (String) -> Unit,
+    onPauseDownload: (String) -> Unit = {},
+    onResumeDownload: (DownloadTask) -> Unit = {},
     onCancelDownload: (String) -> Unit,
     onRetryTask: (DownloadTask) -> Unit = {},
     onRetryWithYtDlp: (DownloadTask) -> Unit,
@@ -133,53 +137,45 @@ fun DownloadsTab(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "Downloads",
-                style = MaterialTheme.typography.headlineLarge,
-                fontWeight = FontWeight.Bold
-            )
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Downloads",
+                    style = MaterialTheme.typography.headlineLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = saveLocationLabel,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Surface(
+                shape = CircleShape,
+                color = sniffColors.primarySoft,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable { BrowserDownloadHelper.openSystemDownloads(context) }
             ) {
-                Surface(
-                    shape = CircleShape,
-                    color = sniffColors.primarySoft,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .clickable { BrowserDownloadHelper.openSystemDownloads(context) }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.FolderOpen,
-                            contentDescription = "System Downloads",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = "Files",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-                Surface(
-                    shape = CircleShape,
-                    color = sniffColors.surfaceCard.copy(alpha = 0.88f),
-                    border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.45f)),
-                    shadowElevation = 1.dp
-                ) {
+                    Icon(
+                        Icons.Default.FolderOpen,
+                        contentDescription = "System Downloads",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(15.dp)
+                    )
                     Text(
-                        text = "Downloads/MediaSniff",
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        text = "Files",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
                     )
                 }
             }
@@ -462,6 +458,8 @@ fun DownloadsTab(
                 items(filteredDownloads, key = { it.id }) { task ->
                     DownloadCard(
                         task = task,
+                        onPause = { onPauseDownload(task.id) },
+                        onResume = { onResumeDownload(task) },
                         onCancel = { onCancelDownload(task.id) },
                         onRetry = { onRetryTask(task) },
                         onRetryWithYtDlp = { onRetryWithYtDlp(task) },
@@ -477,6 +475,8 @@ fun DownloadsTab(
 @Composable
 private fun DownloadCard(
     task: DownloadTask,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
     onRetryWithYtDlp: () -> Unit,
@@ -485,14 +485,17 @@ private fun DownloadCard(
 ) {
     val sniffColors = MaterialTheme.sniffColors
     val isActive = task.status == DownloadStatus.RUNNING || task.status == DownloadStatus.QUEUED
+    val isPaused = task.status == DownloadStatus.PAUSED
     val isFailed = task.status == DownloadStatus.FAILED
     val cardColor = when {
         isActive -> sniffColors.primarySoft.copy(alpha = 0.85f)
+        isPaused -> sniffColors.warningContainer.copy(alpha = 0.4f)
         isFailed -> sniffColors.errorContainer.copy(alpha = 0.35f)
         else -> sniffColors.surfaceCard.copy(alpha = 0.94f)
     }
     val cardBorder = when {
         isActive -> MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)
+        isPaused -> sniffColors.warning.copy(alpha = 0.4f)
         isFailed -> MaterialTheme.colorScheme.error.copy(alpha = 0.35f)
         else -> sniffColors.outlineVariant.copy(alpha = 0.45f)
     }
@@ -636,6 +639,15 @@ private fun DownloadCard(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                        DownloadStatus.PAUSED -> {
+                            Text(
+                                text = task.statusLine.ifBlank { "Paused" },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = sniffColors.onWarningContainer,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         else -> {
                             Text(
                                 text = task.statusLine,
@@ -651,13 +663,43 @@ private fun DownloadCard(
                 Spacer(Modifier.width(6.dp))
                 when (task.status) {
                     DownloadStatus.RUNNING, DownloadStatus.QUEUED -> {
-                        IconButton(onClick = onCancel, modifier = Modifier.size(34.dp)) {
-                            Icon(
-                                Icons.Default.Cancel,
-                                contentDescription = "Cancel",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
-                            )
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = onPause, modifier = Modifier.size(32.dp)) {
+                                Icon(
+                                    Icons.Default.Pause,
+                                    contentDescription = "Pause",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                            IconButton(onClick = onCancel, modifier = Modifier.size(32.dp)) {
+                                Icon(
+                                    Icons.Default.Cancel,
+                                    contentDescription = "Cancel",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                    }
+                    DownloadStatus.PAUSED -> {
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = onResume, modifier = Modifier.size(32.dp)) {
+                                Icon(
+                                    Icons.Default.PlayArrow,
+                                    contentDescription = "Resume",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            IconButton(onClick = onCancel, modifier = Modifier.size(32.dp)) {
+                                Icon(
+                                    Icons.Default.Cancel,
+                                    contentDescription = "Cancel",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
                         }
                     }
                     DownloadStatus.COMPLETED -> {
@@ -727,7 +769,7 @@ private fun DownloadCard(
                 }
             }
 
-            if (isActive) {
+            if (isActive || isPaused) {
                 if (task.progress > 0f) {
                     val animatedProgress by animateFloatAsState(
                         targetValue = (task.progress / 100f).coerceIn(0f, 1f),
@@ -746,10 +788,10 @@ private fun DownloadCard(
                                 .fillMaxWidth(animatedProgress)
                                 .height(6.dp)
                                 .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary)
+                                .background(if (isPaused) sniffColors.warning else MaterialTheme.colorScheme.primary)
                         )
                     }
-                } else {
+                } else if (isActive) {
                     LinearProgressIndicator(
                         trackColor = sniffColors.surfaceCard,
                         modifier = Modifier
@@ -764,12 +806,12 @@ private fun DownloadCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "${task.progress.toInt()}%",
+                        text = if (isPaused) "Paused • ${task.progress.toInt()}%" else "${task.progress.toInt()}%",
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                         fontWeight = FontWeight.SemiBold,
-                        color = sniffColors.onPrimarySoft
+                        color = if (isPaused) sniffColors.onWarningContainer else sniffColors.onPrimarySoft
                     )
-                    if (task.etaSeconds > 0) {
+                    if (!isPaused && task.etaSeconds > 0) {
                         Text(
                             text = "ETA ${task.etaSeconds}s",
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),

@@ -113,7 +113,8 @@ object SnifferWebViewFactory {
         initialDesktopMode: Boolean,
         initialAdBlockEnabled: Boolean,
         initialSnifferEnabled: Boolean,
-        initialBackgroundPlayEnabled: Boolean
+        initialBackgroundPlayEnabled: Boolean,
+        initialDarkMode: Boolean
     ) {
         @Volatile var isDesktopMode: Boolean = initialDesktopMode
             private set
@@ -123,6 +124,13 @@ object SnifferWebViewFactory {
             private set
         @Volatile var isBackgroundPlayEnabled: Boolean = initialBackgroundPlayEnabled
             private set
+        @Volatile var isDarkMode: Boolean = initialDarkMode
+            private set
+
+        fun setDarkMode(enabled: Boolean) {
+            isDarkMode = enabled
+            applyWebViewDarkMode(webView, enabled)
+        }
 
         fun setDesktopMode(enabled: Boolean) {
             isDesktopMode = enabled
@@ -332,6 +340,7 @@ object SnifferWebViewFactory {
         initialAdBlockEnabled: Boolean = true,
         initialSnifferEnabled: Boolean = true,
         initialBackgroundPlayEnabled: Boolean = true,
+        initialDarkMode: Boolean = false,
         onPageChanged: (url: String, title: String) -> Unit,
         onLoadingProgress: (Int) -> Unit,
         onEnterFullscreen: (View, WebChromeClient.CustomViewCallback) -> Unit = { _, _ -> },
@@ -399,6 +408,7 @@ object SnifferWebViewFactory {
                 }
                 applyUserAgentMetadata(this, defaultMobileUa, initialDesktopMode)
             }
+            applyWebViewDarkMode(this, initialDarkMode)
             setInitialScale(0)
 
             val bridge = MediaSniffBridge(
@@ -702,7 +712,8 @@ object SnifferWebViewFactory {
             initialDesktopMode = initialDesktopMode,
             initialAdBlockEnabled = initialAdBlockEnabled,
             initialSnifferEnabled = initialSnifferEnabled,
-            initialBackgroundPlayEnabled = initialBackgroundPlayEnabled
+            initialBackgroundPlayEnabled = initialBackgroundPlayEnabled,
+            initialDarkMode = initialDarkMode
         )
         holderRef = created
         trackedHolders.add(created)
@@ -725,6 +736,31 @@ object SnifferWebViewFactory {
     private fun buildDesktopUa(mobileUa: String): String {
         val chromeMatch = Regex("""Chrome/(\S+)""").find(mobileUa)?.value ?: "Chrome/131.0.0.0"
         return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) $chromeMatch Safari/537.36"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyWebViewDarkMode(webView: WebView, isDark: Boolean) {
+        runCatching {
+            webView.setBackgroundColor(if (isDark) 0xFF11131B.toInt() else android.graphics.Color.WHITE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)
+            ) {
+                WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, isDark)
+            } else {
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
+                    WebSettingsCompat.setForceDark(
+                        webView.settings,
+                        if (isDark) WebSettingsCompat.FORCE_DARK_ON else WebSettingsCompat.FORCE_DARK_OFF
+                    )
+                }
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK_STRATEGY)) {
+                    WebSettingsCompat.setForceDarkStrategy(
+                        webView.settings,
+                        WebSettingsCompat.DARK_STRATEGY_PREFER_WEB_THEME_OVER_USER_AGENT_DARKENING
+                    )
+                }
+            }
+        }
     }
 
     private fun applyUserAgentMetadata(settings: WebSettings, mobileUa: String, desktopMode: Boolean) {

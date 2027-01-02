@@ -2,6 +2,18 @@
 
 All notable changes to **MediaSniff** across releases are documented here.
 
+## [v1.0.10] - 2027-01-02
+### Added & Improved (Android)
+- **Multi-Part HTTP Chunking & True Pause / Resume**: Split range-capable direct downloads (>= 4 MB) into 4–6 parallel HTTP Range parts with byte-offset resume (`PAUSED` state), notification Pause actions, and automatic transient retry backoff.
+- **Custom Save Folder (SAF) & Clear Site Data**: Added Android `OpenDocumentTree` folder picker and Reset in Settings, plus separate **Clear Cache** and **Clear Site Data** controls.
+- **App & Website Theme (`System` / `Light` / `Dark`)**: Added in-app theme switching synchronized with WebView dark mode (`values-night` + `UiModeManager` + algorithmic darkening) so websites like YouTube and X respect dark mode properly.
+- **Browser History, Private Tabs, URL Suggestions & Link Handling**: Added persistent browsing History, live Start Page & URL bar suggestions, Private/Incognito tabs, `ACTION_VIEW` (`http`/`https`) link opening, default-DPI UI scaling adjustments, and a GitHub repository link in Settings.
+
+### Fixed (Android & Browser Extension)
+- **YouTube Mid-Stream Fallback & SABR Completeness**: Fixed YouTube chunked downloads failing mid-transfer without mirror/redirect recovery, prioritized all direct/HLS Innertube clients (with `youtubei/v1/visitor_id` for reliable `VISIONOS` access) ahead of SABR, and ensured SABR throws on incomplete stalls instead of saving ~10%–20% partial clips.
+- **>1080p MP4 by Default**: 2K (`1440p`) and 4K (`2160p`) downloads now save as `.mp4` whenever an MP4 stream exists, reserving `.mkv` for WebM/VP9-only resolutions or when captions, multiple audio tracks, or Mux as MKV are selected.
+- **Extension GitHub Links & Update Notifier**: Added GitHub links and non-blocking `popup.github.update_notifier` release alerts inside the browser extension popup.
+
 ## [v1.0.9] - 2027-01-01
 ### Security & Privacy
 - **Native Companion TLS Verification**: Restored full SSL certificate and hostname verification (`ssl.create_default_context()`) in `coapp.py` and `platform_bins.py` when downloading companion tools and media.

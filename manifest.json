@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MediaSniff",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "Advanced media detection & download — sniffs video/audio from web traffic including HLS and DASH streams",
   "permissions": [
     "webRequest",

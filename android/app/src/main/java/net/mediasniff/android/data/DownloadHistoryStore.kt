@@ -3,6 +3,7 @@ package net.mediasniff.android.data
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import net.mediasniff.android.core.DownloadActionMode
 import net.mediasniff.android.core.DownloadEngineMode
 import net.mediasniff.android.core.DownloadStatus
 import net.mediasniff.android.core.DownloadTask
@@ -55,9 +56,17 @@ class DownloadHistoryStore(context: Context) {
         put("filename", filename)
         put("streamType", streamType.name)
         put("formatSelector", formatSelector)
+        put("targetHeight", targetHeight)
         put("isAudioOnly", isAudioOnly)
+        put("actionMode", actionMode.name)
         put("engineMode", engineMode.name)
-        put("status", if (status == DownloadStatus.RUNNING || status == DownloadStatus.QUEUED) DownloadStatus.CANCELLED.name else status.name)
+        put("directVideoUrl", directVideoUrl ?: JSONObject.NULL)
+        put("directAudioUrl", directAudioUrl ?: JSONObject.NULL)
+        put("embedMkv", embedMkv)
+        put("useCookies", useCookies)
+        put("cookieDomainUrl", cookieDomainUrl ?: JSONObject.NULL)
+        put("folderName", folderName ?: JSONObject.NULL)
+        put("status", if (status == DownloadStatus.RUNNING || status == DownloadStatus.QUEUED) DownloadStatus.PAUSED.name else status.name)
         put("progress", progress.toDouble())
         put("statusLine", statusLine)
         put("outputUri", outputUri ?: JSONObject.NULL)
@@ -75,6 +84,7 @@ class DownloadHistoryStore(context: Context) {
     private fun JSONObject.toTask(): DownloadTask {
         val statusName = optString("status", DownloadStatus.COMPLETED.name)
         val typeName = optString("streamType", StreamType.DIRECT.name)
+        val actionName = optString("actionMode", DownloadActionMode.SMART.name)
         val engineName = optString("engineMode", DownloadEngineMode.YTDLP.name)
         val errTypeName = optString("errorType").takeIf { it.isNotBlank() && it != "null" }
 
@@ -85,8 +95,16 @@ class DownloadHistoryStore(context: Context) {
             filename = optString("filename"),
             streamType = runCatching { StreamType.valueOf(typeName) }.getOrDefault(StreamType.DIRECT),
             formatSelector = optString("formatSelector"),
+            targetHeight = optInt("targetHeight", 1080),
             isAudioOnly = optBoolean("isAudioOnly", false),
+            actionMode = runCatching { DownloadActionMode.valueOf(actionName) }.getOrDefault(DownloadActionMode.SMART),
             engineMode = runCatching { DownloadEngineMode.valueOf(engineName) }.getOrDefault(DownloadEngineMode.YTDLP),
+            directVideoUrl = optString("directVideoUrl").takeIf { it.isNotBlank() && it != "null" },
+            directAudioUrl = optString("directAudioUrl").takeIf { it.isNotBlank() && it != "null" },
+            embedMkv = optBoolean("embedMkv", false),
+            useCookies = optBoolean("useCookies", false),
+            cookieDomainUrl = optString("cookieDomainUrl").takeIf { it.isNotBlank() && it != "null" },
+            folderName = optString("folderName").takeIf { it.isNotBlank() && it != "null" },
             status = runCatching { DownloadStatus.valueOf(statusName) }.getOrDefault(DownloadStatus.FAILED),
             progress = optDouble("progress", 0.0).toFloat(),
             statusLine = optString("statusLine"),

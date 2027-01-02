@@ -457,7 +457,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val currentSettings = settings.value
         val ext = when {
             isAudioOnly -> audioExt.ifBlank { "m4a" }
-            embedMkv || qualityHeight >= 1440 -> "mkv"
+            embedMkv -> "mkv"
             else -> "mp4"
         }
         val baseSelector = if (isAudioOnly) {
@@ -489,7 +489,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isAudioOnly = isAudioOnly,
                 actionMode = mode,
                 engineMode = engine,
-                embedMkv = !isAudioOnly && (embedMkv || qualityHeight >= 1440),
+                embedMkv = !isAudioOnly && embedMkv,
                 useCookies = currentSettings.useWebViewCookies,
                 cookieDomainUrl = playlist.url,
                 thumbnailUrl = video.thumbnailUrl,
@@ -733,6 +733,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showToast("Downloading subtitle: $filename")
     }
 
+    fun pauseDownload(jobId: String) {
+        DownloadService.pause(app, jobId)
+    }
+
+    fun resumeDownload(task: DownloadTask) {
+        val fullTask = app.registry.getPausedTask(task.id) ?: task
+        DownloadService.resume(app, fullTask)
+        showToast("Resuming: ${fullTask.filename}")
+    }
+
     fun cancelDownload(jobId: String) {
         DownloadService.cancel(app, jobId)
     }
@@ -801,6 +811,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setDefaultQuality(q: String) = viewModelScope.launch { app.preferences.setDefaultQuality(q) }
     fun setAudioFormat(fmt: String) = viewModelScope.launch { app.preferences.setAudioFormat(fmt) }
+    fun setThemeMode(mode: net.mediasniff.android.core.AppThemeMode) = viewModelScope.launch { app.preferences.setThemeMode(mode) }
     fun setUseWebViewCookies(enabled: Boolean) = viewModelScope.launch { app.preferences.setUseWebViewCookies(enabled) }
     fun setPreferDirectHttp(enabled: Boolean) = viewModelScope.launch { app.preferences.setPreferDirectHttp(enabled) }
     fun setDesktopUserAgent(enabled: Boolean) = viewModelScope.launch { app.preferences.setDesktopUserAgent(enabled) }
@@ -810,6 +821,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setBackgroundPlayEnabled(enabled: Boolean) = viewModelScope.launch { app.preferences.setBackgroundPlayEnabled(enabled) }
     fun setMaxConcurrentDownloads(limit: Int) = viewModelScope.launch { app.preferences.setMaxConcurrentDownloads(limit) }
     fun setWifiOnlyDownloads(enabled: Boolean) = viewModelScope.launch { app.preferences.setWifiOnlyDownloads(enabled) }
+
+    fun setCustomDownloadFolder(context: Context, treeUri: Uri) {
+        viewModelScope.launch {
+            runCatching {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            }
+            val label = buildCustomFolderLabel(treeUri)
+            app.preferences.setCustomDownloadLocation(treeUri.toString(), label)
+            showToast("Download folder set to $label")
+        }
+    }
+
+    fun resetCustomDownloadFolder() {
+        viewModelScope.launch {
+            app.preferences.setCustomDownloadLocation(null, null)
+            showToast("Download folder reset to Downloads/MediaSniff")
+        }
+    }
+
+    private fun buildCustomFolderLabel(treeUri: Uri): String {
+        val lastSeg = treeUri.lastPathSegment.orEmpty()
+        val rel = lastSeg.substringAfter(':', lastSeg).trim('/').ifBlank { "Custom Folder" }
+        return if (rel.startsWith("Download/", ignoreCase = true) || rel.equals("Download", ignoreCase = true)) {
+            "Downloads/${rel.removePrefix("Download").trim('/')}"
+                .trimEnd('/')
+        } else {
+            rel
+        }
+    }
+
+    fun clearSiteData(context: Context) {
+        runCatching {
+            android.webkit.CookieManager.getInstance().removeAllCookies(null)
+            android.webkit.CookieManager.getInstance().flush()
+            android.webkit.WebStorage.getInstance().deleteAllData()
+        }
+        clearAppCaches(context, customToast = "Cookies, site storage & cache cleared")
+    }
 
     fun toggleBookmark(title: String, url: String) {
         val (updated, added) = browserStore.toggleBookmark(title, url)
@@ -827,11 +877,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun clearAppCaches(context: Context) {
+    fun clearAppCaches(context: Context, customToast: String = "Cache cleared cleanly") {
         net.mediasniff.android.sniffer.SnifferWebViewFactory.clearAllWebCaches()
         viewModelScope.launch(Dispatchers.IO) {
             val activeIds = downloads.value
-                .filter { it.status == net.mediasniff.android.core.DownloadStatus.RUNNING || it.status == net.mediasniff.android.core.DownloadStatus.QUEUED }
+                .filter {
+                    it.status == net.mediasniff.android.core.DownloadStatus.RUNNING ||
+                        it.status == net.mediasniff.android.core.DownloadStatus.QUEUED ||
+                        it.status == net.mediasniff.android.core.DownloadStatus.PAUSED
+                }
                 .mapTo(mutableSetOf()) { "dl_${it.id}" }
 
             fun cleanDirSafe(dir: File?, keepPrefixes: Set<String> = emptySet()) {
@@ -849,7 +903,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val afterBytes = computeCacheSizeBytes(context)
             _cacheUsageBytes.value = afterBytes
             withContext(Dispatchers.Main) {
-                showToast("Cache cleared cleanly")
+                showToast(customToast)
             }
         }
     }

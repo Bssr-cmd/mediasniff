@@ -13,6 +13,7 @@ enum class StreamType(val label: String) {
 enum class DownloadStatus {
     QUEUED,
     RUNNING,
+    PAUSED,
     COMPLETED,
     FAILED,
     CANCELLED
@@ -188,9 +189,16 @@ data class DetectedPlaylist(
     val videos: List<PlaylistVideoItem>
 )
 
+enum class AppThemeMode(val label: String) {
+    SYSTEM("System"),
+    LIGHT("Light"),
+    DARK("Dark")
+}
+
 data class AppSettings(
     val defaultQuality: String = "1080",
     val audioFormat: String = "m4a",
+    val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val useWebViewCookies: Boolean = true,
     val preferDirectHttp: Boolean = true,
     val desktopUserAgent: Boolean = false,
@@ -200,5 +208,7 @@ data class AppSettings(
     val backgroundPlayEnabled: Boolean = false,
     val maxConcurrentDownloads: Int = 2,
     val wifiOnlyDownloads: Boolean = false,
+    val customDownloadTreeUri: String? = null,
+    val customDownloadFolderLabel: String? = null,
     val ytDlpVersion: String = "bundled"
 )

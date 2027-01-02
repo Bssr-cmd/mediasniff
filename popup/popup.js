@@ -305,6 +305,11 @@ function applyThemePref(pref = 'system') {
     }
   });
 
+  // Safe non-blocking GitHub update check (popup.github.update_notifier)
+  try {
+    popup?.github?.update_notifier?.init?.();
+  } catch (_) {}
+
   await loadMedia();
 
   // Actively trigger on-demand scan across all frames
@@ -2230,7 +2235,7 @@ function updatePlaylistFormatUI() {
     if (playlistBatchState.mode === 'audio') {
       queuePlaylistBtn.textContent = `Download ${selCount} (${playlistBatchState.audioExt.toUpperCase()})`;
     } else {
-      const mkvSuffix = (playlistBatchState.embedMkv || playlistBatchState.height >= 1440) ? ' MKV' : '';
+      const mkvSuffix = playlistBatchState.embedMkv ? ' MKV' : '';
       queuePlaylistBtn.textContent = `Download ${selCount} (${playlistBatchState.height}p${mkvSuffix})`;
     }
   }
@@ -2616,3 +2621,188 @@ function updateSingleDownloadRowInPlace(itemId, status, percent, statusLabel, sp
     }
   }
 }
+
+// ─── popup.github.update_notifier (Safe Non-Blocking GitHub Release Check) ─────
+const popup = (globalThis.popup = globalThis.popup || {});
+popup.github = popup.github || {};
+popup.github.update_notifier = (() => {
+  const REPO = 'Bssr-cmd/mediasniff';
+  const RELEASES_API = `https://api.github.com/repos/${REPO}/releases/latest`;
+  const RELEASES_LATEST_URL = `https://github.com/${REPO}/releases/latest`;
+  const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+  let initialized = false;
+  let currentLatest = null;
+
+  function parseSemverParts(v) {
+    return String(v || '').replace(/^v/i, '').split(/[^\d]+/).filter(Boolean).map(n => parseInt(n, 10) || 0);
+  }
+
+  function isRemoteNewer(remoteVer, localVer) {
+    const r = parseSemverParts(remoteVer);
+    const l = parseSemverParts(localVer);
+    const maxLen = Math.max(r.length, l.length);
+    for (let i = 0; i < maxLen; i++) {
+      const rv = r[i] || 0;
+      const lv = l[i] || 0;
+      if (rv > lv) return true;
+      if (rv < lv) return false;
+    }
+    return false;
+  }
+
+  function getInstalledVersion() {
+    try {
+      return chrome.runtime?.getManifest?.().version || '1.0.9';
+    } catch (_) {
+      return '1.0.9';
+    }
+  }
+
+  function renderBanner(release, manual) {
+    const banner = document.getElementById('extUpdateBanner');
+    const titleEl = document.getElementById('extUpdateTitle');
+    const descEl = document.getElementById('extUpdateDesc');
+    const dlBtn = document.getElementById('extDownloadUpdateBtn');
+    const notesLink = document.getElementById('extReleaseNotesLink');
+    const statusPill = document.getElementById('extUpdateStatusPill');
+    if (!release) return;
+
+    const installed = getInstalledVersion();
+    const newer = isRemoteNewer(release.version, installed);
+    if (statusPill) {
+      statusPill.textContent = newer ? `New: v${release.version}` : `v${installed} ✓`;
+      statusPill.classList.toggle('is-ready', !newer);
+    }
+    if (!newer) {
+      banner?.classList.add('hidden');
+      if (manual) showToast(`MediaSniff extension v${installed} is up to date`);
+      return;
+    }
+    currentLatest = release;
+    if (titleEl) titleEl.textContent = `Extension update: v${release.version} (yours v${installed})`;
+    if (descEl) {
+      descEl.textContent = 'Download mediasniff-chrome-extension.zip, unzip over your folder & click ↻ Reload.';
+    }
+    if (notesLink) notesLink.href = release.htmlUrl || RELEASES_LATEST_URL;
+    if (dlBtn) {
+      dlBtn.textContent = release.zipUrl ? 'Download ZIP' : 'Open Release';
+    }
+    banner?.classList.remove('hidden');
+  }
+
+  async function check(manual = false) {
+    const statusPill = document.getElementById('extUpdateStatusPill');
+    const checkBtn = document.getElementById('extCheckUpdateBtn');
+    const installed = getInstalledVersion();
+    try {
+      if (manual && checkBtn) {
+        checkBtn.disabled = true;
+        checkBtn.textContent = '...';
+      }
+      const stored = await chrome.storage.local.get({
+        extLastUpdateCheckMs: 0,
+        extDismissedReleaseTag: '',
+        extCachedLatestRelease: null,
+      }).catch(() => ({ extLastUpdateCheckMs: 0, extDismissedReleaseTag: '', extCachedLatestRelease: null }));
+
+      if (!manual && stored.extCachedLatestRelease && (Date.now() - stored.extLastUpdateCheckMs) < CHECK_INTERVAL_MS) {
+        if (stored.extCachedLatestRelease.tagName !== stored.extDismissedReleaseTag) {
+          renderBanner(stored.extCachedLatestRelease, false);
+        }
+        return;
+      }
+
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 7000);
+      const resp = await fetch(RELEASES_API, {
+        headers: { Accept: 'application/vnd.github+json' },
+        signal: ctrl.signal,
+      }).finally(() => clearTimeout(timer));
+
+      if (!resp.ok) {
+        if (manual && statusPill) statusPill.textContent = `v${installed}`;
+        if (manual) showToast('Could not reach GitHub right now');
+        return;
+      }
+
+      const data = await resp.json();
+      const tagName = String(data?.tag_name || '').trim();
+      const version = tagName.replace(/^v/i, '');
+      const assets = Array.isArray(data?.assets) ? data.assets : [];
+      const extAsset = assets.find(a => /chrome-extension.*\.zip$/i.test(String(a?.name || '')))
+        || assets.find(a => /\.zip$/i.test(String(a?.name || '')) && !/companion/i.test(String(a?.name || '')));
+      const release = version ? {
+        tagName,
+        version,
+        htmlUrl: data?.html_url || RELEASES_LATEST_URL,
+        zipUrl: extAsset?.browser_download_url || null,
+      } : null;
+
+      await chrome.storage.local.set({
+        extLastUpdateCheckMs: Date.now(),
+        extCachedLatestRelease: release,
+      }).catch(() => {});
+
+      if (!release) {
+        if (manual) showToast(`MediaSniff extension v${installed} is up to date`);
+        return;
+      }
+
+      if (manual || release.tagName !== stored.extDismissedReleaseTag) {
+        renderBanner(release, manual);
+      } else if (statusPill && isRemoteNewer(release.version, installed)) {
+        statusPill.textContent = `New: v${release.version}`;
+      }
+    } catch (_) {
+      if (manual) showToast('Update check failed — open GitHub Releases manually');
+    } finally {
+      if (checkBtn) {
+        checkBtn.disabled = false;
+        checkBtn.textContent = 'Check';
+      }
+    }
+  }
+
+  async function dismiss() {
+    const banner = document.getElementById('extUpdateBanner');
+    banner?.classList.add('hidden');
+    if (currentLatest?.tagName) {
+      await chrome.storage.local.set({ extDismissedReleaseTag: currentLatest.tagName }).catch(() => {});
+    }
+  }
+
+  function init() {
+    if (initialized) return;
+    initialized = true;
+    const installed = getInstalledVersion();
+    const statusPill = document.getElementById('extUpdateStatusPill');
+    const footerVer = document.getElementById('footerVersionTag');
+    if (statusPill) statusPill.textContent = `v${installed}`;
+    if (footerVer) footerVer.textContent = `· v${installed}`;
+
+    document.getElementById('extCheckUpdateBtn')?.addEventListener('click', () => {
+      check(true);
+    });
+    document.getElementById('extDismissUpdateBtn')?.addEventListener('click', () => {
+      dismiss();
+    });
+    document.getElementById('extDownloadUpdateBtn')?.addEventListener('click', () => {
+      const target = currentLatest?.zipUrl || currentLatest?.htmlUrl || RELEASES_LATEST_URL;
+      if (currentLatest?.zipUrl && chrome.downloads?.download) {
+        chrome.downloads.download({ url: currentLatest.zipUrl, filename: 'mediasniff-chrome-extension.zip' }, () => {
+          if (chrome.runtime?.lastError) {
+            chrome.tabs?.create?.({ url: currentLatest?.htmlUrl || RELEASES_LATEST_URL });
+          } else {
+            showToast('Downloading mediasniff-chrome-extension.zip...');
+          }
+        });
+      } else {
+        chrome.tabs?.create?.({ url: target });
+      }
+    });
+
+    setTimeout(() => { check(false); }, 900);
+  }
+
+  return { init, check, dismiss };
+})();

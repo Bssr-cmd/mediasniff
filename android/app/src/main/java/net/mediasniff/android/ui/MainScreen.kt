@@ -8,6 +8,8 @@ import android.view.ViewGroup
 import android.webkit.WebChromeClient
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -54,12 +56,14 @@ import androidx.compose.material.icons.filled.ContentPasteGo
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlaylistAddCheck
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material3.Button
@@ -162,6 +166,14 @@ fun MainScreen(
     var isMinimizingToBg by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val imeVisible = WindowInsets.isImeVisible
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.setCustomDownloadFolder(context, uri)
+        }
+    }
 
     val bgAnimScale by animateFloatAsState(
         targetValue = if (isMinimizingToBg) 0.91f else 1f,
@@ -297,6 +309,10 @@ fun MainScreen(
                             activeTab = 0
                             browserMenuAction = ++browserMenuSeq to "bookmarks"
                         },
+                        onOpenHistory = {
+                            activeTab = 0
+                            browserMenuAction = ++browserMenuSeq to "history"
+                        },
                         onOpenBatchPlaylist = {
                             currentBrowserUrl?.let { viewModel.openPlaylistBatch(it) }
                         },
@@ -316,6 +332,10 @@ fun MainScreen(
                         onNewTab = {
                             activeTab = 0
                             browserMenuAction = ++browserMenuSeq to "new_tab"
+                        },
+                        onNewPrivateTab = {
+                            activeTab = 0
+                            browserMenuAction = ++browserMenuSeq to "new_private_tab"
                         }
                     )
                 }
@@ -344,6 +364,11 @@ fun MainScreen(
                     adBlockEnabled = settings.adBlockEnabled,
                     snifferEnabled = settings.snifferEnabled,
                     backgroundPlayEnabled = settings.backgroundPlayEnabled || manualBackgroundPlayActive,
+                    darkMode = when (settings.themeMode) {
+                        net.mediasniff.android.core.AppThemeMode.DARK -> true
+                        net.mediasniff.android.core.AppThemeMode.LIGHT -> false
+                        net.mediasniff.android.core.AppThemeMode.SYSTEM -> androidx.compose.foundation.isSystemInDarkTheme()
+                    },
                     isSiteFullscreen = isSiteFullscreen,
                     isMediaPlaying = isMediaPlaying,
                     blockedCount = blockedCount,
@@ -415,7 +440,10 @@ fun MainScreen(
                                 isFetching = isFetching,
                                 engineReady = engineReady,
                                 engineError = engineError,
+                                saveLocationLabel = settings.customDownloadFolderLabel ?: "Downloads/MediaSniff",
                                 onAnalyzeUrl = { viewModel.analyzeUrl(it) },
+                                onPauseDownload = { viewModel.pauseDownload(it) },
+                                onResumeDownload = { viewModel.resumeDownload(it) },
                                 onCancelDownload = { viewModel.cancelDownload(it) },
                                 onRetryTask = { viewModel.retryFailedTask(it) },
                                 onRetryWithYtDlp = { viewModel.retryFailedWithYtDlp(it) },
@@ -431,6 +459,7 @@ fun MainScreen(
                                 isCheckingAppUpdate = isCheckingUpdates,
                                 onQualityChange = { viewModel.setDefaultQuality(it) },
                                 onAudioFormatChange = { viewModel.setAudioFormat(it) },
+                                onThemeModeChange = { viewModel.setThemeMode(it) },
                                 onCookiesToggle = { viewModel.setUseWebViewCookies(it) },
                                 onDirectHttpToggle = { viewModel.setPreferDirectHttp(it) },
                                 onInstagramYtDlpToggle = { viewModel.setUseYtDlpForInstagram(it) },
@@ -440,6 +469,9 @@ fun MainScreen(
                                 onMaxConcurrentChange = { viewModel.setMaxConcurrentDownloads(it) },
                                 onWifiOnlyToggle = { viewModel.setWifiOnlyDownloads(it) },
                                 onClearCache = { viewModel.clearAppCaches(context) },
+                                onClearSiteData = { viewModel.clearSiteData(context) },
+                                onChooseDownloadFolder = { folderPickerLauncher.launch(null) },
+                                onResetDownloadFolder = { viewModel.resetCustomDownloadFolder() },
                                 onUpdateYtDlp = { viewModel.updateYtDlp() },
                                 onCheckAppUpdate = { viewModel.checkForAppUpdate(manual = true) },
                                 onOpenChangelog = { viewModel.openChangelog() }
@@ -957,10 +989,12 @@ private fun FloatingNavDeck(
     onToggleDesktopMode: () -> Unit,
     onEnterFullscreen: () -> Unit,
     onOpenBookmarks: () -> Unit = {},
+    onOpenHistory: () -> Unit = {},
     onOpenBatchPlaylist: () -> Unit = {},
     onToggleBackgroundPlayAction: () -> Unit,
     onReloadRescan: () -> Unit,
-    onNewTab: () -> Unit
+    onNewTab: () -> Unit,
+    onNewPrivateTab: () -> Unit = {}
 ) {
     val sniffColors = MaterialTheme.sniffColors
     var showBottomMenu by remember { mutableStateOf(false) }
@@ -970,7 +1004,7 @@ private fun FloatingNavDeck(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .padding(horizontal = 10.dp, vertical = 7.dp)
     ) {
         Surface(
             shape = CircleShape,
@@ -983,7 +1017,7 @@ private fun FloatingNavDeck(
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 5.dp)
+                    .padding(horizontal = 4.dp, vertical = 4.dp)
             ) {
                 val tabCount = 3
                 val slotWidth = maxWidth / tabCount
@@ -1039,8 +1073,8 @@ private fun FloatingNavDeck(
             }
         }
 
-        // Separate 3-dot Options Button beside the pill bar with a crisp ~1mm gap
-        Spacer(Modifier.width(8.dp))
+        // Separate 3-dot Options Button beside the pill bar with a crisp gap
+        Spacer(Modifier.width(6.dp))
 
         Box {
             Surface(
@@ -1049,7 +1083,7 @@ private fun FloatingNavDeck(
                 border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.45f)),
                 shadowElevation = 10.dp,
                 tonalElevation = 2.dp,
-                modifier = Modifier.size(48.dp)
+                modifier = Modifier.size(44.dp)
             ) {
                 IconButton(
                     onClick = { showBottomMenu = true },
@@ -1059,7 +1093,7 @@ private fun FloatingNavDeck(
                         imageVector = Icons.Default.MoreVert,
                         contentDescription = "Browser Options",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(21.dp)
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
@@ -1128,11 +1162,27 @@ private fun FloatingNavDeck(
                     }
                 )
                 DropdownMenuItem(
+                    text = { Text("History") },
+                    leadingIcon = { Icon(Icons.Default.History, contentDescription = null) },
+                    onClick = {
+                        showBottomMenu = false
+                        onOpenHistory()
+                    }
+                )
+                DropdownMenuItem(
                     text = { Text("New Tab") },
                     leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
                     onClick = {
                         showBottomMenu = false
                         onNewTab()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("New Private Tab") },
+                    leadingIcon = { Icon(Icons.Default.Security, contentDescription = null) },
+                    onClick = {
+                        showBottomMenu = false
+                        onNewPrivateTab()
                     }
                 )
             }
@@ -1168,20 +1218,21 @@ private fun FloatingNavPill(
                 indication = null,
                 onClick = onClick
             )
-            .padding(horizontal = 8.dp)
+            .padding(horizontal = 4.dp)
     ) {
         Icon(
             imageVector = icon,
             contentDescription = label,
             tint = contentColor,
-            modifier = Modifier.size(18.dp)
+            modifier = Modifier.size(17.dp)
         )
-        Spacer(Modifier.width(5.dp))
+        Spacer(Modifier.width(4.dp))
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
             color = contentColor,
+            softWrap = false,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )

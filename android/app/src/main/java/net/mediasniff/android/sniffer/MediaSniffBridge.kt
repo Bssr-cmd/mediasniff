@@ -659,7 +659,7 @@ class MediaSniffBridge(
                 },
                 selector = "bestvideo[height<=$h][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$h]+bestaudio/best[height<=$h]/best",
                 height = h,
-                ext = if (webmOnly || h >= 1440) "mkv" else "mp4",
+                ext = if (webmOnly) "mkv" else "mp4",
                 estimatedBytes = meta.first
             )
         } + listOf(

@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import net.mediasniff.android.core.AppSettings
+import net.mediasniff.android.core.AppThemeMode
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "mediasniff_prefs")
 
@@ -20,6 +21,7 @@ class AppPreferences(private val context: Context) {
     private object Keys {
         val DEFAULT_QUALITY = stringPreferencesKey("default_quality")
         val AUDIO_FORMAT = stringPreferencesKey("audio_format")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
         val USE_COOKIES = booleanPreferencesKey("use_webview_cookies")
         val PREFER_DIRECT_HTTP = booleanPreferencesKey("prefer_direct_http")
         val DESKTOP_USER_AGENT = booleanPreferencesKey("desktop_user_agent")
@@ -29,6 +31,8 @@ class AppPreferences(private val context: Context) {
         val BACKGROUND_PLAY_ENABLED = booleanPreferencesKey("auto_background_play")
         val MAX_CONCURRENT_DOWNLOADS = intPreferencesKey("max_concurrent_downloads")
         val WIFI_ONLY_DOWNLOADS = booleanPreferencesKey("wifi_only_downloads")
+        val CUSTOM_DOWNLOAD_TREE_URI = stringPreferencesKey("custom_download_tree_uri")
+        val CUSTOM_DOWNLOAD_FOLDER_LABEL = stringPreferencesKey("custom_download_folder_label")
         val YTDLP_VERSION = stringPreferencesKey("ytdlp_version")
         val SKIPPED_UPDATE_TAG = stringPreferencesKey("skipped_update_tag")
         val LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
@@ -38,6 +42,9 @@ class AppPreferences(private val context: Context) {
         AppSettings(
             defaultQuality = prefs[Keys.DEFAULT_QUALITY] ?: "1080",
             audioFormat = prefs[Keys.AUDIO_FORMAT] ?: "m4a",
+            themeMode = prefs[Keys.THEME_MODE]?.let { raw ->
+                AppThemeMode.entries.firstOrNull { it.name == raw }
+            } ?: AppThemeMode.SYSTEM,
             useWebViewCookies = prefs[Keys.USE_COOKIES] ?: true,
             preferDirectHttp = prefs[Keys.PREFER_DIRECT_HTTP] ?: true,
             desktopUserAgent = prefs[Keys.DESKTOP_USER_AGENT] ?: false,
@@ -47,6 +54,8 @@ class AppPreferences(private val context: Context) {
             backgroundPlayEnabled = prefs[Keys.BACKGROUND_PLAY_ENABLED] ?: false,
             maxConcurrentDownloads = (prefs[Keys.MAX_CONCURRENT_DOWNLOADS] ?: 2).coerceIn(1, 5),
             wifiOnlyDownloads = prefs[Keys.WIFI_ONLY_DOWNLOADS] ?: false,
+            customDownloadTreeUri = prefs[Keys.CUSTOM_DOWNLOAD_TREE_URI]?.takeIf { it.isNotBlank() },
+            customDownloadFolderLabel = prefs[Keys.CUSTOM_DOWNLOAD_FOLDER_LABEL]?.takeIf { it.isNotBlank() },
             ytDlpVersion = prefs[Keys.YTDLP_VERSION] ?: "bundled"
         )
     }
@@ -57,6 +66,10 @@ class AppPreferences(private val context: Context) {
 
     suspend fun setAudioFormat(format: String) {
         context.dataStore.edit { it[Keys.AUDIO_FORMAT] = format }
+    }
+
+    suspend fun setThemeMode(mode: AppThemeMode) {
+        context.dataStore.edit { it[Keys.THEME_MODE] = mode.name }
     }
 
     suspend fun setUseWebViewCookies(enabled: Boolean) {
@@ -93,6 +106,18 @@ class AppPreferences(private val context: Context) {
 
     suspend fun setWifiOnlyDownloads(enabled: Boolean) {
         context.dataStore.edit { it[Keys.WIFI_ONLY_DOWNLOADS] = enabled }
+    }
+
+    suspend fun setCustomDownloadLocation(treeUri: String?, folderLabel: String?) {
+        context.dataStore.edit {
+            if (treeUri.isNullOrBlank()) {
+                it.remove(Keys.CUSTOM_DOWNLOAD_TREE_URI)
+                it.remove(Keys.CUSTOM_DOWNLOAD_FOLDER_LABEL)
+            } else {
+                it[Keys.CUSTOM_DOWNLOAD_TREE_URI] = treeUri
+                it[Keys.CUSTOM_DOWNLOAD_FOLDER_LABEL] = folderLabel.orEmpty().ifBlank { "Custom Folder" }
+            }
+        }
     }
 
     suspend fun setYtDlpVersion(version: String) {

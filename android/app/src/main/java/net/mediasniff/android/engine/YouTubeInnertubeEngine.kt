@@ -525,6 +525,7 @@ class YouTubeInnertubeEngine(
         onProgress(3f, -1L, "Resolving YouTube streams...")
 
         val candidates = mutableListOf<ResolvedStreams>()
+        val deferredSabrCandidates = mutableListOf<ResolvedStreams>()
         val seenKeys = HashSet<String>()
         fun addCandidate(cand: ResolvedStreams?) {
             if (cand == null) return
@@ -539,7 +540,13 @@ class YouTubeInnertubeEngine(
                 cand.hlsManifestUrl != null -> "hls:${cand.hlsManifestUrl}"
                 else -> "${cand.videoUrl}||${cand.audioUrl.orEmpty()}"
             }
-            if (seenKeys.add(key)) candidates += cand
+            if (!seenKeys.add(key)) return
+            // Always try direct HTTPS and HLS candidates before falling back to SABR
+            if (cand.isSabr) {
+                deferredSabrCandidates += cand
+            } else {
+                candidates += cand
+            }
         }
 
         val triedClients = HashSet<String>()
@@ -594,9 +601,12 @@ class YouTubeInnertubeEngine(
             ).forEach(::addCandidate)
         }
 
-        // 1. Primary Innertube client resolution
+        // 1. Primary Innertube client resolution (VISIONOS first, plus HLS if provided)
         queryNextInnertube(strictAudio = wantsSpecificAudio)
-        if (!wantsSpecificAudio && hlsFallbackCand != null) addCandidate(hlsFallbackCand)
+        if (!wantsSpecificAudio && hlsFallbackCand != null) {
+            addCandidate(hlsFallbackCand)
+            hlsFallbackCand = null
+        }
 
         // 2. Lazy rawAdaptiveFormats + V8 solver + SABR resolution if primary empty or fails
         var rawResolved = false
@@ -646,14 +656,17 @@ class YouTubeInnertubeEngine(
             }
         }
 
-        if (candidates.isEmpty()) resolveRawAdaptiveCandidates()
         if (candidates.isEmpty() && wantsSpecificAudio) {
             queryNextInnertube(strictAudio = false)
-            if (hlsFallbackCand != null) addCandidate(hlsFallbackCand)
+            if (hlsFallbackCand != null) {
+                addCandidate(hlsFallbackCand)
+                hlsFallbackCand = null
+            }
         }
 
         var lastError: Exception? = null
         var idx = 0
+        var sabrEnqueued = false
         while (idx < candidates.size) {
             if (cancelFlag.get()) throw InterruptedException("Cancelled")
             val cand = candidates[idx++]
@@ -689,9 +702,31 @@ class YouTubeInnertubeEngine(
             } catch (e: Exception) {
                 if (e is InterruptedException || cancelFlag.get()) throw e
                 lastError = e
-                if (!rawResolved) resolveRawAdaptiveCandidates()
-                if (cand.source.startsWith("innertube:") && idx >= candidates.size) {
+                // Query ALL remaining Innertube clients' direct/HLS candidates BEFORE falling back to raw_adaptive or SABR
+                if (idx >= candidates.size) {
+                    val before = candidates.size
                     queryNextInnertube(strictAudio = false)
+                    if (!wantsSpecificAudio && hlsFallbackCand != null) {
+                        addCandidate(hlsFallbackCand)
+                        hlsFallbackCand = null
+                    }
+                    if (candidates.size == before && !rawResolved) {
+                        resolveRawAdaptiveCandidates()
+                    }
+                    if (candidates.size == before && !sabrEnqueued && deferredSabrCandidates.isNotEmpty()) {
+                        sabrEnqueued = true
+                        // Prefer VISIONOS / WEB / TVHTML5 SABR over ANDROID_VR / IOS (which cut off at ~60s)
+                        val rankedSabr = deferredSabrCandidates.sortedBy { sc ->
+                            when {
+                                "VISIONOS" in sc.source -> 0
+                                "WEB" in sc.source -> 1
+                                "TVHTML5" in sc.source -> 2
+                                "raw_adaptive" in sc.source -> 3
+                                else -> 4
+                            }
+                        }
+                        candidates += rankedSabr
+                    }
                 }
             }
         }
@@ -747,6 +782,52 @@ class YouTubeInnertubeEngine(
         throw lastError ?: IllegalStateException("All YouTube on-device resolvers failed for $videoId")
     }
 
+    private fun inferSabrClientInfo(sabrUrl: String, fallbackId: Int, fallbackVer: String): YtSabrDownloader.ClientInfo {
+        val cParam = runCatching { Uri.parse(sabrUrl).getQueryParameter("c") }.getOrNull()?.uppercase(Locale.US)
+        return when (cParam) {
+            "MWEB" -> YtSabrDownloader.ClientInfo(2, "2.20260114.08.00")
+            "WEB" -> YtSabrDownloader.ClientInfo(1, "2.20260114.08.00")
+            "TVHTML5" -> YtSabrDownloader.ClientInfo(7, "7.20260114.12.00")
+            "VISIONOS" -> YtSabrDownloader.ClientInfo(101, "1.02")
+            "IOS" -> YtSabrDownloader.ClientInfo(5, "21.02.3")
+            "ANDROID_VR" -> YtSabrDownloader.ClientInfo(28, "1.65.10")
+            "ANDROID" -> YtSabrDownloader.ClientInfo(3, "21.02.35")
+            else -> YtSabrDownloader.ClientInfo(fallbackId, fallbackVer)
+        }
+    }
+
+    private fun nextGoogleVideoMirrorUrl(urlStr: String): String? = runCatching {
+        val uri = Uri.parse(urlStr)
+        val fbHost = uri.getQueryParameter("fallback_host")?.takeIf { it.isNotBlank() && it != uri.host }
+        if (fbHost != null) {
+            return@runCatching uri.buildUpon()
+                .authority(fbHost)
+                .clearQuery()
+                .apply {
+                    for (k in uri.queryParameterNames) {
+                        if (k != "fallback_host") appendQueryParameter(k, uri.getQueryParameter(k))
+                    }
+                }.build().toString()
+        }
+        val fvip = uri.getQueryParameter("fvip") ?: return null
+        val mn = uri.getQueryParameter("mn")?.split(",") ?: return null
+        val fbCount = uri.getQueryParameter("fallback_count")?.toIntOrNull() ?: 0
+        val nextIdx = fbCount + 1
+        val nextMn = mn.getOrNull(nextIdx)?.takeIf { it.isNotBlank() } ?: return null
+        val host = uri.host.orEmpty()
+        val suffix = host.replace(Regex("^[^.]*"), "")
+        val prefix = if (host.startsWith("rr")) "rr" else "r"
+        uri.buildUpon()
+            .authority("$prefix$fvip---$nextMn$suffix")
+            .clearQuery()
+            .apply {
+                for (k in uri.queryParameterNames) {
+                    if (k != "fallback_count") appendQueryParameter(k, uri.getQueryParameter(k))
+                }
+                appendQueryParameter("fallback_count", nextIdx.toString())
+            }.build().toString()
+    }.getOrNull()
+
     private suspend fun executeCandidate(
         cand: ResolvedStreams,
         task: DownloadTask,
@@ -781,7 +862,7 @@ class YouTubeInnertubeEngine(
                     videoFormat = null,
                     audioFormat = cand.sabrAudioFormat ?: cand.sabrVideoFormat,
                     poToken = pot,
-                    clientInfo = YtSabrDownloader.ClientInfo(cand.clientIdInt, cand.clientVersion),
+                    clientInfo = inferSabrClientInfo(sabrUrl, cand.clientIdInt, cand.clientVersion),
                     audioOnly = true,
                     headers = headers,
                     workDir = File(workDir, "sabr"),
@@ -1118,20 +1199,22 @@ class YouTubeInnertubeEngine(
         var currentUrl = downloadUrl
         var offset = 0L
         var totalBytes = 0L
+        var redirectHops = 0
         val startMs = System.currentTimeMillis()
 
         FileOutputStream(destFile).use { out ->
             while (true) {
                 if (cancelFlag.get()) throw InterruptedException("Cancelled")
-                val end = offset + chunkSize - 1L
+                val end = if (totalBytes > 0L) minOf(offset + chunkSize - 1L, totalBytes - 1L) else (offset + chunkSize - 1L)
                 val rangeHeader = "bytes=$offset-$end"
                 var chunkBytes: ByteArray? = null
                 var status = 206
                 var contentRange = ""
                 var lastErr: Exception? = null
                 var redirectedUrl: String? = null
+                var rotatedMirror = false
 
-                for (attempt in 0 until 3) {
+                for (attempt in 0 until 4) {
                     if (cancelFlag.get()) throw InterruptedException("Cancelled")
                     try {
                         val reqBuilder = Request.Builder().url(currentUrl).header("Range", rangeHeader)
@@ -1144,7 +1227,7 @@ class YouTubeInnertubeEngine(
                             if ("application/vnd.yt-ump" in cType) throw IllegalStateException("Received UMP stream")
                             val cLen = resp.header("Content-Length")?.toLongOrNull() ?: 0L
                             val bytes = resp.body?.bytes() ?: ByteArray(0)
-                            if (offset == 0L && cLen in 1..4095 && ("text/" in cType || "alr=yes" in currentUrl)) {
+                            if (cLen in 1..4095 && ("text/" in cType || "alr=yes" in currentUrl)) {
                                 val txt = bytes.toString(Charsets.UTF_8).trim()
                                 if (txt.startsWith("https://") && "googlevideo.com/" in txt) {
                                     redirectedUrl = txt
@@ -1158,16 +1241,30 @@ class YouTubeInnertubeEngine(
                         break
                     } catch (e: HttpStatusException) {
                         lastErr = e
-                        if (offset == 0L && e.code == 403) break
-                        Thread.sleep(250L * (attempt + 1))
+                        if (offset == 0L && e.code == 403 && !rotatedMirror) {
+                            rotatedMirror = true
+                            val mirror = nextGoogleVideoMirrorUrl(currentUrl)
+                            if (mirror != null) {
+                                currentUrl = mirror
+                                continue
+                            }
+                            break
+                        }
+                        if (offset > 0L && (e.code == 403 || e.code == 503)) {
+                            nextGoogleVideoMirrorUrl(currentUrl)?.let { currentUrl = it }
+                        }
+                        if (e.code == 403 && rotatedMirror && offset == 0L) break
+                        Thread.sleep(if (e.code == 403 || e.code == 429) 450L * (attempt + 1) else 250L * (attempt + 1))
                     } catch (e: Exception) {
                         lastErr = e
                         if ("UMP" in (e.message ?: "")) throw e
+                        nextGoogleVideoMirrorUrl(currentUrl)?.let { currentUrl = it }
                         Thread.sleep(250L * (attempt + 1))
                     }
                 }
 
-                if (redirectedUrl != null) {
+                if (redirectedUrl != null && redirectHops < 6) {
+                    redirectHops++
                     currentUrl = redirectedUrl!!
                     continue
                 }
@@ -1189,7 +1286,10 @@ class YouTubeInnertubeEngine(
                 val sizeLabel = String.format(Locale.US, "%.1f MB", offset / (1024.0 * 1024.0))
                 onProgress(pct, eta, "$sizeLabel • $speedLabel")
 
-                if (status == 200 || (totalBytes > 0 && offset >= totalBytes) || buf.size < chunkSize) break
+                if (status == 200 || (totalBytes > 0L && offset >= totalBytes) || (totalBytes <= 0L && buf.size < chunkSize)) break
+            }
+            if (totalBytes > 0L && offset < totalBytes) {
+                throw IllegalStateException("Incomplete YouTube transfer ($offset / $totalBytes bytes)")
             }
             out.flush()
         }
@@ -1562,6 +1662,40 @@ class YouTubeInnertubeEngine(
     private fun getVisitorData(videoId: String, hint: String?): String? {
         val now = System.currentTimeMillis()
         cachedVisitorData?.let { if (now - visitorDataFetchedAt < 15 * 60 * 1000L) return it }
+        if (!hint.isNullOrBlank()) {
+            cachedVisitorData = hint; visitorDataFetchedAt = now; return hint
+        }
+        // Fast Innertube visitor_id endpoint (~150ms, immune to HTML consent pages) so VISIONOS is never skipped
+        runCatching {
+            val payload = JSONObject().put(
+                "context",
+                JSONObject().put(
+                    "client",
+                    JSONObject()
+                        .put("clientName", "WEB")
+                        .put("clientVersion", webClient.clientVersion)
+                        .put("hl", "en")
+                        .put("gl", "US")
+                )
+            )
+            val req = Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .header("Content-Type", "application/json")
+                .header("User-Agent", webClient.userAgent)
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val vData = JSONObject(resp.body?.string().orEmpty())
+                        .optJSONObject("responseContext")
+                        ?.optString("visitorData")
+                        ?.takeIf { it.isNotBlank() }
+                    if (vData != null) {
+                        cachedVisitorData = vData; visitorDataFetchedAt = now; return vData
+                    }
+                }
+            }
+        }
         for (u in listOf("https://www.youtube.com/watch?v=$videoId", "https://www.youtube.com/embed/$videoId")) {
             runCatching {
                 val req = Request.Builder().url(u).header("User-Agent", baseMobileClients[0].userAgent).build()
@@ -1575,7 +1709,7 @@ class YouTubeInnertubeEngine(
                 }
             }
         }
-        return hint?.takeIf { it.isNotBlank() }
+        return null
     }
 
     private fun queryInnertubePlayer(
@@ -1699,7 +1833,7 @@ class YouTubeInnertubeEngine(
                 },
                 selector = "bestvideo[height<=$h][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$h]+bestaudio/best[height<=$h]/best",
                 height = h,
-                ext = if (webmOnly || h >= 1440) "mkv" else "mp4",
+                ext = if (webmOnly) "mkv" else "mp4",
                 estimatedBytes = meta.first
             )
         }

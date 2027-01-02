@@ -50,11 +50,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 class DownloadService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
+    private val pauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val activeJobIds = ConcurrentHashMap.newKeySet<String>()
     private val scheduleLock = Any()
 
     @Volatile private var maxConcurrentDownloads: Int = 2
     @Volatile private var wifiOnlyDownloads: Boolean = false
+    @Volatile private var customDownloadTreeUri: String? = null
+    @Volatile private var customDownloadFolderLabel: String? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private lateinit var app: MediaSniffApp
@@ -69,11 +72,15 @@ class DownloadService : Service() {
         if (initialSettings != null) {
             maxConcurrentDownloads = initialSettings.maxConcurrentDownloads.coerceIn(1, 5)
             wifiOnlyDownloads = initialSettings.wifiOnlyDownloads
+            customDownloadTreeUri = initialSettings.customDownloadTreeUri
+            customDownloadFolderLabel = initialSettings.customDownloadFolderLabel
         }
         serviceScope.launch {
             app.preferences.settings.collect { s ->
                 maxConcurrentDownloads = s.maxConcurrentDownloads.coerceIn(1, 5)
                 wifiOnlyDownloads = s.wifiOnlyDownloads
+                customDownloadTreeUri = s.customDownloadTreeUri
+                customDownloadFolderLabel = s.customDownloadFolderLabel
                 scheduleQueuedTasks()
             }
         }
@@ -97,15 +104,42 @@ class DownloadService : Service() {
         promoteToForeground()
         when (intent?.action) {
             ACTION_START -> scheduleQueuedTasks()
+            ACTION_PAUSE -> {
+                val jobId = intent.getStringExtra(EXTRA_JOB_ID)
+                if (jobId != null) {
+                    val pendingTask = app.registry.consumePendingTask(jobId)
+                    if (pendingTask != null) {
+                        app.registry.storePausedTask(pendingTask)
+                    } else {
+                        app.registry.downloads.value.firstOrNull { it.id == jobId }?.let {
+                            app.registry.storePausedTask(it)
+                        }
+                    }
+                    pauseFlags.getOrPut(jobId) { AtomicBoolean(false) }.set(true)
+                    app.downloadEngine.cancel(jobId)
+                    app.directDownloader.pause(jobId)
+                    notificationManager.cancel(notifIdForJob(jobId))
+                    activeJobIds.remove(jobId)
+                    val curProg = app.registry.downloads.value.firstOrNull { it.id == jobId }?.progress ?: 0f
+                    app.registry.updateTask(
+                        jobId = jobId,
+                        status = DownloadStatus.PAUSED,
+                        statusLine = if (curProg > 0f) "Paused (${curProg.toInt()}%)" else "Paused"
+                    )
+                }
+                scheduleQueuedTasks()
+            }
             ACTION_CANCEL -> {
                 val jobId = intent.getStringExtra(EXTRA_JOB_ID)
                 if (jobId != null) {
                     app.registry.consumePendingTask(jobId)
-                    cancelFlags[jobId]?.set(true)
+                    pauseFlags[jobId]?.set(false)
+                    cancelFlags.getOrPut(jobId) { AtomicBoolean(false) }.set(true)
                     app.downloadEngine.cancel(jobId)
                     app.directDownloader.cancel(jobId)
                     notificationManager.cancel(notifIdForJob(jobId))
                     activeJobIds.remove(jobId)
+                    runCatching { File(cacheDir, "dl_$jobId").deleteRecursively() }
                     app.registry.updateTask(
                         jobId = jobId,
                         status = DownloadStatus.CANCELLED,
@@ -174,7 +208,10 @@ class DownloadService : Service() {
 
     private fun startTask(task: DownloadTask) {
         val cancelFlag = AtomicBoolean(false)
+        val pauseFlag = AtomicBoolean(false)
         cancelFlags[task.id] = cancelFlag
+        pauseFlags[task.id] = pauseFlag
+        app.registry.storePausedTask(task)
         activeJobIds.add(task.id)
         isDownloadingActive = true
         acquireWakeLock()
@@ -184,10 +221,11 @@ class DownloadService : Service() {
 
         serviceScope.launch {
             val workDir = File(cacheDir, "dl_${task.id}").apply { mkdirs() }
+            var keepWorkDirOnExit = false
             try {
                 var lastNotifMs = 0L
                 val onProgress: (Float, Long, String) -> Unit = { progress, eta, line ->
-                    if (!cancelFlag.get()) {
+                    if (!cancelFlag.get() && !pauseFlag.get()) {
                         app.registry.updateTask(
                             jobId = task.id,
                             status = DownloadStatus.RUNNING,
@@ -196,7 +234,7 @@ class DownloadService : Service() {
                             statusLine = line.ifBlank { "${progress.toInt()}%" }
                         )
                         val now = System.currentTimeMillis()
-                        if (now - lastNotifMs >= 500L && !cancelFlag.get()) {
+                        if (now - lastNotifMs >= 500L && !cancelFlag.get() && !pauseFlag.get()) {
                             lastNotifMs = now
                             notificationManager.notify(
                                 notifId,
@@ -206,7 +244,50 @@ class DownloadService : Service() {
                     }
                 }
 
-                val downloadedFile = runPipelineWithFallback(task, workDir, cancelFlag, onProgress)
+                val retryDelaysMs = longArrayOf(2000L, 5000L)
+                var attempt = 0
+                val downloadedFile = run {
+                    while (true) {
+                        try {
+                            return@run runPipelineWithFallback(task, workDir, cancelFlag, pauseFlag, onProgress)
+                        } catch (p: DirectDownloader.DownloadPausedException) {
+                            throw p
+                        } catch (e: Exception) {
+                            if (pauseFlag.get() || cancelFlag.get()) throw e
+                            val shouldRetry = attempt < retryDelaysMs.size && isTransientNetworkFailure(e)
+                            if (!shouldRetry) throw e
+                            val waitMs = retryDelaysMs[attempt]
+                            attempt++
+                            val waitSec = (waitMs / 1000L).coerceAtLeast(1L)
+                            app.registry.updateTask(
+                                jobId = task.id,
+                                status = DownloadStatus.RUNNING,
+                                statusLine = "Network dropped — retrying in ${waitSec}s ($attempt/${retryDelaysMs.size})..."
+                            )
+                            var slept = 0L
+                            while (slept < waitMs) {
+                                if (pauseFlag.get()) throw DirectDownloader.DownloadPausedException()
+                                if (cancelFlag.get()) throw InterruptedException("Cancelled")
+                                kotlinx.coroutines.delay(100L)
+                                slept += 100L
+                            }
+                        }
+                    }
+                    @Suppress("UNREACHABLE_CODE")
+                    throw IllegalStateException("Unreachable")
+                }
+
+                if (pauseFlag.get()) {
+                    keepWorkDirOnExit = true
+                    notificationManager.cancel(notifId)
+                    val curProg = app.registry.downloads.value.firstOrNull { it.id == task.id }?.progress ?: 0f
+                    app.registry.updateTask(
+                        jobId = task.id,
+                        status = DownloadStatus.PAUSED,
+                        statusLine = if (curProg > 0f) "Paused (${curProg.toInt()}%)" else "Paused"
+                    )
+                    return@launch
+                }
                 if (cancelFlag.get()) {
                     notificationManager.cancel(notifId)
                     app.registry.updateTask(
@@ -249,7 +330,9 @@ class DownloadService : Service() {
                     context = applicationContext,
                     sourceFile = finalMediaFile,
                     desiredFilename = finalName,
-                    subfolder = task.folderName
+                    subfolder = task.folderName,
+                    customTreeUri = customDownloadTreeUri,
+                    customFolderLabel = customDownloadFolderLabel
                 )
 
                 app.registry.updateTask(
@@ -264,7 +347,16 @@ class DownloadService : Service() {
                 )
                 notificationManager.notify(notifId, buildFinishedNotification(task.title, "Saved to ${saved.displayPath}"))
             } catch (e: Exception) {
-                if (cancelFlag.get() || e is InterruptedException) {
+                if (pauseFlag.get() || e is DirectDownloader.DownloadPausedException) {
+                    keepWorkDirOnExit = true
+                    notificationManager.cancel(notifId)
+                    val curProg = app.registry.downloads.value.firstOrNull { it.id == task.id }?.progress ?: 0f
+                    app.registry.updateTask(
+                        jobId = task.id,
+                        status = DownloadStatus.PAUSED,
+                        statusLine = if (curProg > 0f) "Paused (${curProg.toInt()}%)" else "Paused"
+                    )
+                } else if (cancelFlag.get() || e is InterruptedException) {
                     notificationManager.cancel(notifId)
                     app.registry.updateTask(
                         jobId = task.id,
@@ -291,17 +383,47 @@ class DownloadService : Service() {
                 }
             } finally {
                 cancelFlags.remove(task.id)
+                pauseFlags.remove(task.id)
                 activeJobIds.remove(task.id)
-                runCatching { workDir.deleteRecursively() }
+                if (!keepWorkDirOnExit) {
+                    runCatching { workDir.deleteRecursively() }
+                }
                 scheduleQueuedTasks()
             }
         }
+    }
+
+    private fun isTransientNetworkFailure(e: Throwable): Boolean {
+        if (e is java.net.SocketTimeoutException ||
+            e is java.net.UnknownHostException ||
+            e is java.net.ConnectException ||
+            e is javax.net.ssl.SSLException ||
+            e is java.io.EOFException
+        ) {
+            return true
+        }
+        val msg = e.message.orEmpty().lowercase()
+        if ("drm" in msg || "403" in msg || "401" in msg || "404" in msg || "410" in msg || "login" in msg) {
+            return false
+        }
+        return "timed out" in msg ||
+            "timeout" in msg ||
+            "connection reset" in msg ||
+            "broken pipe" in msg ||
+            "failed to connect" in msg ||
+            "unable to resolve host" in msg ||
+            "http 500" in msg ||
+            "http 502" in msg ||
+            "http 503" in msg ||
+            "http 504" in msg ||
+            "http 429" in msg
     }
 
     private suspend fun runPipelineWithFallback(
         task: DownloadTask,
         workDir: File,
         cancelFlag: AtomicBoolean,
+        pauseFlag: AtomicBoolean,
         onProgress: (Float, Long, String) -> Unit
     ): File {
         val subtitleTracks = if (!task.isAudioOnly && task.selectedSubtitles.isNotEmpty() &&
@@ -465,7 +587,7 @@ class DownloadService : Service() {
             }
             DownloadEngineMode.DIRECT_HTTP -> {
                 val directTarget = task.copy(url = task.directVideoUrl ?: task.url)
-                val dl = app.directDownloader.download(directTarget, File(workDir, "direct"), onProgress)
+                val dl = app.directDownloader.download(directTarget, File(workDir, "direct"), pauseFlag, onProgress)
                 if (task.isAudioOnly) {
                     app.onDeviceMuxer.muxVideoAndAudio(dl, null, muxOutFile, audioOnly = true, audioExt = outExt, cancelFlag = cancelFlag)
                 } else {
@@ -588,6 +710,17 @@ class DownloadService : Service() {
             .setProgress(100, progress.toInt().coerceIn(0, 100), progress <= 0f)
 
         if (jobId != "service") {
+            val pauseIntent = PendingIntent.getService(
+                this,
+                jobId.hashCode() xor 0x3F3F,
+                Intent(this, DownloadService::class.java).apply {
+                    action = ACTION_PAUSE
+                    putExtra(EXTRA_JOB_ID, jobId)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(0, "Pause", pauseIntent)
+
             val cancelIntent = PendingIntent.getService(
                 this,
                 jobId.hashCode(),
@@ -656,6 +789,7 @@ class DownloadService : Service() {
 
         private const val FOREGROUND_ID = 1001
         const val ACTION_START = "net.mediasniff.android.ACTION_START_DOWNLOAD"
+        const val ACTION_PAUSE = "net.mediasniff.android.ACTION_PAUSE_DOWNLOAD"
         const val ACTION_CANCEL = "net.mediasniff.android.ACTION_CANCEL_DOWNLOAD"
         const val EXTRA_JOB_ID = "extra_job_id"
 
@@ -667,6 +801,28 @@ class DownloadService : Service() {
                 putExtra(EXTRA_JOB_ID, task.id)
             }
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun pause(context: Context, jobId: String) {
+            (context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.let { nm ->
+                val raw = jobId.hashCode() and 0x7FFFFFFF
+                nm.cancel(if (raw <= FOREGROUND_ID) raw + 2000 else raw)
+            }
+            val intent = Intent(context, DownloadService::class.java).apply {
+                action = ACTION_PAUSE
+                putExtra(EXTRA_JOB_ID, jobId)
+            }
+            context.startService(intent)
+        }
+
+        fun resume(context: Context, task: DownloadTask) {
+            val resumed = task.copy(
+                status = DownloadStatus.QUEUED,
+                statusLine = "Resuming...",
+                errorMessage = null,
+                errorType = null
+            )
+            enqueue(context, resumed)
         }
 
         fun cancel(context: Context, jobId: String) {

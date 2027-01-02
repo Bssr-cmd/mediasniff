@@ -139,7 +139,34 @@
         <span class="toggle-slider"></span>
       </label>
     </div>
+
+    <div class="setting-row">
+      <div class="setting-info">
+        <div class="setting-label-row">
+          <span class="setting-label">GitHub &amp; Extension Updates</span>
+          <span class="status-pill" id="extUpdateStatusPill">v1.0.9</span>
+        </div>
+        <div class="setting-desc">Check latest release or view source repository</div>
+      </div>
+      <div class="setting-actions-inline">
+        <a class="btn-mini-toggle" id="extGithubLink" href="https://github.com/Bssr-cmd/mediasniff" target="_blank" rel="noopener noreferrer" title="Open MediaSniff on GitHub">GitHub ↗</a>
+        <button type="button" class="btn-mini-toggle" id="extCheckUpdateBtn" title="Check GitHub Releases for updates">Check</button>
+      </div>
+    </div>
   </section>
+
+  <!-- Non-blocking GitHub Update Banner -->
+  <div class="ext-update-banner hidden" id="extUpdateBanner" role="status" aria-live="polite">
+    <div class="ext-update-banner-main">
+      <div class="ext-update-title" id="extUpdateTitle">Update available</div>
+      <div class="ext-update-desc" id="extUpdateDesc">Extract over your extension folder and click ↻ Reload in chrome://extensions.</div>
+    </div>
+    <div class="ext-update-actions">
+      <button type="button" class="btn-mini-toggle ext-update-primary" id="extDownloadUpdateBtn">Get ZIP</button>
+      <a class="btn-mini-toggle" id="extReleaseNotesLink" href="https://github.com/Bssr-cmd/mediasniff/releases/latest" target="_blank" rel="noopener noreferrer">Notes</a>
+      <button type="button" class="settings-close-btn" id="extDismissUpdateBtn" title="Dismiss until next version" aria-label="Dismiss update notification">✕</button>
+    </div>
+  </div>
 
   <!-- Tab 1: Page Media View -->
   <div id="mainMediaView" class="main-media-view">
@@ -271,7 +298,10 @@
 
   <!-- Footer -->
   <footer class="footer" id="footer">
-    Downloads continue in the background even if you close this popup.
+    <span>Downloads continue in the background even if you close this popup.</span>
+    <span class="footer-sep">·</span>
+    <a class="footer-github-link" id="footerGithubLink" href="https://github.com/Bssr-cmd/mediasniff" target="_blank" rel="noopener noreferrer" title="MediaSniff on GitHub">GitHub ↗</a>
+    <span class="footer-version" id="footerVersionTag"></span>
   </footer>
 
   <script src="popup.js"></script>

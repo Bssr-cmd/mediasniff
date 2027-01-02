@@ -1,6 +1,7 @@
 package net.mediasniff.android
 
 import android.Manifest
+import android.app.UiModeManager
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
@@ -21,10 +22,16 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import net.mediasniff.android.core.AppThemeMode
 import net.mediasniff.android.core.Protocol
 import net.mediasniff.android.engine.AppTaskGuardService
 import net.mediasniff.android.engine.BackgroundPlaybackService
@@ -66,14 +73,52 @@ class MainActivity : ComponentActivity() {
         }.getOrDefault(false)
 
         val sharedUrl = extractSharedUrl(intent)
+        val viewUrl = if (sharedUrl == null) extractViewUrl(intent) else null
         if (sharedUrl != null) {
             suppressClipboardUntilStop = true
             viewModel.markUrlHandledFromShare(sharedUrl)
             viewModel.analyzeUrl(sharedUrl, autoOpenSnifferOnFail = true)
+        } else if (viewUrl != null) {
+            suppressClipboardUntilStop = true
+            viewModel.markUrlHandledFromShare(viewUrl)
+            viewModel.openUrlInSniffer(viewUrl, autoOpenOnDetect = false)
         }
 
         setContent {
-            MediaSniffTheme {
+            val settings by viewModel.settings.collectAsState()
+            val systemDark = isSystemInDarkTheme()
+            val isDark = when (settings.themeMode) {
+                AppThemeMode.DARK -> true
+                AppThemeMode.LIGHT -> false
+                AppThemeMode.SYSTEM -> systemDark
+            }
+            LaunchedEffect(settings.themeMode) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    runCatching {
+                        val uiModeMgr = getSystemService(UiModeManager::class.java)
+                        uiModeMgr?.setApplicationNightMode(
+                            when (settings.themeMode) {
+                                AppThemeMode.DARK -> UiModeManager.MODE_NIGHT_YES
+                                AppThemeMode.LIGHT -> UiModeManager.MODE_NIGHT_NO
+                                AppThemeMode.SYSTEM -> UiModeManager.MODE_NIGHT_AUTO
+                            }
+                        )
+                    }
+                }
+            }
+            SideEffect {
+                if (!viewModel.isFullscreenActive.value && !viewModel.isSiteFullscreen.value) {
+                    @Suppress("DEPRECATION")
+                    runCatching {
+                        val controller = WindowInsetsControllerCompat(window, window.decorView)
+                        window.statusBarColor = android.graphics.Color.parseColor(if (isDark) "#11131B" else "#FAF8FF")
+                        window.navigationBarColor = android.graphics.Color.parseColor(if (isDark) "#11131B" else "#FAF8FF")
+                        controller.isAppearanceLightStatusBars = !isDark
+                        controller.isAppearanceLightNavigationBars = !isDark
+                    }
+                }
+            }
+            MediaSniffTheme(darkTheme = isDark) {
                 MainScreen(
                     viewModel = viewModel,
                     initialTab = if (sharedUrl != null) 1 else 0,
@@ -203,7 +248,12 @@ class MainActivity : ComponentActivity() {
         } else {
             ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
-        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val sysNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val isNight = when (viewModel.settings.value.themeMode) {
+            AppThemeMode.DARK -> true
+            AppThemeMode.LIGHT -> false
+            AppThemeMode.SYSTEM -> sysNight
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -243,11 +293,23 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        extractSharedUrl(intent)?.let { url ->
+        val sharedUrl = extractSharedUrl(intent)
+        val viewUrl = if (sharedUrl == null) extractViewUrl(intent) else null
+        if (sharedUrl != null) {
             suppressClipboardUntilStop = true
-            viewModel.markUrlHandledFromShare(url)
-            viewModel.analyzeUrl(url, autoOpenSnifferOnFail = true)
+            viewModel.markUrlHandledFromShare(sharedUrl)
+            viewModel.analyzeUrl(sharedUrl, autoOpenSnifferOnFail = true)
+        } else if (viewUrl != null) {
+            suppressClipboardUntilStop = true
+            viewModel.markUrlHandledFromShare(viewUrl)
+            viewModel.openUrlInSniffer(viewUrl, autoOpenOnDetect = false)
         }
+    }
+
+    private fun extractViewUrl(intent: Intent?): String? {
+        if (intent?.action != Intent.ACTION_VIEW) return null
+        val url = intent.dataString?.trim() ?: return null
+        return if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) url else null
     }
 
     private fun checkClipboardForLink() {

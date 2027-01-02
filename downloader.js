@@ -739,7 +739,7 @@ async function initPlaylistStreamToDisk(batchKey) {
   const initialConcurrency = Math.max(1, Math.min(4, parseInt(opts.concurrency ?? prefData?.parallelPref, 10) || 2));
   const qualityHeight = parseInt(opts.qualityHeight, 10) || 1080;
   const isAudioOnly = Boolean(opts.isAudioOnly);
-  const embedMkv = !isAudioOnly && (Boolean(opts.embedMkv) || qualityHeight >= 1440);
+  const embedMkv = !isAudioOnly && Boolean(opts.embedMkv);
   const folderName = sanitizeDiskSegment(playlist.title || "YouTube Playlist", "YouTube Playlist");
   const padWidth = Math.max(2, String(cfg.selectedVideos[cfg.selectedVideos.length - 1]?.index || cfg.selectedVideos.length).length);
 

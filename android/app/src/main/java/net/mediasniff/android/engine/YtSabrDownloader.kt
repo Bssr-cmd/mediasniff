@@ -393,8 +393,23 @@ object YtSabrDownloader {
         }
 
         val uCfgBytes = base64UrlToBytes(videoPlaybackUstreamerConfig)
+        val expectedBytesTotal = (videoTrack?.expectedBytes ?: 0L) + (audioTrack?.expectedBytes ?: 0L)
+        val maxRequests = maxOf(500, minOf(2500, (expectedBytesTotal / (256L * 1024L)).toInt() + 300))
+        var transientRetries = 0
+        var potRefreshedFor403 = false
 
-        for (iter in 0 until 300) {
+        fun isTrackComplete(tr: TrackState?): Boolean {
+            if (tr == null) return true
+            if (tr.endSegmentNum > 0) return tr.trackedSegments.containsKey(tr.endSegmentNum)
+            if (tr.endTimeMs > 0L) {
+                val brEnd = tr.bufferedRange()?.let { it.first + it.second } ?: 0L
+                return brEnd + 6000L >= tr.endTimeMs
+            }
+            if (tr.expectedBytes > 0L) return tr.totalBytes >= (tr.expectedBytes * 9L) / 10L
+            return false
+        }
+
+        for (iter in 0 until maxRequests) {
             if (cancelFlag.get()) throw InterruptedException("Cancelled")
             if (allDone()) break
             if (backoffTimeMs > 0L) {
@@ -503,14 +518,30 @@ object YtSabrDownloader {
                 .header("Accept-Encoding", "identity")
             headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
 
-            val respBytes: ByteArray
-            val respContentType: String
+            var respBytes = ByteArray(0)
+            var respContentType = ""
             val okHttpClient = httpClient.newBuilder().readTimeout(45, TimeUnit.SECONDS).build()
+            var httpRetryNeeded = false
+            var refreshPot403 = false
+            var httpErrorToThrow: Exception? = null
             try {
                 okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                    if (!resp.isSuccessful) throw IllegalStateException("SABR HTTP ${resp.code}")
-                    respContentType = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
-                    respBytes = resp.body?.bytes() ?: ByteArray(0)
+                    if (!resp.isSuccessful) {
+                        val code = resp.code
+                        if (code in setOf(403, 429, 500, 502, 503) && transientRetries < 2) {
+                            transientRetries++
+                            httpRetryNeeded = true
+                            refreshPot403 = (code == 403 && !potRefreshedFor403)
+                            respContentType = ""
+                            respBytes = ByteArray(0)
+                        } else {
+                            throw IllegalStateException("SABR HTTP $code")
+                        }
+                    } else {
+                        transientRetries = 0
+                        respContentType = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
+                        respBytes = resp.body?.bytes() ?: ByteArray(0)
+                    }
                 }
             } catch (e: Exception) {
                 if (cancelFlag.get()) throw InterruptedException("Cancelled")
@@ -519,7 +550,25 @@ object YtSabrDownloader {
                     streamingUrl = fb
                     continue
                 }
-                throw e
+                if (transientRetries < 2) {
+                    transientRetries++
+                    Thread.sleep(500L * transientRetries)
+                    continue
+                }
+                httpErrorToThrow = e
+                respContentType = ""
+                respBytes = ByteArray(0)
+            }
+            if (httpErrorToThrow != null) throw httpErrorToThrow
+            if (httpRetryNeeded) {
+                if (refreshPot403) {
+                    potRefreshedFor403 = true
+                    val freshPot = onMintPoToken?.invoke(3)
+                    if (!freshPot.isNullOrBlank()) poTokenBytes = base64UrlToBytes(freshPot)
+                }
+                nextFallbackUrl(streamingUrl)?.let { streamingUrl = it }
+                Thread.sleep(450L * transientRetries)
+                continue
             }
 
             if ("vnd.yt-ump" !in respContentType && "octet-stream" !in respContentType && respContentType.isNotEmpty()) {
@@ -754,11 +803,20 @@ object YtSabrDownloader {
             } else {
                 stalledIters++
                 if (stalledIters >= 6) {
-                    val anySegs = (videoTrack?.segFiles?.isNotEmpty() == true) || (audioTrack?.segFiles?.isNotEmpty() == true)
-                    if (anySegs) break
-                    throw IllegalStateException("SABR stream yielded no media segments")
+                    val vDone = isTrackComplete(videoTrack)
+                    val aDone = isTrackComplete(audioTrack)
+                    if (allDone() || (vDone && aDone)) break
+                    val vDesc = videoTrack?.let { "${it.trackedSegments.size}/${it.endSegmentNum}" } ?: "ok"
+                    val aDesc = audioTrack?.let { "${it.trackedSegments.size}/${it.endSegmentNum}" } ?: "ok"
+                    throw IllegalStateException("SABR stream stopped incomplete (v=$vDesc, a=$aDesc)")
                 }
             }
+        }
+
+        if (!allDone() && (!isTrackComplete(videoTrack) || !isTrackComplete(audioTrack))) {
+            val vDesc = videoTrack?.let { "${it.trackedSegments.size}/${it.endSegmentNum}" } ?: "ok"
+            val aDesc = audioTrack?.let { "${it.trackedSegments.size}/${it.endSegmentNum}" } ?: "ok"
+            throw IllegalStateException("SABR stream incomplete after $maxRequests requests (v=$vDesc, a=$aDesc)")
         }
 
         fun assembleToFile(tr: TrackState?, outFile: File?) {
@@ -783,6 +841,17 @@ object YtSabrDownloader {
     private fun nextFallbackUrl(urlStr: String): String? {
         return runCatching {
             val uri = Uri.parse(urlStr)
+            val fbHost = uri.getQueryParameter("fallback_host")?.takeIf { it.isNotBlank() && it != uri.host }
+            if (fbHost != null) {
+                return@runCatching uri.buildUpon()
+                    .authority(fbHost)
+                    .clearQuery()
+                    .apply {
+                        for (k in uri.queryParameterNames) {
+                            if (k != "fallback_host") appendQueryParameter(k, uri.getQueryParameter(k))
+                        }
+                    }.build().toString()
+            }
             val fvip = uri.getQueryParameter("fvip") ?: return null
             val mn = uri.getQueryParameter("mn")?.split(",") ?: return null
             val fbCount = uri.getQueryParameter("fallback_count")?.toIntOrNull() ?: 0

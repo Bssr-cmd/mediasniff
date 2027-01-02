@@ -810,7 +810,18 @@ class MediaRegistry(
         updateTabStreams(tabId) { emptyList() }
     }
 
+    private val pausedTaskSpecs = ConcurrentHashMap<String, DownloadTask>()
+
+    fun storePausedTask(task: DownloadTask) {
+        pausedTaskSpecs[task.id] = task
+    }
+
+    fun getPausedTask(jobId: String): DownloadTask? {
+        return pausedTaskSpecs[jobId] ?: _downloads.value.firstOrNull { it.id == jobId }
+    }
+
     fun enqueueTask(task: DownloadTask) {
+        pausedTaskSpecs.remove(task.id)
         synchronized(queueLock) {
             pendingTaskSpecs[task.id] = task
             if (task.id !in pendingQueueOrder) {
@@ -865,7 +876,7 @@ class MediaRegistry(
                     DownloadStatus.FAILED,
                     DownloadStatus.CANCELLED
                 )
-                if (isTerminal) shouldPersist = true
+                if (isTerminal || nextStatus == DownloadStatus.PAUSED) shouldPersist = true
                 item.copy(
                     status = nextStatus,
                     progress = progress ?: item.progress,
@@ -885,6 +896,7 @@ class MediaRegistry(
     }
 
     fun removeDownload(jobId: String) {
+        pausedTaskSpecs.remove(jobId)
         synchronized(queueLock) {
             pendingQueueOrder.remove(jobId)
             pendingTaskSpecs.remove(jobId)
@@ -894,7 +906,13 @@ class MediaRegistry(
     }
 
     fun clearCompleted() {
-        _downloads.update { it.filter { item -> item.status == DownloadStatus.RUNNING || item.status == DownloadStatus.QUEUED } }
+        _downloads.update {
+            it.filter { item ->
+                item.status == DownloadStatus.RUNNING ||
+                    item.status == DownloadStatus.QUEUED ||
+                    item.status == DownloadStatus.PAUSED
+            }
+        }
         persistHistory()
     }
 

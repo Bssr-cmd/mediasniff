@@ -4690,7 +4690,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const audioExt = (options.audioExt === 'mp3' || options.audioExt === 'm4a' || options.audioExt === 'opus')
         ? options.audioExt
         : 'm4a';
-      const embedMkv = !isAudioOnly && (Boolean(options.embedMkv) || qualityHeight >= 1440);
+      const embedMkv = !isAudioOnly && Boolean(options.embedMkv);
       const useYtDlp = Boolean(options.useYtDlp) || (isAudioOnly && audioExt === 'mp3');
 
       const playlistFolder = sanitizeBatchFilename(playlist?.title || 'YouTube Playlist', '').replace(/\.+$/, '').trim() || 'YouTube Playlist';

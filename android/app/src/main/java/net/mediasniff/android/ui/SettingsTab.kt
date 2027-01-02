@@ -1,5 +1,7 @@
 package net.mediasniff.android.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Folder
@@ -39,11 +42,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import net.mediasniff.android.BuildConfig
 import net.mediasniff.android.core.AppSettings
+import net.mediasniff.android.core.AppThemeMode
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -55,6 +61,7 @@ fun SettingsTab(
     isCheckingAppUpdate: Boolean,
     onQualityChange: (String) -> Unit,
     onAudioFormatChange: (String) -> Unit,
+    onThemeModeChange: (AppThemeMode) -> Unit = {},
     onCookiesToggle: (Boolean) -> Unit,
     onDirectHttpToggle: (Boolean) -> Unit,
     onInstagramYtDlpToggle: (Boolean) -> Unit,
@@ -64,11 +71,15 @@ fun SettingsTab(
     onMaxConcurrentChange: (Int) -> Unit = {},
     onWifiOnlyToggle: (Boolean) -> Unit = {},
     onClearCache: () -> Unit = {},
+    onClearSiteData: () -> Unit = {},
+    onChooseDownloadFolder: () -> Unit = {},
+    onResetDownloadFolder: () -> Unit = {},
     onUpdateYtDlp: () -> Unit,
     onCheckAppUpdate: () -> Unit,
     onOpenChangelog: () -> Unit = {}
 ) {
     val sniffColors = MaterialTheme.sniffColors
+    val context = LocalContext.current
 
     Column(
         modifier = Modifier
@@ -82,6 +93,31 @@ fun SettingsTab(
             style = MaterialTheme.typography.headlineLarge,
             fontWeight = FontWeight.Bold
         )
+
+        // App & Website Theme
+        SettingsCard(title = "App & Website Theme") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AppThemeMode.entries.forEach { mode ->
+                        val isSel = settings.themeMode == mode
+                        StitchFilterPill(
+                            label = mode.label,
+                            selected = isSel,
+                            icon = if (isSel) Icons.Default.Check else null,
+                            onClick = { onThemeModeChange(mode) }
+                        )
+                    }
+                }
+                Text(
+                    text = "Applies dark or light styling to both app screens and websites in the browser.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
 
         // Default video quality
         SettingsCard(title = "Default Video Quality") {
@@ -189,7 +225,7 @@ fun SettingsTab(
             }
         }
 
-        // Storage & Cache Cleanup Card
+        // Storage, Cache & Site Data Card
         Surface(
             shape = RoundedCornerShape(18.dp),
             color = sniffColors.surfaceCard.copy(alpha = 0.94f),
@@ -197,43 +233,81 @@ fun SettingsTab(
             shadowElevation = 1.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(14.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = "WebView & Temp Cache",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "${formatFileSize(cacheUsageBytes)} used (keeps saved files)",
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Spacer(Modifier.width(10.dp))
-                FilledTonalButton(
-                    onClick = onClearCache,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = sniffColors.primarySoft,
-                        contentColor = sniffColors.onPrimarySoft
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    modifier = Modifier.height(36.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Clear",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "WebView & Temp Cache",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "${formatFileSize(cacheUsageBytes)} used (keeps saved files)",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = onClearCache,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = sniffColors.primarySoft,
+                            contentColor = sniffColors.onPrimarySoft
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.height(36.dp)
+                    ) {
+                        Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = "Clear Cache",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                HorizontalDivider(color = sniffColors.outlineVariant.copy(alpha = 0.35f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Cookies & Site Storage",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Signs out of WebView sessions and clears site data.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = onClearSiteData,
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.6f)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text(
+                            text = "Clear Site Data",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }
@@ -304,66 +378,118 @@ fun SettingsTab(
             shadowElevation = 1.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(14.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = "MediaSniff App Updates",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Installed: v${BuildConfig.VERSION_NAME} • GitHub Releases",
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Spacer(Modifier.width(8.dp))
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    OutlinedButton(
-                        onClick = onOpenChangelog,
-                        shape = CircleShape,
-                        border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.6f)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.height(36.dp)
-                    ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "Notes",
-                            style = MaterialTheme.typography.labelMedium,
+                            text = "MediaSniff App Updates",
+                            style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
+                        Text(
+                            text = "Installed: v${BuildConfig.VERSION_NAME} • GitHub Releases",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
-                    FilledTonalButton(
-                        onClick = onCheckAppUpdate,
-                        enabled = !isCheckingAppUpdate,
-                        shape = CircleShape,
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = sniffColors.primarySoft,
-                            contentColor = sniffColors.onPrimarySoft
-                        ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        modifier = Modifier.height(36.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (isCheckingAppUpdate) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 2.dp,
-                                color = sniffColors.onPrimarySoft
+                        OutlinedButton(
+                            onClick = onOpenChangelog,
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.6f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.height(36.dp)
+                        ) {
+                            Text(
+                                text = "Notes",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
                             )
-                        } else {
-                            Icon(Icons.Default.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(15.dp))
                         }
+                        FilledTonalButton(
+                            onClick = onCheckAppUpdate,
+                            enabled = !isCheckingAppUpdate,
+                            shape = CircleShape,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = sniffColors.primarySoft,
+                                contentColor = sniffColors.onPrimarySoft
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.height(36.dp)
+                        ) {
+                            if (isCheckingAppUpdate) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = sniffColors.onPrimarySoft
+                                )
+                            } else {
+                                Icon(Icons.Default.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(15.dp))
+                            }
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = if (isCheckingAppUpdate) "Checking..." else "Check",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(color = sniffColors.outlineVariant.copy(alpha = 0.35f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "GitHub Repository",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "github.com/Bssr-cmd/mediasniff",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Bssr-cmd/mediasniff"))
+                                )
+                            }
+                        },
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.6f)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp)
+                        )
                         Spacer(Modifier.width(5.dp))
                         Text(
-                            text = if (isCheckingAppUpdate) "Checking..." else "Check",
+                            text = "GitHub",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -372,7 +498,7 @@ fun SettingsTab(
             }
         }
 
-        // Save Location Card
+        // Save Location Card (SAF Custom Folder Picker)
         Surface(
             shape = RoundedCornerShape(18.dp),
             color = sniffColors.surfaceCard.copy(alpha = 0.94f),
@@ -400,7 +526,7 @@ fun SettingsTab(
                         modifier = Modifier.size(19.dp)
                     )
                 }
-                Spacer(Modifier.width(12.dp))
+                Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = "Save Location",
@@ -408,10 +534,44 @@ fun SettingsTab(
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "Downloads/MediaSniff",
+                        text = settings.customDownloadFolderLabel ?: "Downloads/MediaSniff",
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
                     )
+                }
+                Spacer(Modifier.width(6.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!settings.customDownloadTreeUri.isNullOrBlank()) {
+                        OutlinedButton(
+                            onClick = onResetDownloadFolder,
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, sniffColors.outlineVariant.copy(alpha = 0.6f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            Text("Reset", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    FilledTonalButton(
+                        onClick = onChooseDownloadFolder,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = sniffColors.primarySoft,
+                            contentColor = sniffColors.onPrimarySoft
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text(
+                            text = if (settings.customDownloadTreeUri.isNullOrBlank()) "Choose" else "Change",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }

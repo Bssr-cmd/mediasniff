@@ -1613,7 +1613,15 @@ class DownloadTask {
     );
     let ytFallbackCaptions = [];
     let pendingDirectCaptured = null;
-    let pendingSabrBackup = null;
+    const deferredSabrBackups = [];
+    const enqueueDeferredSabr = () => {
+      if (deferredSabrBackups.length === 0) return;
+      deferredSabrBackups.sort((a, b) => {
+        const rank = (s) => s.includes('VISIONOS') ? 0 : s.includes('WEB') ? 1 : s.includes('TVHTML5') ? 2 : s.includes('raw_sabr') ? 3 : 4;
+        return rank(String(a.source || '')) - rank(String(b.source || ''));
+      });
+      while (deferredSabrBackups.length > 0) pushCandidate(deferredSabrBackups.shift());
+    };
 
     try {
       // ─── Candidate 1: Primary Innertube (VISIONOS / IOS -> fallback clients) ───
@@ -1690,16 +1698,12 @@ class DownloadTask {
                 filename: this.options.filename || result.filename || null,
                 fetchOptions: cand.fetchOptions
               };
-              if (!pendingSabrBackup) {
-                pendingSabrBackup = sabrCand;
-              } else {
-                pushCandidate(sabrCand);
-              }
+              deferredSabrBackups.push(sabrCand);
             }
             return result.clientName || 'fallback';
           }
           if (result && result.isSabr && result.sabr?.serverAbrStreamingUrl) {
-            pushCandidate({
+            deferredSabrBackups.push({
               source: `innertube_sabr:${result.clientName || 'yt'}`,
               isSabr: true,
               isCombined: false,
@@ -1895,7 +1899,7 @@ class DownloadTask {
           const sv = sabrRawV.find(f => (f.height || 0) <= targetHeight) || sabrRawV[0];
           const sa = YouTubeDownloader.selectAudioStream(sabrRawA, { targetAudioLang, targetAudioTrackId, targetAudioName, strict: false });
           if (sv && sa) {
-            pushCandidate({
+            deferredSabrBackups.push({
               source: 'raw_sabr',
               isSabr: true,
               isCombined: false,
@@ -1916,10 +1920,6 @@ class DownloadTask {
               }
             });
           }
-        }
-        if (pendingSabrBackup) {
-          pushCandidate(pendingSabrBackup);
-          pendingSabrBackup = null;
         }
         if (pendingDirectCaptured) {
           pushCandidate(pendingDirectCaptured);
@@ -1992,6 +1992,17 @@ class DownloadTask {
               });
               const sPot = sCfg.poToken || await YouTubeDownloader.ensurePoToken(vidId, this.item.visitorData || null, this.item.poToken || null) || YouTubeDownloader.createColdStartToken(vidId || 'dQw4w9WgXcQ');
               this.reportProgress(20, `Downloading via SABR/UMP (${cand.source})...`, 'SABR');
+              const sClientMap = {
+                MWEB: { clientName: 2, clientVersion: '2.20260114.08.00', hl: 'en' },
+                WEB: { clientName: 1, clientVersion: '2.20260114.08.00', hl: 'en' },
+                TVHTML5: { clientName: 7, clientVersion: '7.20260114.12.00', hl: 'en' },
+                VISIONOS: { clientName: 101, clientVersion: '1.02', hl: 'en' },
+                IOS: { clientName: 5, clientVersion: '21.02.3', hl: 'en' },
+                ANDROID_VR: { clientName: 28, clientVersion: '1.65.10', hl: 'en' },
+                ANDROID: { clientName: 3, clientVersion: '21.02.35', hl: 'en' },
+              };
+              const sUrlC = (() => { try { return new URL(sCfg.serverAbrStreamingUrl).searchParams.get('c')?.toUpperCase(); } catch (_) { return null; } })();
+              const sClientInfo = (sUrlC && sClientMap[sUrlC]) || sCfg.clientInfo;
               const sabrOut = await SabrDownloader.download({
                 serverAbrStreamingUrl: sCfg.serverAbrStreamingUrl,
                 videoPlaybackUstreamerConfig: sCfg.videoPlaybackUstreamerConfig,
@@ -1999,7 +2010,7 @@ class DownloadTask {
                 videoFormat: sCfg.sabrVideoFormat,
                 audioFormat: sCfg.sabrAudioFormat,
                 poToken: sPot,
-                clientInfo: sCfg.clientInfo,
+                clientInfo: sClientInfo,
                 audioOnly: false,
                 signal: this.abortController.signal,
                 onMintPoToken: async (spsStatus) => {
@@ -2172,23 +2183,23 @@ class DownloadTask {
           lastErr = candErr;
           candErrors.push(`${cand.source}: ${candErr.message}`);
           console.warn(`[MediaSniff YouTube] Candidate ${cand.source} failed (${candErr.message}), trying next candidate...`);
-          // Lazily resolve rawAdaptiveFormats + BotGuard PO + SABR + next Innertube client / external fallbacks
-          if (!rawAdaptiveResolved) {
-            await addRawAdaptiveCandidates();
-          }
-          if (!innertubeClientsExhausted && (cand.source.startsWith('innertube') || idx === candidates.length - 1)) {
+          // Try ALL direct/HLS Innertube clients first, then raw_adaptive, then deferred SABR, then external fallbacks
+          if (!innertubeClientsExhausted && idx >= candidates.length) {
             const addedClient = await addInnertubeCandidate({ innertubeOnly: true });
-            if (pendingSabrBackup) {
-              pushCandidate(pendingSabrBackup);
-              pendingSabrBackup = null;
-            }
             if (!addedClient) {
               innertubeClientsExhausted = true;
             }
           }
-          if (idx === candidates.length - 1 && !triedExternalFallback) {
+          if (idx >= candidates.length && !rawAdaptiveResolved) {
+            await addRawAdaptiveCandidates();
+          }
+          if (idx >= candidates.length) {
+            enqueueDeferredSabr();
+          }
+          if (idx >= candidates.length && !triedExternalFallback) {
             triedExternalFallback = true;
             await addInnertubeCandidate({ innertubeOnly: false, strictAudioMatch: false });
+            enqueueDeferredSabr();
           }
         }
       }

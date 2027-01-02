@@ -35,6 +35,19 @@ data class SavedBookmarkItem(
     val createdAt: Long = System.currentTimeMillis()
 )
 
+data class HistoryEntry(
+    val id: String,
+    val url: String,
+    val title: String,
+    val visitedAt: Long
+)
+
+data class UrlSuggestion(
+    val title: String,
+    val url: String,
+    val source: String
+)
+
 /**
  * Synchronous SharedPreferences store for browser session persistence:
  * - Preserves open tabs + active tab ID across app restarts (zero startup flicker)
@@ -50,8 +63,10 @@ class BrowserStateStore(context: Context) {
         private const val KEY_RECENT_LINKS_JSON = "recent_links_json"
         private const val KEY_SHORTCUTS_JSON = "quick_shortcuts_json"
         private const val KEY_BOOKMARKS_JSON = "saved_bookmarks_json"
+        private const val KEY_HISTORY_JSON = "browser_history_json"
         private const val KEY_MIGRATED_YTMUSIC_PIN = "migrated_ytmusic_pin_v2"
         private const val MAX_RECENT_LINKS = 4
+        private const val MAX_HISTORY_ITEMS = 200
 
         fun ytMusicShortcut(): SavedShortcutItem =
             SavedShortcutItem("ytmusic", "YT Music", "https://music.youtube.com", "Music & Albums", "ytmusic", 0xFFFF0033)
@@ -137,12 +152,113 @@ class BrowserStateStore(context: Context) {
             it.isNotBlank() && !it.equals("Loading...", ignoreCase = true) && !it.startsWith("http", ignoreCase = true)
         } ?: cleanUrl
 
+        val now = System.currentTimeMillis()
         val current = loadRecentLinks()
-        val updated = (listOf(RecentLinkItem(cleanUrl, cleanTitle, System.currentTimeMillis())) +
+        val updated = (listOf(RecentLinkItem(cleanUrl, cleanTitle, now)) +
             current.filterNot { it.url == cleanUrl })
             .take(MAX_RECENT_LINKS)
         saveRecentLinks(updated)
+        recordHistory(cleanUrl, cleanTitle, now)
         return updated
+    }
+
+    fun loadHistory(): List<HistoryEntry> {
+        val raw = prefs.getString(KEY_HISTORY_JSON, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val u = obj.optString("url").takeIf { it.startsWith("http", ignoreCase = true) } ?: continue
+                    val id = obj.optString("id").ifBlank { "${u.hashCode()}_$i" }
+                    val t = obj.optString("title").ifBlank { u }
+                    val at = obj.optLong("visitedAt", 0L)
+                    add(HistoryEntry(id = id, url = u, title = t, visitedAt = at))
+                }
+            }
+        }.getOrDefault(emptyList()).take(MAX_HISTORY_ITEMS)
+    }
+
+    fun recordHistory(url: String, title: String, visitedAt: Long = System.currentTimeMillis()): List<HistoryEntry> {
+        val cleanUrl = url.trim()
+        val lower = cleanUrl.lowercase(Locale.US)
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return loadHistory()
+        if ("google.com/search?" in lower || cleanUrl.startsWith("about:", ignoreCase = true)) return loadHistory()
+        val cleanTitle = title.trim().takeIf {
+            it.isNotBlank() && !it.equals("Loading...", ignoreCase = true)
+        } ?: cleanUrl
+        val current = loadHistory()
+        val updated = (listOf(HistoryEntry("h_${visitedAt}_${cleanUrl.hashCode()}", cleanUrl, cleanTitle, visitedAt)) +
+            current.filterNot { it.url == cleanUrl })
+            .take(MAX_HISTORY_ITEMS)
+        saveHistory(updated)
+        return updated
+    }
+
+    fun removeHistoryEntry(id: String): List<HistoryEntry> {
+        val updated = loadHistory().filterNot { it.id == id }
+        saveHistory(updated)
+        return updated
+    }
+
+    fun clearHistory(): List<HistoryEntry> {
+        prefs.edit().remove(KEY_HISTORY_JSON).apply()
+        return emptyList()
+    }
+
+    fun searchSuggestions(
+        query: String,
+        shortcuts: List<SavedShortcutItem>,
+        bookmarks: List<SavedBookmarkItem>,
+        history: List<HistoryEntry>,
+        limit: Int = 5
+    ): List<UrlSuggestion> {
+        val q = query.trim().lowercase(Locale.US)
+        if (q.isEmpty()) return emptyList()
+        val seen = HashSet<String>()
+        val results = mutableListOf<UrlSuggestion>()
+
+        for (b in bookmarks) {
+            if (b.title.lowercase(Locale.US).contains(q) || b.url.lowercase(Locale.US).contains(q)) {
+                if (seen.add(b.url)) {
+                    results += UrlSuggestion(b.title, b.url, "Bookmark")
+                    if (results.size >= limit) return results
+                }
+            }
+        }
+        for (s in shortcuts) {
+            if (s.name.lowercase(Locale.US).contains(q) || s.url.lowercase(Locale.US).contains(q)) {
+                if (seen.add(s.url)) {
+                    results += UrlSuggestion(s.name, s.url, "Shortcut")
+                    if (results.size >= limit) return results
+                }
+            }
+        }
+        for (h in history) {
+            if (h.title.lowercase(Locale.US).contains(q) || h.url.lowercase(Locale.US).contains(q)) {
+                if (seen.add(h.url)) {
+                    results += UrlSuggestion(h.title, h.url, "History")
+                    if (results.size >= limit) return results
+                }
+            }
+        }
+        return results
+    }
+
+    private fun saveHistory(list: List<HistoryEntry>) {
+        val arr = JSONArray()
+        for (item in list) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", item.id)
+                    put("url", item.url)
+                    put("title", item.title)
+                    put("visitedAt", item.visitedAt)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_HISTORY_JSON, arr.toString()).apply()
     }
 
     fun clearRecentLinks(): List<RecentLinkItem> {
